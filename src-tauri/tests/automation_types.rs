@@ -160,6 +160,7 @@ fn mcp_connection_never_serializes_credential() {
         credential: ApiCredential::from("sk-secret-value".to_string()),
         tool_allowlist: vec!["read_file".into()],
         status: Default::default(),
+        discovered_specs: vec![],
         discovered_tools: vec!["read_file".into()],
         owner_id: "owner-a".into(),
     };

@@ -130,7 +130,7 @@ export function TasksPanel({ onClose, targets }: { onClose: () => void; targets:
         {tasks.map(task => {
           const [tc, tl] = triggerChip(task.trigger)
           const [kc, kl] = kindChip(task.kind)
-          const skillNames = nameOf(task.skillIds, skills)
+          const skillNames = task.skillIds.map(ref => { const [id, version] = ref.split('@v'); return `${skills.find(skill => skill.id === id)?.name ?? id}${version ? ` · v${version}` : ''}` })
           const mcpNames = nameOf(task.mcpIds, mcps)
           const run = results[task.id]
           return (
@@ -158,7 +158,7 @@ export function TasksPanel({ onClose, targets }: { onClose: () => void; targets:
                     const runOk = run?.status === 'success'
                     const runRun = run?.status === 'running'
                     const runColor = runOk ? 'var(--signal-green)' : runRun ? 'var(--signal-blue)' : 'var(--signal-rose)'
-                    const runLabel = runOk ? '成功' : runRun ? '运行中' : '失败'
+                    const runLabel = runOk ? '成功' : runRun ? '运行中' : run?.status === 'unknown' ? t('panels.taskUnknown') : '失败'
                     return (
                       <span className="chip" style={run ? { background: `color-mix(in srgb, ${runColor} 14%, transparent)`, color: runColor } : undefined}>
                         上次 {run ? `${runLabel}: ${run.summary}` : '从未运行'}
@@ -314,8 +314,9 @@ function fromTask(t: ScheduledTask): Draft {
   }
 }
 
-function TaskForm({ skills, mcps, targets, onDone, initial }: { skills: Skill[]; mcps: McpConnection[]; targets: TargetOption[]; onDone: () => void; initial?: ScheduledTask }) {
+function TaskForm({ skills, targets, onDone, initial }: { skills: Skill[]; mcps: McpConnection[]; targets: TargetOption[]; onDone: () => void; initial?: ScheduledTask }) {
   const { t } = useTranslation()
+  const [saveFailed, setSaveFailed] = useState(false)
   const [d, setD] = useState<Draft>(() => initial ? fromTask(initial) : emptyDraft)
   const set = (patch: Partial<Draft>) => setD(p => ({ ...p, ...patch }))
 
@@ -332,12 +333,12 @@ function TaskForm({ skills, mcps, targets, onDone, initial }: { skills: Skill[];
         script: d.kind === 'shell' ? d.script : undefined,
         prompt: d.kind === 'prompt' ? d.prompt : undefined,
         targetRef: d.targetRef || undefined,
-        skillIds: d.skillIds, mcpIds: d.mcpIds, policy: d.policy,
+        skillIds: d.skillIds, mcpIds: d.kind === 'prompt' ? [] : d.mcpIds, policy: d.policy,
         whitelist: d.whitelist.split('\n').map(s => s.trim()).filter(Boolean),
-        enabled: true, autoConfirmed: d.policy === 'auto',
+        enabled: initial?.enabled ?? true, autoConfirmed: d.policy === 'auto',
       })
       onDone()
-    } catch (e) { console.error(e) }
+    } catch { setSaveFailed(true) }
   }
 
   return (
@@ -373,8 +374,8 @@ function TaskForm({ skills, mcps, targets, onDone, initial }: { skills: Skill[];
             <span style={{ fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.5 }}>{t('panels.taskNeedSession')}</span></>
           : <>
             <textarea rows={3} style={{ ...input, height: 80, paddingTop: 8 }} value={d.prompt} onChange={e => set({ prompt: e.target.value })} placeholder="检查磁盘空间，超过 80% 时汇总最大文件并给出清理建议" />
-            <MultiSelect labelText="引用技能" options={skills.map(s => ({ id: s.id, name: s.name, sub: s.riskPolicy === 'readonly' ? '只读' : s.riskPolicy === 'readonlyPreferred' ? '只读优先' : '确认写入' }))} value={d.skillIds} onChange={ids => set({ skillIds: ids })} />
-            <MultiSelect labelText="可用 MCP" options={mcps.map(m => ({ id: m.id, name: m.name, sub: `${m.discoveredTools.length} 工具` }))} value={d.mcpIds} onChange={ids => set({ mcpIds: ids })} />
+            {d.kind === 'prompt' && <span>{t('panels.unattendedHint')}</span>}
+            <MultiSelect labelText="引用技能" options={skills.filter(s => s.enabled && (s.scope === 'global' || s.targetRef === d.targetRef)).map(s => ({ id: d.skillIds.find(ref => ref === s.id || ref.startsWith(`${s.id}@v`)) ?? `${s.id}@v${s.version}`, name: s.name, sub: s.riskPolicy === 'readonly' ? '只读' : s.riskPolicy === 'readonlyPreferred' ? '只读优先' : '确认写入' }))} value={d.skillIds} onChange={ids => set({ skillIds: ids })} />
           </>}
       </div>
       <div className="col gap4">
@@ -409,6 +410,7 @@ function TaskForm({ skills, mcps, targets, onDone, initial }: { skills: Skill[];
           <textarea rows={2} style={{ ...input, height: 56, paddingTop: 8 }} className="mono" value={d.whitelist} onChange={e => set({ whitelist: e.target.value })} placeholder="每行一条白名单命令" />
         )}
       </div>
+      {saveFailed && <span role="alert">{t('panels.taskSaveFailed')}</span>}
       <Btn variant="primary" style={{ alignSelf: 'flex-end' }} onClick={save}>保存任务</Btn>
     </>
   )

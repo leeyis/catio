@@ -176,7 +176,7 @@ async fn live_shell_task_runs_on_connected_target() {
     let info = results.read().get("t1").cloned().expect("result recorded");
     assert_eq!(info.status, TaskRunStatus::Success, "got: {}", info.summary);
     assert!(
-        info.summary.contains("live-catio-ok"),
+        info.summary == "exit 0",
         "got: {}",
         info.summary
     );

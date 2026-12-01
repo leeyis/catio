@@ -65,7 +65,7 @@ fn input_schema_for_task() -> Value {
             "targetRef": { "type": "string", "description": "target connection id (host/db); defaults to the currently active connection if omitted" },
             "skillIds": { "type": "array", "items": { "type": "string" } },
             "mcpIds": { "type": "array", "items": { "type": "string" } },
-            "policy": { "type": "string", "enum": ["reject", "whitelist", "auto"], "description": "unattended permission policy; defaults to reject" },
+            "policy": { "type": "string", "enum": ["reject", "whitelist"], "description": "unattended policy; defaults to reject. Auto can only be granted by the user in the task editor." },
             "whitelist": { "type": "array", "items": { "type": "string" } },
             "enabled": { "type": "boolean" }
         },
@@ -313,7 +313,10 @@ fn parse_task_lenient(
         ));
     }
 
-    let auto_confirmed = policy == TaskPolicy::Auto;
+    if policy == TaskPolicy::Auto {
+        return Err(AutomationError::Invalid("Auto policy must be confirmed in the task editor".into()));
+    }
+    let auto_confirmed = false;
     let task = ScheduledTask {
         id,
         name,

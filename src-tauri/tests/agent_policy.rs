@@ -1,7 +1,7 @@
 use catio_lib::agent::{
     legacy::{self, LegacyParseError},
-    policy::{PolicyDecision, ToolPolicy},
-    ExecutionMode,
+    policy::{apply_unattended, PolicyDecision, ToolPolicy},
+    ExecutionMode, UnattendedPolicy,
 };
 use serde::Deserialize;
 
@@ -46,6 +46,16 @@ fn manual_mode_hides_terminal_tool() {
         ToolPolicy::authorize(ExecutionMode::Manual, "rm -rf /tmp/demo"),
         PolicyDecision::Hidden
     ));
+}
+
+#[test]
+fn unattended_rules_never_grant_a_hidden_capability() {
+    for mode in [ExecutionMode::Ask, ExecutionMode::Auto] {
+        assert!(matches!(ToolPolicy::authorize_backend(mode, false), PolicyDecision::ApprovalRequired { .. }));
+        for policy in [UnattendedPolicy::Auto, UnattendedPolicy::Whitelist { commands: vec![String::new()] }] {
+            assert_eq!(apply_unattended(ToolPolicy::authorize_backend(mode, true), &policy, ""), PolicyDecision::Hidden);
+        }
+    }
 }
 
 #[test]

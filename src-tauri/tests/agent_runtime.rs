@@ -20,6 +20,49 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+mod common;
+
+#[tokio::test]
+async fn background_choice_uses_an_independent_channel_on_the_authorized_pty_session() {
+    use catio_lib::events::EventSink;
+    use catio_lib::ssh::{conn::{connect_authenticated, AuthMethod, ConnectArgs}, manager::{Session, SessionManager}, term::{term_open_core, term_close_core}};
+    struct TerminalEvents;
+    impl EventSink for TerminalEvents { fn emit(&self, _: &str, _: Value) {} }
+    let addr = common::test_server::start().await;
+    let args = ConnectArgs { host: addr.ip().to_string(), port: addr.port(), user: common::test_server::TEST_USER.into(), auth: AuthMethod::Password, secret: Some(common::test_server::TEST_PW.into()), jump: None };
+    let (handle, _, forwarded, jump) = connect_authenticated(&args).await.unwrap();
+    let sessions = Arc::new(SessionManager::default());
+    let live = sessions.insert("session".into(), Session { handle, host: args.host, user: args.user, terms: Default::default(), forwarded, _jump: jump }).await;
+    let pty = term_open_core("session".into(), 80, 24, Arc::new(TerminalEvents), &sessions, |_| {}).await.unwrap();
+    for (target, command, expected, exit) in [
+        (pty.as_str(), "pwd", ToolResultStatus::Succeeded, Some(0)),
+        (pty.as_str(), "nvidia-smi", ToolResultStatus::Failed, Some(9)),
+        ("a-different-pty", "pwd", ToolResultStatus::Blocked, None),
+    ] {
+        let provider = ScriptedProvider::tool_then_text(command, "done");
+        let runtime = AgentRuntime::new(Arc::new(ScriptedFactory { provider: Arc::new(provider) })).with_background_ssh(sessions.clone());
+        let sink = RecordingSink::default();
+        let mut request = valid_request(ExecutionMode::Ask);
+        request.target_ref = target.into();
+        let turn = runtime.start_turn(actor("local"), request, Arc::new(sink.clone())).await.unwrap();
+        sink.wait_for(|events| events.event_types().contains(&"toolStarted")).await;
+        let choice = serde_json::from_value(json!({"type":"runInBackground", "toolUseId":"tool-1", "sessionId":"session"})).unwrap();
+        runtime.respond(actor("local"), turn, choice).await.unwrap();
+        sink.wait_for_terminal().await;
+        assert_eq!(sink.tool_finished_statuses(), [expected]);
+        if let Some(code) = exit {
+            let envelopes = sink.envelopes.lock();
+            let content = envelopes.iter().find_map(|item| match &item.event { AgentEvent::ToolFinished { result, .. } => Some(&result.content), _ => None }).unwrap();
+            let receipt: Value = serde_json::from_str(content).unwrap();
+            assert_eq!(receipt["exitCode"], code);
+            if code == 0 { assert!(receipt["output"].as_str().unwrap().contains("pwd")); }
+        }
+        assert_eq!(live.lock().await.terms.len(), 1);
+        assert!(live.lock().await.get_term(&pty).is_some());
+    }
+    term_close_core(&sessions, "session", &pty).await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Test seams (public interface only)
 // ---------------------------------------------------------------------------
@@ -714,7 +757,7 @@ async fn run_turn_with(
         request: valid_request(mode),
         provider: Arc::new(provider),
         sink: Arc::new(sink),
-        bridge: Arc::new(NoopBridge),
+        bridge: Arc::new(ScriptedBridge::allow_then_succeed("approved")),
         cancel_token: CancellationToken::new(),
         expected: Arc::new(parking_lot::Mutex::new(
             catio_lib::agent::ExpectedResponse::None,
@@ -2067,7 +2110,7 @@ async fn external_tool_is_dispatched_by_backend_router() {
         !sink.event_types().contains(&"toolExecutionRequested"),
         "frontend must not execute backend tools"
     );
-    assert!(sink.event_types().contains(&"toolProposed"));
+    assert!(sink.event_types().contains(&"approvalRequested"));
 }
 
 #[tokio::test]

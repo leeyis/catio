@@ -2,7 +2,8 @@
 //! One integration test drives a real HTTP round-trip against a loopback
 //! JSON-RPC "MCP server" — no external network.
 
-use async_trait::async_trait;
+#[path = "support/external_mcp.rs"]
+mod external_mcp;
 use catio_lib::agent::engine::ToolRouter;
 use catio_lib::agent::{ApiCredential, ToolResultStatus};
 use catio_lib::automation::mcp_client::McpClient;
@@ -17,9 +18,10 @@ fn mcp(id: &str, url: &str, tools: Vec<&str>, owner: &str) -> McpConnection {
         transport: McpTransport::Http,
         url: url.into(),
         auth: McpAuth::None,
-        credential: ApiCredential::from(format!("sk-{id}")),
+        credential: ApiCredential::from(String::new()),
         tool_allowlist: vec![],
         status: Default::default(),
+        discovered_specs: vec![],
         discovered_tools: tools.into_iter().map(String::from).collect(),
         owner_id: owner.into(),
     }
@@ -42,12 +44,12 @@ fn tool_specs_include_configured_connections_tools() {
             "owner-a",
         ))
         .unwrap();
-    let client = Arc::new(McpClient::new(reqwest::Client::new()));
+    let client = Arc::new(McpClient::new(reqwest::Client::builder().no_proxy().build().unwrap()));
     let router = McpRouter::new(store.clone(), client);
-    let specs = router.tool_specs();
+    let specs = router.tool_specs_for("owner-a");
     let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
-    assert!(names.iter().any(|n| n.as_str() == "read_file"));
-    assert!(names.iter().any(|n| n.as_str() == "write_file"));
+    assert!(names.iter().any(|n| n.ends_with("_read_file")));
+    assert!(names.iter().any(|n| n.ends_with("_write_file")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -71,12 +73,12 @@ async fn scoped_router_only_exposes_allowed_connections() {
             "owner-a",
         ))
         .unwrap();
-    let client = Arc::new(McpClient::new(reqwest::Client::new()));
+    let client = Arc::new(McpClient::new(reqwest::Client::builder().no_proxy().build().unwrap()));
     let router = McpRouter::scoped(store.clone(), client, vec!["m1".into()]);
-    let names: Vec<String> = router.tool_specs().iter().map(|s| s.name.clone()).collect();
-    assert!(names.iter().any(|n| n.as_str() == "read_file"));
+    let names: Vec<String> = router.tool_specs_for("owner-a").iter().map(|s| s.name.clone()).collect();
+    assert!(names.iter().any(|n| n.ends_with("_read_file")));
     assert!(
-        !names.iter().any(|n| n.as_str() == "github_api"),
+        !names.iter().any(|n| n.ends_with("_github_api")),
         "scoped router leaked other connection tools"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -84,40 +86,22 @@ async fn scoped_router_only_exposes_allowed_connections() {
 
 #[tokio::test]
 async fn dispatch_resolves_tool_to_owners_connection_and_calls_over_http() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (url, handle) = external_mcp::fixture(false).await;
     let dir = std::env::temp_dir().join(format!("catio-mr-live-{}", std::process::id()));
-
-    let handle = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 8192];
-        let _ = sock.read(&mut buf).await.unwrap();
-        // Respond to any request (initialize/tools/call) with a tools/call result.
-        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"file: hello"}],"isError":false}}"#;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = sock.write_all(resp.as_bytes()).await;
-    });
-
     let store = store_in(&dir);
-    let url = format!("http://{addr}/mcp");
     store
         .upsert_mcp(&mcp("m1", &url, vec!["read_file"], "owner-a"))
         .unwrap();
-    let client = Arc::new(McpClient::new(reqwest::Client::new()));
+    let client = Arc::new(McpClient::new(reqwest::Client::builder().no_proxy().build().unwrap()));
     let router = McpRouter::new(store.clone(), client);
 
     let result = router
-        .dispatch("u1", "owner-a", "read_file", json!({ "path": "/a" }))
+        .dispatch("u1", "owner-a", &router.tool_specs_for("owner-a")[0].name, json!({ "path": "/a" }))
         .await
         .expect("dispatched");
     assert_eq!(result.status, ToolResultStatus::Succeeded);
     assert!(result.content.contains("hello"), "got: {}", result.content);
-    handle.await.unwrap();
+    handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -133,7 +117,7 @@ async fn dispatch_ignores_other_owners_connections() {
             "owner-a",
         ))
         .unwrap();
-    let client = Arc::new(McpClient::new(reqwest::Client::new()));
+    let client = Arc::new(McpClient::new(reqwest::Client::builder().no_proxy().build().unwrap()));
     let router = McpRouter::new(store.clone(), client);
     // Owner B doesn't own m1 → no match → falls through.
     let result = router
@@ -155,9 +139,25 @@ async fn unknown_tool_falls_through() {
             "owner-a",
         ))
         .unwrap();
-    let client = Arc::new(McpClient::new(reqwest::Client::new()));
+    let client = Arc::new(McpClient::new(reqwest::Client::builder().no_proxy().build().unwrap()));
     let router = McpRouter::new(store.clone(), client);
     let result = router.dispatch("u1", "owner-a", "nope", json!({})).await;
     assert!(result.is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_remote_names_are_distinct_and_do_not_bypass_the_allowlist() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(AutomationStore::open(directory.path()));
+    for id in ["a", "b"] {
+        let mut connection = mcp(id, "http://localhost", vec!["same", "hidden"], "alice");
+        connection.tool_allowlist = vec!["same".into()];
+        store.upsert_mcp(&connection).unwrap();
+    }
+    let router = McpRouter::new(store, Arc::new(McpClient::new(reqwest::Client::new())));
+    let specs = router.tool_specs_for("alice");
+    assert_eq!(specs.len(), 2);
+    assert_ne!(specs[0].name, specs[1].name);
+    assert!(router.tool_specs_for("bob").is_empty());
 }

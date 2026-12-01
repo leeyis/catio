@@ -15,6 +15,7 @@ import { classifyAiSqlExecution } from '../../services/aiSqlExecutionPolicy'
 import type { Connection } from '../../services/types'
 import type { Conversation } from '../../state/conversations'
 import { PanelShell } from './PanelShell'
+import { AgentToolCard } from './AgentToolCard'
 import { ConfirmModal } from '../modals/ConfirmModal'
 import { useAgentWorkspace } from '../../state/agentWorkspace'
 import { isTauri } from '../../services/transport'
@@ -49,6 +50,14 @@ export interface AIPanelProps {
   conversation?: Conversation
   /** True while a send is streaming for the active conversation. */
   busy?: boolean
+  skills?: ReadonlyArray<{ id: string; name: string; version: number }>
+  queued?: ReadonlyArray<{ id: string; preview: string }>
+  onEditQueue?: () => void
+  onSaveQueued?: (id: string, preview: string) => void
+  onSample?: () => void
+  queuePaused?: boolean
+  onRemoveQueued?: (id: string) => void
+  onResumeQueue?: () => void
   /** Tool calls the Agent made this turn (MCP/skill/terminal), for a detail block. */
   toolCalls?: import('../../services/agentRuntime').AgentToolCall[]
   /** Past conversations for the active tab's host (newest first). */
@@ -56,7 +65,7 @@ export interface AIPanelProps {
   /** Send a user message in the current conversation. `hasSelection` is true when
    * the message carries user-selected text (attachment), so the agent can skip
    * injecting the terminal buffer tail — the user already pointed at the context. */
-  onSend?: (text: string, opts?: { hasSelection?: boolean }) => void
+  onSend?: (text: string, opts?: { hasSelection?: boolean; skillRef?: string; preview?: string }) => void | boolean
   /** Abort the in-flight streaming response (wired by App). */
   onAbort?: () => void
   /** Start a fresh conversation for the active tab's host. */
@@ -491,7 +500,7 @@ interface MentionTable {
   kind: 'table' | 'view'
 }
 
-export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', conn, connId, engine, attachment, onClearAttachment, onInsert, canInsert, onOpenSettings, conversation, busy = false, history = [], onSend, onAbort, onNewConversation, onRestoreConversation, onDeleteConversation, fileActivity = [], toolCalls }: AIPanelProps) {
+export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', conn, connId, engine, attachment, onClearAttachment, onInsert, canInsert, onOpenSettings, conversation, busy = false, skills = [], queued = [], onEditQueue, onSaveQueued, onSample, queuePaused, onRemoveQueued, onResumeQueue, history = [], onSend, onAbort, onNewConversation, onRestoreConversation, onDeleteConversation, fileActivity = [], toolCalls }: AIPanelProps) {
   const workspace = useAgentWorkspace()
   const { t } = useTranslation()
   const { config: cfg, update: updateAgentConfig } = useAgentConfig()
@@ -507,6 +516,10 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
     { value: 'auto' as const, label: t('panels.agentExecutionAuto'), hint: t('panels.agentExecutionAutoHint') },
   ]
   const selectedExecution = executionOptions.find(option => option.value === cfg.executionMode) ?? executionOptions[0]
+  const [editingFollowup, setEditingFollowup] = useState<{ id: string; text: string } | null>(null)
+  useEffect(() => setEditingFollowup(null), [contextKey, conversation?.id])
+  const [skillRef, setSkillRef] = useState('')
+  useEffect(() => setSkillRef(''), [contextKey, conversation?.id])
   const [draft, setDraft] = useState('')
   const [histOpen, setHistOpen] = useState(false)
   const [executionMenuOpen, setExecutionMenuOpen] = useState(false)
@@ -543,7 +556,7 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
     setPreparing(false)
     setSendError(null)
     return invalidatePreparation
-  }, [contextKey, mode, conn?.id, connId, conversation?.id, visible, attachment, busy])
+  }, [contextKey, mode, conn?.id, connId, conversation?.id, visible, attachment])
 
   const msgs = conversation?.messages ?? []
 
@@ -679,7 +692,7 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
 
   async function send() {
     const text = draft.trim()
-    if (!text || !cfg.model || busy || !onSend || !hasTarget || !visible || pendingPreparation.current) return
+    if (!text || !cfg.model || !onSend || !hasTarget || !visible || pendingPreparation.current) return
     const token = { timer: setTimeout(() => {
       if (pendingPreparation.current !== token) return
       cancelPreparation()
@@ -713,13 +726,14 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
         }
       }
       if (!isCurrent()) return
-      onSend(userContent, { hasSelection })
+      if (onSend(userContent, { hasSelection, ...(userContent !== text && onEditQueue ? { preview: text } : {}), ...(skillRef ? { skillRef } : {}) }) === false) { setSendError(t('panels.queueNotAccepted')); return }
       // Only consume the snapshot after every explicitly requested table is available.
       // Failures keep the entire draft/context intact and never reach the model.
       if (attachment) onClearAttachment()
       setSelectedTables([])
       setHistOpen(false)
       setDraft('')
+      setSkillRef('')
     } catch {
       if (isCurrent()) setSendError(t('panels.contextLoadFailed'))
     } finally {
@@ -730,7 +744,7 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
       e.preventDefault()
-      void send()
+      if (!e.repeat) void send()
     }
   }
 
@@ -741,9 +755,9 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
       actions={hasTarget
         ? (
           <>
-            <IconBtn name="plus" size={15} variant="bare" title={t('panels.newConversation')} disabled={busy || preparing} onClick={() => onNewConversation?.()} />
+            <IconBtn name="plus" size={15} variant="bare" title={t('panels.newConversation')} disabled={busy || preparing || queued.length > 0} onClick={() => onNewConversation?.()} />
             <div style={{ position: 'relative' }}>
-              <IconBtn name="history" size={15} variant="bare" title={t('panels.conversationHistory')} active={histOpen} disabled={busy || preparing} onClick={() => setHistOpen(o => !o)} />
+              <IconBtn name="history" size={15} variant="bare" title={t('panels.conversationHistory')} active={histOpen} disabled={busy || preparing || queued.length > 0} onClick={() => setHistOpen(o => !o)} />
               {histOpen && (
                 <HistoryDropdown history={history} currentId={conversation?.id} onClose={() => setHistOpen(false)}
                   onRestore={onRestoreConversation} onDelete={onDeleteConversation} />
@@ -800,7 +814,6 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
               const isAsst = m.role === 'assistant'
               const tools = isAsst ? (toolCalls ?? []).filter(c => c.afterMsg === ai) : []
               if (isAsst) ai += 1
-              const ok = (s?: string) => s === 'succeeded' || s === 'success'
               return (
                 <div key={i} className="col" style={{ gap: 10 }}>
                   {m.role === 'user'
@@ -808,27 +821,7 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
                         onAskAgain={onSend ? text => onSend(text, { hasSelection: false }) : undefined} />
                     : <AssistantMessage text={m.content} mode={mode} conn={conn} onInsert={onInsert} canInsert={canInsert}
                         isStreaming={busy && i === msgs.length - 1} />}
-                  {tools.map(tc => (
-                    <details key={tc.id} style={{ border: '1px solid var(--border-hairline)', borderRadius: 8, background: 'var(--surface-subtle)', overflow: 'hidden' }}>
-                      <summary style={{ cursor: 'pointer', padding: '7px 10px', display: 'flex', alignItems: 'center', gap: 6, listStyle: 'none' }}>
-                        <Icon name="zap" size={12} style={{ color: 'var(--signal-violet)', flex: 'none' }} />
-                        <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{tc.name || tc.id}</span>
-                        {tc.status && (
-                          <span className="chip" style={{ background: ok(tc.status) ? 'color-mix(in srgb, var(--signal-green) 14%, transparent)' : 'color-mix(in srgb, var(--signal-rose) 14%, transparent)', color: ok(tc.status) ? 'var(--signal-green)' : 'var(--signal-rose)' }}>{tc.status}</span>
-                        )}
-                        <span className="grow" />
-                        <Icon name="chevron-down" size={12} style={{ color: 'var(--text-faint)' }} />
-                      </summary>
-                      <div style={{ padding: '0 10px 8px', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        {tc.input !== undefined && (
-                          <pre className="mono" style={{ margin: 0, fontSize: 10.5, whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: 'var(--text-tertiary)' }}>{typeof tc.input === 'string' ? tc.input : JSON.stringify(tc.input)}</pre>
-                        )}
-                        {tc.result ? (
-                          <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-faint)', wordBreak: 'break-all' }}>{String(tc.result).slice(0, 300)}</span>
-                        ) : null}
-                      </div>
-                    </details>
-                  ))}
+                  {tools.map(tool => <AgentToolCard key={tool.id} call={tool} />)}
                 </div>
               )
             })
@@ -842,6 +835,21 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
       )}
       {/* composer */}
       <div style={{ padding: 10, borderTop: '1px solid var(--border-hairline)', position: 'relative' }}>
+        {skills.length > 0 && <select aria-label={t('panels.messageSkill')} disabled={preparing} value={skillRef} onChange={event => setSkillRef(event.target.value)} style={{ maxWidth: '100%', color: 'var(--text-secondary)', background: 'var(--surface-card)' }}>
+          <option value="">{t('panels.messageSkill')}</option>
+          {skills.map(skill => <option key={skill.id} value={`${skill.id}@v${skill.version}`}>{skill.name} · v{skill.version}</option>)}
+        </select>}
+        {queued.length > 0 && <div style={{ maxHeight: 115, overflowY: 'auto', fontSize: 12, paddingBottom: 5 }}>
+          <div role="status">{t(queuePaused ? 'panels.queuePaused' : 'panels.queueCount', { count: queued.length })}
+            {queuePaused && !busy && !editingFollowup && <button className="btn sm" onClick={onResumeQueue}>{t('panels.queueResume')}</button>}</div>
+          {queued.map(item => editingFollowup?.id === item.id ? <div className="row gap4" key={item.id}>
+            <textarea className="grow" rows={2} autoFocus aria-label={t('panels.queueText')} value={editingFollowup.text} onChange={event => setEditingFollowup({ id: item.id, text: event.target.value })} onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) setEditingFollowup(null) }} />
+            <button className="btn sm" disabled={!editingFollowup.text.trim()} onClick={() => { onSaveQueued?.(item.id, editingFollowup.text.trim()); setEditingFollowup(null) }}>{t('panels.queueSave')}</button>
+            <IconBtn name="x" size={12} variant="bare" title={t('panels.cancel')} onClick={() => setEditingFollowup(null)} />
+          </div> : <div className="row gap4" key={item.id}><span className="ell grow" title={item.preview}>{item.preview.split('\n')[0]}</span>
+            <IconBtn name="pencil" size={12} variant="bare" title={t('panels.queueEdit')} onClick={() => { onEditQueue?.(); setEditingFollowup({ id: item.id, text: item.preview }) }} />
+            <IconBtn name="x" size={12} variant="bare" title={t('panels.queueRemove')} onClick={() => onRemoveQueued?.(item.id)} /></div>)}
+        </div>}
         {sendError && <div role="alert" style={{ fontSize: 12, color: 'var(--signal-red)', padding: '4px 2px 8px' }}>{sendError}</div>}
         {preparing && <div role="status" style={{ fontSize: 12, color: 'var(--text-tertiary)', padding: '4px 2px 8px' }}>{t('panels.contextPreparing')}</div>}
         {/* @ 选表下拉 — anchored above the composer (SQL mode only). */}
@@ -966,10 +974,10 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
               <button className="icon-btn bare" style={{ width: 26, height: 26, flex: 'none' }} title={t('panels.selectModel')} onClick={() => onOpenSettings?.()}><Icon name="box" size={14} /></button>
               <span className="ell" title={cfg.model || t('panels.modelInfo')} style={{ flex: 1, minWidth: 0, fontSize: 11, color: 'var(--text-faint)', alignSelf: 'center' }}>{cfg.model || t('panels.modelInfo')}</span>
             </div>
+            {busy && onSample && <button className="btn sm" title={t('panels.sampleHint')} onClick={onSample}>{t('panels.sampleNow')}</button>}
+            {busy && <button className="btn sm" style={{ width: 32, padding: 0, flex: 'none', color: 'var(--signal-red)' }} title={t('panels.stop')} onClick={() => onAbort?.()}><Icon name="square" size={13} /></button>}
             {preparing ? <button className="btn sm" title={t('panels.contextCancel')} onClick={cancelPreparation}>{t('panels.contextCancel')}</button>
-              : busy
-              ? <button className="btn sm" style={{ width: 32, padding: 0, flex: 'none', background: 'var(--signal-red, #e5484d)', color: '#fff', borderColor: 'var(--signal-red, #e5484d)' }} title={t('panels.stop')} onClick={() => onAbort?.()}><Icon name="square" size={13} /></button>
-              : <button className="btn btn-primary sm" style={{ width: 32, padding: 0, flex: 'none' }} title={t('panels.send')} disabled={!cfg.model || !draft.trim() || !onSend} onClick={() => void send()}><Icon name="send" size={14} /></button>}
+              : <button className="btn btn-primary sm" title={t(busy || queued.length ? 'panels.queueAdd' : 'panels.send')} disabled={!cfg.model || !draft.trim() || !onSend} onClick={() => void send()}>{busy || queued.length ? t('panels.queueAdd') : <Icon name="send" size={14} />}</button>}
           </div>
         </div>
       </div>

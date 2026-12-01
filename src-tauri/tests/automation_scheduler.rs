@@ -209,6 +209,12 @@ async fn scheduler_fires_once_and_skips_overlap() {
     );
 
     scheduler.stop();
+    let reopened = Arc::new(AutomationStore::open(&dir));
+    let after_restart = Scheduler::new(reopened, Arc::new(dispatcher.clone()));
+    after_restart.start(std::time::Duration::from_millis(10));
+    tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+    after_restart.stop();
+    assert_eq!(dispatcher.calls.lock().len(), 1, "once replayed after restart");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

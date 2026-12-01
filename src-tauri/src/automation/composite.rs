@@ -27,6 +27,10 @@ impl ToolRouter for CompositeRouter {
         self.routers.iter().flat_map(|r| r.tool_specs()).collect()
     }
 
+    fn destination(&self, owner: &str, name: &str) -> Option<String> { self.routers.iter().find_map(|router| router.destination(owner, name)) }
+
+    fn tool_specs_for(&self, owner: &str) -> Vec<ToolSpec> { self.routers.iter().flat_map(|router| router.tool_specs_for(owner)).collect() }
+
     async fn dispatch(
         &self,
         tool_use_id: &str,

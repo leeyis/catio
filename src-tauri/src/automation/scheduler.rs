@@ -98,7 +98,7 @@ pub fn should_fire(
                 None => true,
                 // Coarse anti-re-fire: once this minute has fired, wait for a
                 // later minute even if `now` is still within it.
-                Some(last) => last < now - chrono::Duration::seconds(59),
+                Some(last) => last.timestamp().div_euclid(60) < now.timestamp().div_euclid(60),
             }
         }
         TaskTrigger::Once { at } => {
@@ -118,7 +118,6 @@ struct SchedulerInner {
     repo: Arc<AutomationStore>,
     dispatch: Arc<dyn TaskDispatcher>,
     running: RwLock<HashMap<String, ()>>,
-    last_fired: RwLock<HashMap<String, DateTime<Utc>>>,
     last_tick: RwLock<Option<DateTime<Utc>>>,
 }
 
@@ -135,7 +134,6 @@ impl Scheduler {
                 repo,
                 dispatch,
                 running: RwLock::new(HashMap::new()),
-                last_fired: RwLock::new(HashMap::new()),
                 last_tick: RwLock::new(None),
             }),
             handle: std::sync::Mutex::new(None),
@@ -184,12 +182,10 @@ fn tick_once(inner: Arc<SchedulerInner>, now: DateTime<Utc>) {
         if inner.running.read().contains_key(&task.id) {
             continue; // overlap → skip
         }
-        let last = inner.last_fired.read().get(&task.id).copied();
-        if !should_fire(&task, last, now) {
+        if !matches!(inner.repo.runs.claim(&task, now), Ok(true)) {
             continue;
         }
         inner.running.write().insert(task.id.clone(), ());
-        inner.last_fired.write().insert(task.id.clone(), now);
         let dispatch = inner.dispatch.clone();
         let inner_task = inner.clone();
         let id = task.id.clone();

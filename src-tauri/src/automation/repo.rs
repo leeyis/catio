@@ -17,6 +17,7 @@ const MCPS_FILE: &str = "mcps.json";
 /// by one write lock, consistent with the small scale of this data.
 pub struct AutomationStore {
     dir: PathBuf,
+    pub runs: super::runs::TaskRuns,
     inner: RwLock<StoreInner>,
 }
 
@@ -44,6 +45,7 @@ impl AutomationStore {
         let disk = load_shape(dir);
         Self {
             dir: dir.to_path_buf(),
+            runs: super::runs::TaskRuns::open(dir),
             inner: RwLock::new(StoreInner {
                 tasks: disk.tasks,
                 skills: disk.skills,
@@ -67,8 +69,14 @@ impl AutomationStore {
 
     pub fn upsert_task(&self, task: &ScheduledTask) -> Result<(), AutomationError> {
         task.validate()?;
+        let mut task = task.clone();
+        for reference in &mut task.skill_ids {
+            let skill = self.selected_skill(&task.owner_id, task.target_ref.as_deref().unwrap_or(""), reference).ok_or_else(|| AutomationError::Invalid("selected skill unavailable for this target".into()))?;
+            *reference = format!("{}@v{}", skill.id, skill.version);
+        }
         let mut g = self.inner.write();
         if let Some(existing) = g.tasks.iter_mut().find(|t| t.id == task.id) {
+            if existing.owner_id != task.owner_id { return Err(AutomationError::Invalid("task owner mismatch".into())); }
             *existing = task.clone();
         } else {
             g.tasks.push(task.clone());
@@ -83,6 +91,7 @@ impl AutomationStore {
             .iter()
             .position(|t| t.id == id && t.owner_id == owner)
             .ok_or_else(|| AutomationError::NotFound(id.into()))?;
+        self.runs.forget(id).map_err(AutomationError::Storage)?;
         g.tasks.remove(pos);
         self.save_locked(&g)
     }
@@ -111,6 +120,7 @@ impl AutomationStore {
             .iter_mut()
             .find(|t| t.id == id && t.owner_id == owner)
             .ok_or_else(|| AutomationError::NotFound(id.into()))?;
+        if !task.enabled && enabled { self.runs.forget(id).map_err(AutomationError::Storage)?; }
         task.enabled = enabled;
         self.save_locked(&g)
     }
@@ -118,13 +128,32 @@ impl AutomationStore {
     // ---- skills ----
 
     pub fn list_skills(&self, owner: &str) -> Vec<Skill> {
-        self.inner
-            .read()
-            .skills
-            .iter()
-            .filter(|s| s.owner_id == owner)
-            .cloned()
-            .collect()
+        let guard = self.inner.read();
+        let mut seen = std::collections::HashSet::new();
+        guard.skills.iter().rev().filter(|skill| skill.owner_id == owner && seen.insert(&skill.id)).cloned().collect()
+    }
+
+    pub fn selected_skill(&self, owner: &str, target: &str, reference: &str) -> Option<Skill> {
+        let guard = self.inner.read();
+        let (id, version) = reference.rsplit_once("@v").and_then(|(id, version)| Some((id, Some(version.parse::<u32>().ok()?)))).unwrap_or((reference, None));
+        let applies = |skill: &Skill| skill.scope == super::SkillScope::Global || (!target.is_empty() && skill.target_ref.as_deref() == Some(target));
+        let latest = guard.skills.iter().rev().find(|skill| skill.owner_id == owner && skill.id == id)?;
+        if !latest.enabled || !applies(latest) { return None; }
+        if let Some(version) = version {
+            return guard.skills.iter().find(|skill| skill.id == id && skill.owner_id == owner && skill.version == version && applies(skill)).cloned();
+        }
+        Some(latest.clone())
+    }
+
+    pub fn rollback_skill(&self, owner: &str, id: &str, expected: u32) -> Result<(), AutomationError> {
+        let mut guard = self.inner.write();
+        let mut chain = guard.skills.iter().rev().filter(|skill| skill.id == id && skill.owner_id == owner);
+        let current = chain.next().filter(|skill| skill.version == expected).ok_or_else(|| AutomationError::Invalid("skill changed; refresh first".into()))?;
+        let mut restored = chain.next().cloned().ok_or_else(|| AutomationError::Invalid("no earlier skill version".into()))?;
+        restored.version = current.version.checked_add(1).ok_or_else(|| AutomationError::Invalid("version overflow".into()))?;
+        restored.enabled = current.enabled;
+        guard.skills.push(restored);
+        self.save_locked(&guard)
     }
 
     pub fn upsert_skill(&self, skill: &Skill) -> Result<(), AutomationError> {
@@ -144,29 +173,20 @@ impl AutomationStore {
             ));
         }
         let mut g = self.inner.write();
-        if let Some(existing) = g.skills.iter_mut().find(|s| s.id == skill.id) {
-            // Immutable versions: an edit never overwrites an equal-or-stale
-            // version — it publishes a new one. (History of old versions is a
-            // later-stage concern; P0 keeps the current version + bump count.)
-            let mut updated = skill.clone();
-            if updated.version <= existing.version {
-                updated.version = existing.version + 1;
-            }
-            *existing = updated;
-        } else {
-            g.skills.push(skill.clone());
+        let mut next = skill.clone();
+        if let Some(current) = g.skills.iter().rev().find(|stored| stored.id == skill.id) {
+            if current.owner_id != skill.owner_id { return Err(AutomationError::Invalid("skill owner mismatch".into())); }
+            next.version = current.version.checked_add(1).ok_or_else(|| AutomationError::Invalid("version overflow".into()))?;
         }
+        g.skills.push(next);
         self.save_locked(&g)
     }
 
     pub fn delete_skill(&self, owner: &str, id: &str) -> Result<(), AutomationError> {
         let mut g = self.inner.write();
-        let pos = g
-            .skills
-            .iter()
-            .position(|s| s.id == id && s.owner_id == owner)
-            .ok_or_else(|| AutomationError::NotFound(id.into()))?;
-        g.skills.remove(pos);
+        let before = g.skills.len();
+        g.skills.retain(|skill| skill.id != id || skill.owner_id != owner);
+        if g.skills.len() == before { return Err(AutomationError::NotFound(id.into())); }
         self.save_locked(&g)
     }
 
@@ -179,7 +199,7 @@ impl AutomationStore {
         let mut g = self.inner.write();
         let skill = g
             .skills
-            .iter_mut()
+            .iter_mut().rev()
             .find(|s| s.id == id && s.owner_id == owner)
             .ok_or_else(|| AutomationError::NotFound(id.into()))?;
         skill.enabled = enabled;
@@ -212,6 +232,10 @@ impl AutomationStore {
             return Err(AutomationError::Invalid("mcp url is required".into()));
         }
         let mut g = self.inner.write();
+        if let Some(existing) = g.mcps.iter().find(|item| item.id == mcp.id) {
+            if existing.owner_id != mcp.owner_id { return Err(AutomationError::Invalid("MCP owner mismatch".into())); }
+            if existing.url != mcp.url || existing.auth != mcp.auth { g.mcp_creds.remove(&mcp.id); }
+        }
         if let Some(existing) = g.mcps.iter_mut().find(|m| m.id == mcp.id) {
             *existing = mcp.clone();
         } else {
@@ -222,6 +246,15 @@ impl AutomationStore {
             g.mcp_creds.insert(mcp.id.clone(), mcp.credential.clone());
         }
         self.save_locked(&g)
+    }
+
+    pub fn refresh_discovery(&self, conn: &McpConnection, specs: &[crate::agent::types::ToolSpec]) -> Result<(), AutomationError> {
+        let mut guard = self.inner.write();
+        let Some(saved) = guard.mcps.iter_mut().find(|saved| saved.id == conn.id && saved.owner_id == conn.owner_id && saved.url == conn.url && saved.auth == conn.auth) else { return Ok(()); };
+        saved.discovered_tools = specs.iter().map(|spec| spec.name.clone()).collect();
+        saved.discovered_specs = specs.to_vec();
+        saved.status = super::McpStatus::Connected;
+        self.save_locked(&guard)
     }
 
     pub fn delete_mcp(&self, owner: &str, id: &str) -> Result<(), AutomationError> {
@@ -238,6 +271,12 @@ impl AutomationStore {
 
     /// Session-only credential for an MCP connection. Returns `None` if the
     /// owner never supplied one this session (or the connection is unknown).
+    pub fn mcp_credential_for(&self, conn: &McpConnection) -> Option<ApiCredential> {
+        let guard = self.inner.read();
+        guard.mcps.iter().find(|saved| saved.owner_id == conn.owner_id && saved.id == conn.id && saved.url == conn.url && saved.auth == conn.auth)?;
+        guard.mcp_creds.get(&conn.id).cloned()
+    }
+
     pub fn mcp_credential(&self, owner: &str, id: &str) -> Option<ApiCredential> {
         let g = self.inner.read();
         let owned = g.mcps.iter().any(|m| m.id == id && m.owner_id == owner);

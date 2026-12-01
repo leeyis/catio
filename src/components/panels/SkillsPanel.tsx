@@ -6,6 +6,7 @@ import { PanelShell } from './PanelShell'
 import { AutoModal, SearchSelect, type TargetOption } from './AutoModal'
 import {
   automationDeleteSkill,
+  automationRollbackSkill,
   automationImportSkill,
   automationInstallSkill,
   automationListSkills,
@@ -72,6 +73,7 @@ export function SkillsPanel({ onClose, targets }: { onClose: () => void; targets
               <span className="ell" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>{s.promptTemplate}</span>
               <div className="row gap6" style={{ marginTop: 2 }}>{riskChip(s.riskPolicy)}</div>
             </div>
+            {s.version > 1 && <button className="btn sm" onClick={() => { if (window.confirm(t('panels.skillRollbackConfirm'))) void automationRollbackSkill(s.id, s.version).then(refresh).catch(() => window.alert(t('panels.skillRollbackFailed'))) }}>{t('panels.skillRollback')}</button>}
             <button className={`toggle ${s.enabled ? 'on' : ''}`} aria-pressed={s.enabled} onClick={() => toggle(s, !s.enabled)}><span className="knob" /></button>
             <IconBtn name="trash-2" size={14} variant="bare" onClick={() => remove(s)} />
           </div>

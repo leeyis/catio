@@ -46,6 +46,11 @@ pub enum PolicyDecision {
 pub struct ToolPolicy;
 
 impl ToolPolicy {
+    pub fn authorize_backend(mode: ExecutionMode, unattended: bool) -> PolicyDecision {
+        if mode == ExecutionMode::Manual || unattended { return PolicyDecision::Hidden; }
+        PolicyDecision::ApprovalRequired { risk: ToolRisk { sensitive: true, reasons: vec!["externalAction".into()] }, reason: "externalAction".into() }
+    }
+
     pub fn authorize_file(mode: ExecutionMode, replacing: bool) -> PolicyDecision {
         let risk = ToolRisk {
             sensitive: replacing,
@@ -106,6 +111,9 @@ pub fn apply_unattended(
     policy: &UnattendedPolicy,
     command: &str,
 ) -> PolicyDecision {
+    if decision == PolicyDecision::Hidden {
+        return PolicyDecision::Hidden;
+    }
     match policy {
         UnattendedPolicy::Auto => match decision {
             PolicyDecision::ApprovalRequired { risk, .. } => PolicyDecision::Allowed { risk },

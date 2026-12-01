@@ -30,6 +30,7 @@ fn mcp(id: &str, tools: Vec<&str>) -> McpConnection {
         credential: ApiCredential::from(format!("sk-{id}")),
         tool_allowlist: vec![],
         status: Default::default(),
+        discovered_specs: vec![],
         discovered_tools: tools.into_iter().map(String::from).collect(),
         owner_id: "owner-a".into(),
     }
@@ -70,11 +71,13 @@ async fn composite_exposes_both_task_crud_and_mcp_tools() {
     ]));
 
     // Both tool families are advertised.
-    let specs = composite.tool_specs();
+    let specs = composite.tool_specs_for("owner-a");
     let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
-    for want in ["list_tasks", "create_task", "delete_task", "read_file"] {
+    for want in ["list_tasks", "create_task", "delete_task"] {
         assert!(names.iter().any(|n| n == want), "missing {want}: {names:?}");
     }
+
+    let tool_name = names.iter().find(|name| name.ends_with("_read_file")).unwrap();
 
     // Task CRUD routes to the task router (owner-scoped store operation).
     let created = composite
@@ -90,7 +93,7 @@ async fn composite_exposes_both_task_crud_and_mcp_tools() {
     // External-MCP tool name falls through task router → handled by McpRouter
     // (unreachable URL → still returns Some with a Failed status, not None).
     let mcp_res = composite
-        .dispatch("u2", "owner-a", "read_file", json!({ "path": "/a" }))
+        .dispatch("u2", "owner-a", tool_name, json!({ "path": "/a" }))
         .await
         .expect("mcp tool dispatched");
     assert_eq!(mcp_res.status, ToolResultStatus::Failed); // unreachable URL → failed, but handled

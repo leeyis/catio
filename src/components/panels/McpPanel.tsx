@@ -6,6 +6,7 @@ import { PanelShell } from './PanelShell'
 import { AutoModal } from './AutoModal'
 import {
   automationAddMcp,
+  type DiscoveredTool,
   automationDeleteMcp,
   automationListMcps,
   automationTestMcp,
@@ -39,7 +40,7 @@ export function McpPanel({ onClose }: { onClose: () => void }) {
     try {
       const tools = await automationTestMcp(m)
       // Refresh the in-memory list so the chip/工具数 update for this save session.
-      setMcps(prev => prev.map(x => x.id === m.id ? { ...x, status: 'connected', discoveredTools: tools } : x))
+      setMcps(prev => prev.map(x => x.id === m.id ? { ...x, status: 'connected', discoveredTools: tools.map(tool => tool.name), discoveredSpecs: tools } : x))
     } catch {
       setMcps(prev => prev.map(x => x.id === m.id ? { ...x, status: 'error' } : x))
     } finally {
@@ -113,13 +114,14 @@ function McpFormModal({ onClose, onDone }: { onClose: () => void; onDone: () => 
   const [url, setUrl] = useState('')
   const [auth, setAuth] = useState<McpAuth>('none')
   const [credential, setCredential] = useState('')
-  const [tools, setTools] = useState<string[] | null>(null)
+  const [tools, setTools] = useState<DiscoveredTool[] | null>(null)
   const [error, setError] = useState('')
   const [testing, setTesting] = useState(false)
 
+  const [id] = useState(() => `mcp-${crypto.randomUUID()}`)
   const conn = (): Omit<McpConnection, 'ownerId'> => ({
-    id: `mcp-${Date.now()}`, name, transport: 'http', url, auth, credential,
-    toolAllowlist: [], status: tools ? 'connected' : 'disconnected', discoveredTools: tools ?? [],
+    id, name, transport: 'http', url, auth, credential,
+    toolAllowlist: [], status: tools ? 'connected' : 'disconnected', discoveredTools: tools?.map(tool => tool.name) ?? [], discoveredSpecs: tools ?? [],
   })
 
   const test = async () => {
@@ -141,7 +143,7 @@ function McpFormModal({ onClose, onDone }: { onClose: () => void; onDone: () => 
     <AutoModal title={t('panels.mcpAdd')} onClose={onClose}
       footer={<>
         <Btn variant="secondary" onClick={onClose}>{t('panels.cancel')}</Btn>
-        <Btn variant="primary" onClick={save}>保存</Btn>
+        <Btn variant="primary" onClick={save} disabled={testing}>保存</Btn>
       </>}>
       <div className="col gap4">
         <span style={label}>名称</span>
@@ -155,14 +157,14 @@ function McpFormModal({ onClose, onDone }: { onClose: () => void; onDone: () => 
       </div>
       <div className="col gap4">
         <span style={label}>Endpoint URL</span>
-        <input style={input} className="mono" value={url} onChange={e => setUrl(e.target.value)} placeholder="http://127.0.0.1:8080/mcp" />
+        <input style={input} className="mono" value={url} disabled={testing} onChange={e => { setTools(null); setUrl(e.target.value) }} placeholder="http://127.0.0.1:8080/mcp" />
       </div>
       <div className="col gap4">
         <span style={label}>认证</span>
-        <Segmented size="sm" value={auth} onChange={v => setAuth(v as McpAuth)}
+        <Segmented size="sm" value={auth} onChange={v => { if (!testing) { setTools(null); setAuth(v as McpAuth) } }}
           options={[{ value: 'none', label: '无' }, { value: 'bearer', label: 'Bearer' }, { value: 'header', label: 'Header' }]} />
         {auth !== 'none' && (
-          <input style={input} className="mono" value={credential} onChange={e => setCredential(e.target.value)} placeholder="sk-…（仅本会话内存，不落盘）" />
+          <input style={input} className="mono" type="password" value={credential} disabled={testing} onChange={e => { setTools(null); setCredential(e.target.value) }} placeholder="sk-…（仅本会话内存，不落盘）" />
         )}
       </div>
       <Btn size="sm" variant="secondary" onClick={test} disabled={testing}>{testing ? '测试中…' : t('panels.mcpTest')}</Btn>
@@ -170,7 +172,7 @@ function McpFormModal({ onClose, onDone }: { onClose: () => void; onDone: () => 
         <div className="col gap4">
           <span style={label}>发现 {tools.length} 个工具</span>
           <div className="col" style={{ gap: 3 }}>
-            {tools.map(tool => <span key={tool} className="mono" style={{ fontSize: 11, background: 'var(--surface-sunken)', padding: '3px 8px', borderRadius: 6 }}>{tool}</span>)}
+            {tools.map(tool => <span key={tool.name} className="mono" style={{ fontSize: 11, background: 'var(--surface-sunken)', padding: '3px 8px', borderRadius: 6 }}>{tool.name}</span>)}
           </div>
         </div>
       )}

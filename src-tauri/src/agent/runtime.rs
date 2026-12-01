@@ -41,6 +41,7 @@ struct ActiveTurn {
 /// Deep module holding the active Turn registry; desktop, server and tests
 /// share this one surface.
 pub struct AgentRuntime {
+    background_ssh: Option<Arc<crate::ssh::manager::SessionManager>>,
     local_workspaces: Option<Arc<super::local_files::LocalWorkspaces>>,
     turns: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     factory: Arc<dyn ProviderFactory>,
@@ -53,6 +54,7 @@ pub struct AgentRuntime {
 impl AgentRuntime {
     pub fn new(factory: Arc<dyn ProviderFactory>) -> Self {
         Self {
+            background_ssh: None,
             local_workspaces: None,
             turns: Arc::new(Mutex::new(HashMap::new())),
             factory,
@@ -65,6 +67,14 @@ impl AgentRuntime {
         workspaces: Arc<super::local_files::LocalWorkspaces>,
     ) -> Self {
         self.local_workspaces = Some(workspaces);
+        self
+    }
+
+    pub fn with_background_ssh(
+        mut self,
+        sessions: Arc<crate::ssh::manager::SessionManager>,
+    ) -> Self {
+        self.background_ssh = Some(sessions);
         self
     }
 
@@ -131,7 +141,9 @@ impl AgentRuntime {
             provider,
             sink: events,
             bridge: Arc::new(
-                RuntimeBridge::new(receiver, cancel_token.clone()).with_local_files(files),
+                RuntimeBridge::new(receiver, cancel_token.clone())
+                    .with_local_files(files)
+                    .with_background_ssh(self.background_ssh.clone()),
             ),
             cancel_token: cancel_token.clone(),
             expected: expected.clone(),
@@ -265,7 +277,8 @@ fn response_key(response: &ClientTurnResponse) -> String {
         ClientTurnResponse::ApprovalDecision { tool_use_id, .. } => {
             format!("approval:{tool_use_id}")
         }
-        ClientTurnResponse::ToolExecutionResult { tool_use_id, .. } => {
+        ClientTurnResponse::RunInBackground { tool_use_id, .. }
+        | ClientTurnResponse::ToolExecutionResult { tool_use_id, .. } => {
             format!("toolResult:{tool_use_id}")
         }
     }

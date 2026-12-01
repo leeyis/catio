@@ -115,6 +115,26 @@ describe('SettingsView Agent model', () => {
     expect(JSON.parse(localStorage.getItem('catio-agent-config') ?? '{}').model).toBe('coding-plan-model')
   })
 
+  it('enables and disables Tavily search without persisting the key', async () => {
+    const invoke = vi.fn(async (cmd: string, args: { key?: string }) => cmd === 'automation_search_config' && Boolean(args?.key))
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke }
+    render(<LanguageProvider><SettingsView theme="dawn" onTheme={vi.fn()} onClose={vi.fn()} initialSection="ai" /></LanguageProvider>)
+
+    const input = screen.getByLabelText('Tavily API 密钥')
+    expect(input).toHaveAttribute('type', 'password')
+    await waitFor(() => expect(invoke.mock.calls).toContainEqual(expect.arrayContaining(['automation_search_config', {}])))
+    fireEvent.change(input, { target: { value: ' tvly-test-not-a-key ' } })
+    fireEvent.click(screen.getByRole('button', { name: '启用搜索' }))
+    const disable = await screen.findByRole('button', { name: '关闭搜索' })
+    expect(invoke.mock.calls).toContainEqual(expect.arrayContaining(['automation_search_config', { key: 'tvly-test-not-a-key' }]))
+    expect(input).toHaveValue('')
+    expect(JSON.stringify(localStorage)).not.toContain('tvly-test-not-a-key')
+    expect(JSON.stringify(sessionStorage)).not.toContain('tvly-test-not-a-key')
+    fireEvent.click(disable)
+    await waitFor(() => expect(screen.getByRole('button', { name: '启用搜索' })).toBeDisabled())
+    expect(invoke.mock.calls).toContainEqual(expect.arrayContaining(['automation_search_config', { key: '' }]))
+  })
+
   it('configures command format and maximum rounds without duplicating execution mode', () => {
     render(
       <LanguageProvider>

@@ -1,9 +1,10 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { LanguageProvider } from '../../state/LanguageContext'
 import type { AgentConfig } from '../../state/agentConfig'
 import type { Conversation } from '../../state/conversations'
 import type { Connection } from '../../services/types'
+import type { AgentToolCall } from '../../services/agentRuntime'
 
 // Active host tab — the panel follows it. Without a conn the panel shows the
 // connect-first empty state (covered by its own test below).
@@ -53,6 +54,55 @@ beforeEach(() => {
 })
 
 describe('AIPanel controlled conversation view', () => {
+  function showTool(call: Partial<AgentToolCall>) {
+    wrap(<AIPanel onClose={() => {}} mode="shell" conn={hostConn} attachment={null} onClearAttachment={() => {}}
+      conversation={conv([{ role: 'assistant', content: '检查中。' }])}
+      toolCalls={[{ id: 'tool-1', name: 'terminal_exec', afterMsg: 0, ...call }]} />)
+  }
+
+  it('keeps a confirmed success compact and preserves raw command and table columns in the details', () => {
+    const command = 'docker system df; printf "%s\\n" "done"'
+    const output = 'TYPE            TOTAL     ACTIVE       SIZE\nImages          20        11           6.844GB'
+    showTool({ input: { command }, status: 'succeeded', result: JSON.stringify({ captureStatus: 'completed', exitCode: 0, output }) })
+    const icon = screen.getByRole('img', { name: /成功/ })
+    const summary = icon.closest('summary')!
+    expect(summary.textContent).not.toContain('退出码')
+    expect(summary.closest('details')).not.toHaveAttribute('open')
+    fireEvent.click(summary)
+    const card = within(summary.closest('details')!)
+    expect(card.getByLabelText('命令').textContent).toBe(command)
+    const table = card.getByRole('region', { name: '输出' })
+    expect(table.textContent).toBe(output)
+    expect(card.getByText('退出码 0')).toBeVisible()
+    expect(card.queryByText(/\{"command":/)).toBeNull()
+  })
+
+  it.each([
+    [{ status: 'failed', result: JSON.stringify({ captureStatus: 'completed', exitCode: 7, output: 'offline' }) }, /失败.*7/],
+    [{ status: 'outcomeUnknown', result: JSON.stringify({ captureStatus: 'closed', exitCode: null, output: '' }) }, /未收到退出回执/],
+    [{ status: 'blocked', result: JSON.stringify({ captureStatus: 'blocked', exitCode: null, output: 'not executed' }) }, /已阻止/],
+    [{}, /等待工具回执/],
+    [{ name: 'web_search', status: 'succeeded', result: 'ok' }, /成功/],
+  ] as const)('labels each status icon without relying on color: %j', (call, label) => {
+    showTool(call)
+    const icon = screen.getByRole('img', { name: label })
+    expect(icon).toHaveAttribute('title', expect.stringMatching(label))
+    expect(icon.closest('summary')!.textContent).not.toMatch(/退出码|outcomeUnknown|succeeded/)
+  })
+
+  it('shows partial terminal output in the same conversation without implying a remote exit', () => {
+    wrap(<AIPanel onClose={() => {}} mode="shell" conn={hostConn} attachment={null} onClearAttachment={() => {}}
+      conversation={conv([{ role: 'assistant', content: '汇总当前输出。' }])}
+      toolCalls={[{ id: 'turn:one', name: 'terminal_exec', afterMsg: 0, status: 'outcomeUnknown', result: JSON.stringify({captureStatus: 'streaming', output: 'first\nlast', exitCode: null, truncated: true}) }]} />)
+    const receipt = screen.getByRole('img', { name: '已取回部分输出，未确认退出' })
+    expect(receipt).toBeVisible()
+    fireEvent.click(receipt.closest('summary')!)
+    expect(screen.getByText('已取回部分输出，未确认退出')).toBeVisible()
+    expect(screen.getByText('first last')).toBeVisible()
+    expect(screen.getByText('部分输出已省略')).toBeVisible()
+    expect(screen.queryByText('outcomeUnknown')).toBeNull()
+  })
+
   it('renders report Markdown fences without terminal run or insert controls', () => {
     wrap(<AIPanel onClose={() => {}} mode="shell" conn={hostConn} attachment={null} onClearAttachment={() => {}}
       conversation={conv([{ role: 'assistant', content: '```markdown\n# Inspection report\nAll observed checks passed.\n```' }])} />)
@@ -120,7 +170,7 @@ describe('AIPanel controlled conversation view', () => {
     expect(screen.getByText('world')).toBeTruthy() // inside <strong>
   })
 
-  it('separates completed reasoning from the answer and lets the user expand it', () => {
+  it('separates completed reasoning from the answer and lets the user expand it', async () => {
     const { container } = wrap(<AIPanel onClose={() => {}} mode="shell" conn={hostConn} attachment={null} onClearAttachment={() => {}}
       conversation={conv([{ role: 'assistant', content: '<think>check the service logs</think>\n\n## Result\n\nRunning' }])} />)
     const details = screen.getByText('思考过程').closest('details') as HTMLDetailsElement
@@ -129,35 +179,59 @@ describe('AIPanel controlled conversation view', () => {
     expect(container.textContent).not.toContain('<think>')
     fireEvent.click(details.querySelector('summary')!)
     expect(details.open).toBe(true)
-    expect(screen.getByText('check the service logs')).toBeTruthy()
+    expect(await screen.findByText('check the service logs')).toBeVisible()
   })
 
-  it('shows streaming reasoning in a fixed block and collapses it when the answer starts', () => {
-    const panel = (content: string, busy: boolean) => (
+  it('follows live reasoning only when expanded and at the bottom, without closing on completion', async () => {
+    const panel = (content: string, busy: boolean, id = 'c1') => (
       <LanguageProvider>
         <AIPanel onClose={() => {}} mode="shell" conn={hostConn} attachment={null} onClearAttachment={() => {}}
-          conversation={conv([{ role: 'assistant', content }])} busy={busy} />
+          conversation={conv([{ role: 'assistant', content }], id)} busy={busy} />
       </LanguageProvider>
     )
     const { rerender } = render(panel('<think>checking **status**', true))
-    let details = screen.getByText('思考中…').closest('details') as HTMLDetailsElement
-    expect(details.open).toBe(true)
-    expect(screen.getByText('status')).toBeTruthy()
+    const details = screen.getByText('思考中…').closest('details') as HTMLDetailsElement
+    expect(details.open).toBe(false)
+    expect(screen.queryByText('status')).toBeNull()
+    fireEvent.click(details.querySelector('summary')!)
+    expect(await within(details).findByText('status')).toBeVisible()
     const scrollArea = details.lastElementChild as HTMLDivElement
     Object.defineProperty(scrollArea, 'scrollHeight', { configurable: true, value: 240 })
+    Object.defineProperty(scrollArea, 'clientHeight', { configurable: true, value: 100 })
     rerender(panel('<think>checking **status**\n\nmore output', true))
     expect(scrollArea.scrollTop).toBe(240)
 
-    fireEvent.wheel(scrollArea, { deltaY: -20 })
-    Object.defineProperty(scrollArea, 'scrollHeight', { configurable: true, value: 480 })
     scrollArea.scrollTop = 80
+    fireEvent.scroll(scrollArea)
+    Object.defineProperty(scrollArea, 'scrollHeight', { configurable: true, value: 480 })
     rerender(panel('<think>checking **status**\n\nmore output\n\nfinal thought', true))
     expect(scrollArea.scrollTop).toBe(80)
 
+    scrollArea.scrollTop = 380
+    fireEvent.scroll(scrollArea)
+    Object.defineProperty(scrollArea, 'scrollHeight', { configurable: true, value: 520 })
+    rerender(panel('<think>checking **status**\n\nlatest', true))
+    expect(scrollArea.scrollTop).toBe(520)
     rerender(panel('<think>checking **status**</think>\n\nService is healthy', false))
-    details = screen.getByText('思考过程').closest('details') as HTMLDetailsElement
-    expect(details.open).toBe(false)
+    expect(screen.getByText('思考过程').closest('details')).toBe(details)
+    expect(details.open).toBe(true)
     expect(screen.getByText('Service is healthy')).toBeTruthy()
+    rerender(panel('<think>other conversation', true, 'c2'))
+    expect(screen.getByText('思考中…').closest('details')).not.toHaveAttribute('open')
+  })
+
+  it('lets the user open the waiting row before any tokens without inventing reasoning for a plain answer', async () => {
+    const panel = (content: string) => <LanguageProvider><AIPanel onClose={() => {}} conn={hostConn}
+      attachment={null} onClearAttachment={() => {}} busy conversation={conv([{ role: 'assistant', content }])} /></LanguageProvider>
+    const { rerender } = render(panel(''))
+    const summary = screen.getByText('思考中…').closest('summary')
+    expect(summary).not.toBeNull()
+    fireEvent.click(summary!)
+    expect(await screen.findByText('等待模型返回思考内容…')).toBeVisible()
+    rerender(panel('直接回答'))
+    expect(screen.getByText('直接回答')).toBeVisible()
+    expect(screen.queryByText('思考中…')).toBeNull()
+    expect(screen.queryByText('思考过程')).toBeNull()
   })
 
   it('typing and sending calls onSend with the draft text', () => {

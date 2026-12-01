@@ -93,6 +93,14 @@ Catio is an open-source operations and database client built with **Rust + Tauri
 - Desktop MCP server exposes connected hosts and databases over Streamable HTTP (`POST /mcp`) with token auth, IP allowlist, and live logs.
 - Server mode provides per-user MCP endpoints and tokens, so external agents can reach only that user's owned connections.
 
+**Follow up in the same conversation:** While the Agent is busy, `Enter` queues a message and `Shift+Enter` adds a line break. Pending messages are shown in order; edit or remove one without losing the current draft. Stopping the turn, an unknown execution outcome, or a target mismatch pauses delivery. Verify the original connection and execution mode before choosing **Resume queue**. Each tab holds up to 16 pending messages; they are not written to history or restored after closing the tab or quitting.
+
+**When SSH keeps producing output:** Choose **Take sample** to let the Agent analyze the output so far in the same chat. **Stop** ends the Agent's wait; neither action proves the remote process has exited. Expand the terminal receipt for the sample, truncation notice, or exit code. To end the remote program, check and act in the original terminal.
+
+**Desktop web search:** Enter your Tavily API key in **Settings → AI → Tavily Web Search**, or set `TAVILY_API_KEY` before launch. Catio does not save the key to its configuration. Each query goes to Tavily only after you approve it. Catio uses basic search (1 credit per request); see [Tavily API credits](https://docs.tavily.com/documentation/api-credits) for the monthly free allowance.
+
+**Desktop tools and schedules:** In a tool-enabled chat, each external MCP call also shows its destination and arguments for approval. Select skills per message; scheduled tasks pin the selected version. Selecting a skill grants no tool permissions. Closing the desktop window to the tray keeps the scheduler running; quitting stops it. Scheduled shell scripts need a connected SSH session. Scheduled prompts generate text only: no terminal, external MCP, or web search. Server mode exposes MCP to external clients but is not an always-on replacement for these desktop features.
+
 ### Discovery And Vault
 
 - Asset discovery accepts CIDR, IP ranges, single IPs, and hostnames.

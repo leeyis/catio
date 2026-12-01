@@ -84,6 +84,8 @@ export type McpTransport = 'http'
 export type McpAuth = 'none' | 'bearer' | 'header'
 export type McpStatus = 'disconnected' | 'connected' | 'error'
 
+export interface DiscoveredTool { name: string; description: string; inputSchema: Record<string, unknown> }
+
 export interface McpConnection {
   id: string
   name: string
@@ -93,6 +95,7 @@ export interface McpConnection {
   credential: string // session-only; never persisted
   toolAllowlist: string[]
   status: McpStatus
+  discoveredSpecs?: DiscoveredTool[]
   discoveredTools: string[]
   ownerId: string
 }
@@ -100,7 +103,7 @@ export interface McpConnection {
 export type PromptSource = 'task' | 'chat'
 export type PromptOutcome = 'completed' | 'failed' | 'cancelled' | 'outcomeUnknown'
 
-export type TaskRunStatus = 'success' | 'failed' | 'running'
+export type TaskRunStatus = 'success' | 'failed' | 'running' | 'unknown'
 export interface TaskRunInfo {
   taskId: string
   status: TaskRunStatus
@@ -176,6 +179,18 @@ export async function automationReadSkillFile(path: string): Promise<string> {
   return tauriInvoke<string>('automation_read_skill_file', { path })
 }
 
+export function automationSearchConfig(key?: string) {
+  return tauriInvoke<boolean>('automation_search_config', key === undefined ? {} : { key })
+}
+
+export function automationRenderSkill(target: string, reference: string) {
+  return tauriInvoke<string>('automation_render_skill', { target, reference })
+}
+
+export function automationRollbackSkill(id: string, expected: number) {
+  return tauriInvoke<void>('automation_rollback_skill', { id, expected })
+}
+
 export async function automationDeleteSkill(id: string): Promise<void> {
   return tauriInvoke<void>('automation_delete_skill', { id })
 }
@@ -199,8 +214,8 @@ export async function automationDeleteMcp(id: string): Promise<void> {
   return tauriInvoke<void>('automation_delete_mcp', { id })
 }
 
-export async function automationTestMcp(conn: McpConnection): Promise<string[]> {
-  return tauriInvoke<string[]>('automation_test_mcp', { conn })
+export async function automationTestMcp(conn: McpConnection): Promise<DiscoveredTool[]> {
+  return tauriInvoke<DiscoveredTool[]>('automation_test_mcp', { conn })
 }
 
 // ---- prompt history ----
@@ -242,34 +257,6 @@ export async function automationSetActiveTarget(target: string): Promise<void> {
 export async function automationSchedulerHeartbeat(): Promise<string | null> {
   if (!isTauri()) return new Date().toISOString()
   return tauriInvoke<string | null>('automation_scheduler_heartbeat')
-}
-
-/** Payload of the `automation://task-fired` event (shell task to run in a terminal). */
-export interface ShellFiringPayload {
-  taskId: string
-  target: string // SSH session id
-  command: string
-  at: string
-}
-
-/** Report a shell task's terminal-execution outcome back to the backend. */
-export async function automationTaskResult(
-  taskId: string,
-  succeeded: boolean,
-  summary: string,
-): Promise<void> {
-  if (!isTauri()) return
-  return tauriInvoke<void>('automation_task_result', { taskId, succeeded, summary })
-}
-
-/** Subscribe to shell-task firing events (run command in a terminal). */
-export async function onAutomationTaskFired(
-  cb: (f: ShellFiringPayload) => void,
-): Promise<() => void> {
-  if (!isTauri()) return () => {}
-  const { listen } = await import('@tauri-apps/api/event')
-  const un = await listen<ShellFiringPayload>('automation://task-fired', ev => cb(ev.payload))
-  return un
 }
 
 export async function automationSetProvider(

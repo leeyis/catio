@@ -12,6 +12,7 @@ export interface TerminalCommandResult {
   exitCode: number | null
   truncated?: boolean
   capturedAt?: string
+  stillRunning?: boolean
 }
 
 /** Preserve evidence quality separately from whether the remote command succeeded. */
@@ -22,7 +23,7 @@ export function terminalResultToToolOutcome(result: TerminalCommandResult): Tool
       ? 'outcomeUnknown' : result.status === 'unsupported' ? 'unsupported' : 'blocked'
   return {
     status,
-    content: JSON.stringify({ captureStatus: result.status, exitCode: result.exitCode, output: result.output, truncated: result.truncated ?? false, capturedAt: result.capturedAt ?? null }),
+    content: JSON.stringify({ captureStatus: result.status, exitCode: result.exitCode, output: result.output, truncated: result.truncated ?? false, capturedAt: result.capturedAt ?? null, stillRunning: result.stillRunning }),
   }
 }
 
@@ -160,7 +161,7 @@ export function buildTerminalResultPrompt(command: string, result: TerminalComma
         : 'Only the command named in TERMINAL_RESULT was executed; any other command text from the previous response was not executed.',
     'Reply in the user\'s language. If the original task is complete, give the direct conclusion without a command block. If it is incomplete, choose the single best next action and output exactly one new single-line command in one fenced sh or powershell block. Never give a list of alternatives or tell the user to run a command.',
     result.status === 'streaming'
-      ? 'This is a four-second sample (first 50 and last 50 lines). The continuous or interactive command is still running in the terminal until the user stops it; state that briefly.'
+      ? 'This is a partial output sample, not an exit receipt. The command may still be running. Explain the sample without claiming completion or automatically repeating the command.'
       : result.status === 'timeout'
         ? 'The command did not finish within its completion window. This is a first-50/last-50-line sample and the command may still be running in the terminal; state that briefly without claiming completion.'
         : outcomeUnknown
@@ -177,9 +178,9 @@ export function buildTerminalResultPrompt(command: string, result: TerminalComma
 export async function runTerminalCommandAndCapture(
   target: CapturableTerminalTarget,
   command: string,
-  options: { signal?: AbortSignal; timeoutMs?: number; startTimeoutMs?: number; sampleWindowMs?: number } = {},
+  options: { signal?: AbortSignal; timeoutMs?: number; startTimeoutMs?: number; sampleWindowMs?: number; onSampleAvailable?: (sample: (() => void) | null) => void; onFinalReceipt?: (result: TerminalCommandResult) => void } = {},
 ): Promise<TerminalCommandResult> {
-  if (runningChannels.has(target.chanId)) throw new Error('A terminal command is already running on this channel')
+  if (isTerminalChannelBusy(target.chanId)) throw new Error('A terminal command is already running on this channel')
   if (options.signal?.aborted) throw abortError()
   runningChannels.add(target.chanId)
   diagnosticLog({
@@ -200,6 +201,7 @@ export async function runTerminalCommandAndCapture(
   let totalOutputChars = 0
   let resultDelivered = false
   let executionStarted = false
+  let submitted = false
   let lingering = false
   let released = false
   let unlisten: (() => void) | null = null
@@ -213,10 +215,15 @@ export async function runTerminalCommandAndCapture(
     rejectResult = reject
   })
 
+  let waitersCleared = false
+  let observeAfterSample = false
   const clearWaiters = () => {
+    if (waitersCleared) return
+    waitersCleared = true
     if (startTimer) clearTimeout(startTimer)
     if (completionTimer) clearTimeout(completionTimer)
     options.signal?.removeEventListener('abort', onAbort)
+    options.onSampleAvailable?.(null)
   }
   const release = () => {
     if (released) return
@@ -249,7 +256,15 @@ export async function runTerminalCommandAndCapture(
     rawOutput = (rawOutput + value).slice(-MAX_OUTPUT_CHARS)
   }
   const flushDecoder = () => appendOutput(decoder.decode())
+  const releaseAfterSample = (status: 'closed' | 'completed', exitCode: number | null) => {
+    release()
+    if (observeAfterSample) {
+      flushDecoder()
+      options.onFinalReceipt?.({ status, exitCode, output: cleanTerminalOutput(rawOutput), truncated: totalOutputChars > MAX_OUTPUT_CHARS, capturedAt: new Date().toISOString() })
+    }
+  }
   const sampledOutput = () => {
+    if (!totalOutputChars) return ''
     const full = totalOutputChars <= SAMPLE_EDGE_CHARS ? cleanTerminalOutput(headOutput) : ''
     const lines = full ? full.split('\n') : []
     if (lines.length > 0 && lines.length <= SAMPLE_EDGE_LINES * 2) return full
@@ -267,18 +282,18 @@ export async function runTerminalCommandAndCapture(
     release()
     resolveResult({ status, exitCode, output, truncated: totalOutputChars > MAX_OUTPUT_CHARS, capturedAt: new Date().toISOString() })
   }
-  const snapshotAndMonitor = (status: 'streaming' | 'timeout') => {
+  const snapshotAndMonitor = (status: 'streaming' | 'timeout' | 'unsupported') => {
     if (resultDelivered) return
     resultDelivered = true
     lingering = true
-    flushDecoder()
+    observeAfterSample = executionStarted && !!options.onFinalReceipt
     clearWaiters()
-    resolveResult({ status, exitCode: null, output: sampledOutput(), truncated: totalOutputChars > SAMPLE_EDGE_CHARS || cleanTerminalOutput(headOutput).split('\n').length > SAMPLE_EDGE_LINES * 2, capturedAt: new Date().toISOString() })
+    resolveResult({ status, exitCode: null, output: sampledOutput(), truncated: totalOutputChars > SAMPLE_EDGE_CHARS || cleanTerminalOutput(headOutput).split('\n').length > SAMPLE_EDGE_LINES * 2, capturedAt: new Date().toISOString(), ...(executionStarted ? { stillRunning: true } : {}) })
   }
   const fail = (error: unknown) => {
     if (resultDelivered) return
     resultDelivered = true
-    if (executionStarted) {
+    if (submitted) {
       lingering = true
       clearWaiters()
     } else {
@@ -288,18 +303,19 @@ export async function runTerminalCommandAndCapture(
   }
   const onAbort = () => fail(abortError())
 
-  try {
-    options.signal?.addEventListener('abort', onAbort, { once: true })
+  options.signal?.addEventListener('abort', onAbort, { once: true })
+  startTimer = setTimeout(() => submitted ? snapshotAndMonitor('unsupported') : finish('blocked', null), options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS)
+  void (async () => {
     const subscribedUnlisten = await listen<TermEvent>(`term://${target.chanId}`, event => {
-      if (!resultDelivered && executionStarted && typeof event.bytesBase64 === 'string') {
+      if ((!resultDelivered || observeAfterSample) && executionStarted && typeof event.bytesBase64 === 'string') {
         appendOutput(decoder.decode(decodeBase64(event.bytesBase64), { stream: true }))
       }
       if (event.closed) {
-        if (lingering) release()
+        if (lingering) releaseAfterSample('closed', null)
         else finish('closed', null)
         return
       }
-      if (event.execStart && !completionTimer) {
+      if (submitted && !resultDelivered && event.execStart && !completionTimer) {
         executionStarted = true
         if (startTimer) clearTimeout(startTimer)
         const streaming = isStreamingOrInteractiveCommand(command)
@@ -308,8 +324,8 @@ export async function runTerminalCommandAndCapture(
           streaming ? options.sampleWindowMs ?? DEFAULT_SAMPLE_WINDOW_MS : options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         )
       }
-      if (event.execEnd && event.command?.trim() === command.trim()) {
-        if (lingering) release()
+      if (submitted && event.execEnd && event.command?.trim() === command.trim()) {
+        if (lingering) releaseAfterSample('completed', typeof event.exitCode === 'number' ? event.exitCode : null)
         else finish('completed', typeof event.exitCode === 'number' ? event.exitCode : null)
       }
     })
@@ -318,17 +334,14 @@ export async function runTerminalCommandAndCapture(
       subscribedUnlisten()
       unlisten = null
     }
-    if (resultDelivered && !lingering) return await result
+    if (resultDelivered) return
     if (options.signal?.aborted) throw abortError()
-    startTimer = setTimeout(() => finish('unsupported', null), options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS)
+    if (activeTerminalChannels.has(target.chanId)) { finish('blocked', null); return }
     const payload = encodeBase64(`${command}\r`)
+    submitted = true
+    options.onSampleAvailable?.(() => snapshotAndMonitor('streaming'))
     if (target.kind === 'local') await termLocalWrite(target.chanId, payload)
     else await termWrite(target.sessionId, target.chanId, payload)
-    return await result
-  } catch (error) {
-    fail(error)
-    return await result
-  } finally {
-    if (!lingering) runningChannels.delete(target.chanId)
-  }
+  })().catch(fail)
+  return result
 }

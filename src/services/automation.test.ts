@@ -69,7 +69,8 @@ describe('services/automation', () => {
   })
 
   it('testMcp forwards the connection and returns tools', async () => {
-    invokeMock.mockResolvedValue(['read_file', 'write_file'])
+    const discovered = [{ name: 'read_file', description: 'Read', inputSchema: { type: 'object', required: ['path'] } }]
+    invokeMock.mockResolvedValue(discovered)
     const { automationTestMcp } = await import('./automation')
     const conn = {
       id: 'm1',
@@ -84,7 +85,7 @@ describe('services/automation', () => {
       ownerId: 'local',
     }
     const tools = await automationTestMcp(conn)
-    expect(tools).toEqual(['read_file', 'write_file'])
+    expect(tools).toEqual(discovered)
     expect(invokeMock).toHaveBeenCalledWith('automation_test_mcp', { conn })
   })
 

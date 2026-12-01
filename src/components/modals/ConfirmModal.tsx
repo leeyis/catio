@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Btn, IconBtn } from '../atoms'
 
 export interface ConfirmModalProps {
+  nonBlocking?: boolean
   title: string
   message: ReactNode
   confirmLabel: string
@@ -10,17 +11,19 @@ export interface ConfirmModalProps {
   confirmDisabled?: boolean
   danger?: boolean
   confirmIcon?: string
+  secondaryAction?: { label: string; onClick: () => void }
   onConfirm: () => void
   onCancel: () => void
 }
 
-export function ConfirmModal({ title, message, confirmLabel, cancelLabel, confirmDisabled, danger, confirmIcon, onConfirm, onCancel }: ConfirmModalProps) {
+export function ConfirmModal({ nonBlocking = false, title, message, confirmLabel, cancelLabel, confirmDisabled, danger, confirmIcon, secondaryAction, onConfirm, onCancel }: ConfirmModalProps) {
   const { t } = useTranslation()
 
   return (
     <div
-      onClick={onCancel}
-      style={{
+      onClick={nonBlocking ? undefined : onCancel}
+      role={nonBlocking ? 'region' : undefined} aria-label={nonBlocking ? title : undefined}
+      style={nonBlocking ? { position: 'absolute', top: 48, left: 12, zIndex: 60, maxWidth: 'min(380px, 48vw)' } : {
         position: 'absolute', inset: 0, zIndex: 70,
         background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)',
         backdropFilter: 'blur(3px)',
@@ -31,12 +34,13 @@ export function ConfirmModal({ title, message, confirmLabel, cancelLabel, confir
         onClick={e => e.stopPropagation()}
         className="pop-in"
         style={{
-          width: 380,
+          width: nonBlocking ? '100%' : 380,
+          maxHeight: nonBlocking ? '60vh' : undefined,
           background: 'var(--surface-card)',
           borderRadius: 18,
           border: '1px solid var(--border-hairline)',
           boxShadow: 'var(--shadow-window)',
-          overflow: 'hidden',
+          overflow: nonBlocking ? 'auto' : 'hidden',
           display: 'flex',
           flexDirection: 'column',
         }}
@@ -54,8 +58,9 @@ export function ConfirmModal({ title, message, confirmLabel, cancelLabel, confir
           <div style={{ fontSize: 12.5, color: 'var(--text-tertiary)', lineHeight: 1.5 }}>
             {message}
           </div>
-          <div className="row gap8" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
+          <div className="row gap8" style={{ justifyContent: 'flex-end', flexWrap: 'wrap', marginTop: 4 }}>
             <Btn variant="ghost" onClick={onCancel}>{cancelLabel ?? t('modals.cancel')}</Btn>
+            {secondaryAction && <Btn onClick={secondaryAction.onClick}>{secondaryAction.label}</Btn>}
             <Btn variant={danger ? 'danger' : 'primary'} icon={confirmIcon ?? (danger ? 'trash-2' : 'check')} disabled={confirmDisabled} onClick={onConfirm}>{confirmLabel}</Btn>
           </div>
         </div>

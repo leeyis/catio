@@ -103,23 +103,24 @@ import type { TargetOption } from './components/panels/AutoModal'
 import {
   automationListPromptHistory,
   automationListSkills,
+  automationRenderSkill,
+  automationSearchConfig,
   automationSetActiveTarget,
   automationSetProvider,
-  automationTaskResult,
-  onAutomationTaskFired,
   type PromptHistoryEntry,
-  type ShellFiringPayload,
   type Skill,
 } from './services/automation'
 
 type AgentRunTarget = CapturableTerminalTarget | { kind: 'uncaptured'; chanId: string }
+type Followup = { id: string; text: string; preview: string; hasSelection?: boolean; skillRef?: string; tabId: string; conversationId: string; targetKey: string }
 
 interface PendingAgentRun {
-  kind: 'command' | 'split' | 'file'
+  kind: 'command' | 'split' | 'file' | 'tool'
   target: string
   command: string
   previousContent?: string
-  settle: (allowed: boolean | null) => void
+  canRunInBackground?: boolean
+  settle: (choice: boolean | 'background' | null) => void
 }
 
 export default function App() {
@@ -198,7 +199,12 @@ export default function App() {
   // Enabled global skills are auto-injected into Agent-panel messages so the
   // in-app Agent uses them without extra UI.
   const [agentSkills, setAgentSkills] = useState<Skill[]>([])
-  useEffect(() => { void automationListSkills().then(setAgentSkills) }, [])
+  useEffect(() => {
+    if (activePanel !== 'ai' || !panelOpen || !isTauri()) return
+    let current = true
+    void automationListSkills().then(skills => { if (current) setAgentSkills(skills) }).catch(() => { if (current) setAgentSkills([]) })
+    return () => { current = false }
+  }, [activePanel, panelOpen])
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false)
   const [detailConn, setDetailConn] = useState<Connection | null>(null)
   const [showNew, setShowNew] = useState<boolean>(false)
@@ -230,7 +236,7 @@ export default function App() {
     void automationSetProvider(protocol, agentCfg.baseUrl, agentCfg.model, authMode, agentCfg.apiKey)
   }, [agentCfg.provider, agentCfg.baseUrl, agentCfg.model, agentCfg.apiKey, agentCfg.anthropicAuthMode])
   const [pendingAgentRun, setPendingAgentRun] = useState<PendingAgentRun | null>(null)
-  const pendingAgentRunRef = useRef<PendingAgentRun | null>(null)
+  const pendingApprovals = useRef<PendingAgentRun[]>([])
   const [conversations, setConversations] = useState<Conversation[]>(() => loadConversations())
   // Authoritative mirror of `conversations` for mutations/persistence. React 18
   // does not guarantee a setState updater runs synchronously during streaming,
@@ -243,6 +249,20 @@ export default function App() {
   const agentAborts = useRef<Record<string, AbortController>>({})
   // convIds with a live in-flight stream (drives the panel's busy state).
   const [busyConvs, setBusyConvs] = useState<Record<string, boolean>>({})
+  const sendingConvs = useRef(new Set<string>())
+  const followupNumber = useRef(0)
+  const [sampleActions, setSampleActions] = useState<Record<string, () => void>>({})
+  const followups = useRef<Followup[]>([])
+  const [queue, setQueue] = useState<Followup[]>([])
+  const [paused, setPaused] = useState<Record<string, boolean>>({})
+  function replaceQueue(next: Followup[]) { followups.current = next; setQueue(next) }
+  const pendingSaves = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  function flushConversation(id: string) {
+    clearTimeout(pendingSaves.current.get(id))
+    pendingSaves.current.delete(id)
+    const conversation = conversationsRef.current.find(item => item.id === id)
+    if (conversation) saveConversation(conversation)
+  }
   // sessionId -> cached sysinfo string (fetched once per session on first agent send).
   const sysinfoCache = useRef<Record<string, string>>({})
   // ---- Rust AgentRuntime wiring: single subscription + per-turn routing ----
@@ -256,6 +276,10 @@ export default function App() {
     target: AgentRunTarget | null
     controller: AbortController
     turnId: string
+    requestedTarget: string
+    dispatch?: { toolUseId: string; controller: AbortController }
+    runningSample?: { toolUseId: string; content: string }
+    executionMode: AgentTurnRequest['executionMode']
   }>>({})
   // turnId -> projector state (sequence/effect dedupe per turn).
   const agentProjection = useRef<Record<string, AgentProjectorState>>({})
@@ -263,8 +287,7 @@ export default function App() {
   const agentToolInputs = useRef<Record<string, { name: string; input: unknown }>>({})
   // Envelopes that arrived before their turn was registered (start in flight).
   const pendingAgentEvents = useRef<Record<string, AgentEventEnvelope[]>>({})
-  // Serializes agent event handling so ordered envelopes never interleave.
-  const agentEventQueue = useRef<Promise<void>>(Promise.resolve())
+  const pendingStarts = useRef(new Set<string>())
   const agentAlive = useRef(true)
   const agentSubscriptionEpoch = useRef(0)
   const agentUnsubscribe = useRef<(() => void) | null>(null)
@@ -279,6 +302,9 @@ export default function App() {
       for (const controller of Object.values(agentAborts.current)) controller.abort()
       for (const turnId of Object.keys(activeAgentTurn.current)) void cancelAgentTurn(turnId).catch(() => {})
       pendingAgentEvents.current = {}
+      pendingStarts.current.clear()
+      followups.current = []
+      for (const id of pendingSaves.current.keys()) flushConversation(id)
     }
   }, [])
 
@@ -509,6 +535,9 @@ export default function App() {
     sessionStorage.removeItem('catio-session')
   }
   function revokeAgentFiles() {
+    if (isTauri()) void automationSearchConfig('').catch(() => {})
+    replaceQueue([])
+    setPaused({})
     setAgentWorkspaceScope(null)
     setAgentConfig({ executionMode: 'manual' })
     for (const tabId of Object.keys(agentAborts.current)) abortAgentStream(tabId)
@@ -1189,6 +1218,7 @@ export default function App() {
   function reapSession(closing: Tab | undefined, remaining: Tab[]) {
     // Abort any in-flight agent stream + drop this tab's current-conversation map.
     if (closing) {
+      replaceQueue(followups.current.filter(item => item.tabId !== closing.id))
       abortAgentStream(closing.id)
       delete agentAborts.current[closing.id]
       setCurrentConvByTab(prev => {
@@ -1667,7 +1697,7 @@ export default function App() {
   // Mutate a conversation by id in the ref (source of truth) + localStorage +
   // render state. Persistence reads from the freshly-computed value, never from
   // a setState updater return (which is unreliable under streaming bursts).
-  function patchConversation(convId: string, fn: (c: Conversation) => Conversation) {
+  function patchConversation(convId: string, fn: (c: Conversation) => Conversation, streaming = false) {
     if (!agentAlive.current) return
     let updated: Conversation | undefined
     const next = conversationsRef.current.map(c => {
@@ -1678,7 +1708,8 @@ export default function App() {
     if (!updated) return
     conversationsRef.current = next
     setConversations(next)
-    saveConversation(updated)
+    if (!streaming) flushConversation(convId)
+    else if (!pendingSaves.current.has(convId)) pendingSaves.current.set(convId, setTimeout(() => flushConversation(convId), 250))
   }
 
   // Snapshot the exact focused PTY before the model request. A later tab/split
@@ -1718,7 +1749,8 @@ export default function App() {
     convId: string,
     command: string,
     controller: AbortController,
-  ): Promise<{ target: AgentRunTarget | null; result: TerminalCommandResult } | null> {
+    onFinalReceipt: (result: TerminalCommandResult) => void,
+  ): Promise<{ target: AgentRunTarget | null; result: TerminalCommandResult } | { backgroundSessionId: string } | null> {
     if (controller.signal.aborted) return null
     if (!target) {
       appendAgentRunWarning(convId, t('panels.agentRunFailed'))
@@ -1731,6 +1763,14 @@ export default function App() {
         },
       }
     }
+    if (target.kind === 'ssh' && isTauri() && ['uptime', 'uname -a', 'df -h', 'free -h'].includes(command.trim())) {
+      try {
+        const receipt = await sshAgentProbe(target.sessionId, command.trim())
+        return { target, result: { status: receipt.timedOut ? 'timeout' : 'completed', output: [receipt.stdout, receipt.stderr].filter(Boolean).join('\n'), exitCode: receipt.exitCode, truncated: receipt.truncated } }
+      } catch {
+        return { target, result: { status: 'closed', output: 'No verified execution receipt; do not retry automatically.', exitCode: null } }
+      }
+    }
     let runTarget = target
     if (runTarget.kind !== 'uncaptured' && isTerminalChannelBusy(runTarget.chanId)) {
       diagnosticLog({
@@ -1741,51 +1781,36 @@ export default function App() {
         source: 'split-request',
         busy: true,
       })
-      const splitAllowed = await requestAgentSplitPermission(targetName, command, controller.signal)
-      diagnosticLog({
-        level: 'info',
-        area: 'agent',
-        event: splitAllowed === true
-          ? 'split-request-approved'
-          : splitAllowed === false
-            ? 'split-request-declined'
-            : 'split-request-unavailable',
-        channelId: runTarget.chanId,
-        source: 'split-request',
-        busy: true,
-      })
-      if (splitAllowed !== true || controller.signal.aborted) {
-        if (controller.signal.aborted) return null
+      const canRunInBackground = isTauri() && runTarget.kind === 'ssh'
+      const choice = await askAgentPermission({ kind: 'split', target: targetName, command, canRunInBackground }, controller.signal)
+      if (controller.signal.aborted || choice === null) return null
+      if (choice === 'background' && canRunInBackground && runTarget.kind === 'ssh') {
+        return { backgroundSessionId: runTarget.sessionId }
+      }
+      if (choice !== true) {
         appendAgentRunWarning(convId, t('panels.agentRunBusySkipped'))
         return {
           target: runTarget,
           result: {
             status: 'blocked',
             exitCode: null,
-            output: splitAllowed === false
-              ? 'The current terminal is still running another command and the user declined a new split. This command was not executed.'
-              : 'Another Agent action is already waiting for permission, so a new split could not be requested. This command was not executed.',
+            output: 'The user skipped the new command. It was not executed; do not retry.',
           },
         }
       }
-      if (isTerminalChannelBusy(runTarget.chanId)) {
-        const splitChanId = await requestAgentTerminalSplit(tabId, controller.signal)
-        if (!splitChanId || controller.signal.aborted) {
-          if (controller.signal.aborted) return null
-          appendAgentRunWarning(convId, t('panels.agentRunSplitFailed'))
-          return {
-            target: runTarget,
-            result: {
-              status: 'blocked',
-              exitCode: null,
-              output: 'A new terminal split could not be created while the current terminal was busy. This command was not executed.',
-            },
-          }
+      const splitChanId = await requestAgentTerminalSplit(tabId, controller.signal)
+      if (!splitChanId || controller.signal.aborted) {
+        if (controller.signal.aborted) return null
+        appendAgentRunWarning(convId, t('panels.agentRunSplitFailed'))
+        return {
+          target: runTarget,
+          result: {
+            status: 'blocked', exitCode: null,
+            output: 'The new split was unavailable. The command was not executed.',
+          },
         }
-        runTarget = runTarget.kind === 'ssh'
-          ? { ...runTarget, chanId: splitChanId }
-          : { kind: 'local', chanId: splitChanId }
       }
+      runTarget = { ...runTarget, chanId: splitChanId }
     }
     if (runTarget.kind === 'uncaptured') {
       if (controller.signal.aborted) return null
@@ -1816,7 +1841,9 @@ export default function App() {
 
     let result: TerminalCommandResult
     try {
-      result = await runTerminalCommandAndCapture(runTarget, command, { signal: controller.signal })
+      result = await runTerminalCommandAndCapture(runTarget, command, { signal: controller.signal, onFinalReceipt,
+        onSampleAvailable: sample => setSampleActions(prev => { const next = { ...prev }; if (sample) next[convId] = sample; else delete next[convId]; return next }),
+      })
     } catch (error) {
       if (controller.signal.aborted) throw error
       appendAgentRunWarning(convId, t('panels.agentRunFailed'))
@@ -1836,60 +1863,20 @@ export default function App() {
     return { target: runTarget, result }
   }
 
-  function requestAgentRunPermission(
-    target: string,
-    command: string,
-    signal: AbortSignal,
-    file?: { previousContent: string },
-  ): Promise<boolean | null> {
-    if (pendingAgentRunRef.current || signal.aborted) return Promise.resolve(null)
+  function askAgentPermission(request: Omit<PendingAgentRun, 'settle'>, signal: AbortSignal): Promise<boolean | 'background' | null> {
+    if (signal.aborted) return Promise.resolve(null)
     return new Promise(resolve => {
-      let done = false
-      let pending: PendingAgentRun
-      const settle = (allowed: boolean | null) => {
-        if (done) return
-        done = true
+      const pending: PendingAgentRun = { ...request, settle: allowed => {
+        if (!pendingApprovals.current.includes(pending)) return
         signal.removeEventListener('abort', onAbort)
-        if (pendingAgentRunRef.current === pending) {
-          pendingAgentRunRef.current = null
-          setPendingAgentRun(null)
-        }
+        pendingApprovals.current = pendingApprovals.current.filter(item => item !== pending)
+        setPendingAgentRun(pendingApprovals.current[0] ?? null)
         resolve(allowed)
-      }
-      const onAbort = () => settle(null)
-      pending = { kind: file ? 'file' : 'command', target, command, settle, previousContent: file?.previousContent }
-      pendingAgentRunRef.current = pending
-      setPendingAgentRun(pending)
+      } }
+      const onAbort = () => pending.settle(null)
+      pendingApprovals.current.push(pending)
+      setPendingAgentRun(pendingApprovals.current[0])
       signal.addEventListener('abort', onAbort, { once: true })
-      if (signal.aborted) settle(false)
-    })
-  }
-
-  function requestAgentSplitPermission(
-    target: string,
-    command: string,
-    signal: AbortSignal,
-  ): Promise<boolean | null> {
-    if (pendingAgentRunRef.current || signal.aborted) return Promise.resolve(null)
-    return new Promise(resolve => {
-      let done = false
-      let pending: PendingAgentRun
-      const settle = (allowed: boolean | null) => {
-        if (done) return
-        done = true
-        signal.removeEventListener('abort', onAbort)
-        if (pendingAgentRunRef.current === pending) {
-          pendingAgentRunRef.current = null
-          setPendingAgentRun(null)
-        }
-        resolve(allowed)
-      }
-      const onAbort = () => settle(null)
-      pending = { kind: 'split', target, command, settle }
-      pendingAgentRunRef.current = pending
-      setPendingAgentRun(pending)
-      signal.addEventListener('abort', onAbort, { once: true })
-      if (signal.aborted) settle(false)
     })
   }
 
@@ -1912,49 +1899,6 @@ export default function App() {
 
   // ---- Rust AgentRuntime event wiring (single subscription, per-turn routing) ----
 
-  // Scheduled shell tasks: run the fired command in the user's terminal so it's
-  // visible + captured to history. Reuse the idle terminal tab for that session,
-  // or split a new one if it's busy.
-  useEffect(() => {
-    let un: (() => void) | undefined
-    void onAutomationTaskFired(async (firing: ShellFiringPayload) => {
-      const { sessionId, command, taskId } = { sessionId: firing.target, command: firing.command, taskId: firing.taskId }
-      const tab = tabsRef.current.find(tb => tb.kind === 'terminal' && tb.sessionId === sessionId)
-      const tabConn: { name: string } | undefined = tab ? (vaultConns.find(c => c.id === tab.connId) ?? D.byId[tab.connId]) : undefined
-      if (!tab || !tabConn) {
-        void automationTaskResult(taskId, false, '目标终端未打开（请打开该主机的终端标签）')
-        return
-      }
-      const chanId = chanMapRef.current[tab.id]
-      if (chanId && isTerminalChannelBusy(chanId)) {
-        // Busy → split a new terminal tab for this session, then run there.
-        let splitChan: string | undefined
-        try {
-          const controller = new AbortController()
-          splitChan = (await requestAgentTerminalSplit(tab.id, controller.signal)) ?? undefined
-        } catch { /* fall through */ }
-        const sid: string = splitChan ?? chanId
-        try {
-          const { termWrite } = await import('./services/ssh')
-          await termWrite(sessionId, sid, btoa(unescape(encodeURIComponent(command + '\r'))))
-        } catch { /* split may still be registering */ }
-        void automationTaskResult(taskId, true, `已在新终端执行: ${command}`)
-        appendHistory({ kind: 'shell', target: tabConn.name, text: command, when: new Date().toLocaleTimeString(), dur: '', ts: Date.now() / 1000 })
-        setHistory(loadHistory())
-      } else {
-        const wrote = await sendToPty(sessionId, command)
-        if (!wrote) {
-          void automationTaskResult(taskId, false, '写入终端失败')
-          return
-        }
-        void automationTaskResult(taskId, true, `已执行: ${command}`)
-        appendHistory({ kind: 'shell', target: tabConn.name, text: command, when: new Date().toLocaleTimeString(), dur: '', ts: Date.now() / 1000 })
-        setHistory(loadHistory())
-      }
-    }).then(fn => { un = fn })
-    return () => { un?.() }
-  }, [])
-
   function ensureAgentSubscription(): Promise<void> {
     if (!agentSubReady.current) {
       const epoch = agentSubscriptionEpoch.current
@@ -1972,6 +1916,7 @@ export default function App() {
         if (isServer() && payload.ownerId !== String(serverAuth.user?.id)) return
         const entry = activeAgentTurn.current[payload.turnId]
         if (!entry) {
+          if (!pendingStarts.current.has(payload.conversationId)) return
           // The start request is still in flight; buffer until registered.
           const buffered = pendingAgentEvents.current[payload.turnId] ?? []
           buffered.push(payload)
@@ -1991,6 +1936,11 @@ export default function App() {
   }
 
   function enqueueAgentEvent(envelope: AgentEventEnvelope): void {
+    if (activeAgentTurn.current[envelope.turnId]?.conversationId !== envelope.conversationId) return
+    void handleAgentEnvelope(envelope).catch(() => diagnosticLog({ level: 'warn', area: 'agent', event: 'event-handler', source: 'agent-capture' }))
+  }
+
+  function projectToolActivity(envelope: AgentEventEnvelope): void {
     // Surface Agent tool calls (MCP/skill/terminal) as a detail block in the panel.
     const evt = envelope.event as { type?: string } & Record<string, unknown>
     const convId = envelope.conversationId
@@ -2001,14 +1951,14 @@ export default function App() {
     }
     const afterMsg = (turnStartAssistantIndexRef.current[convId] ?? 0) + (currentRoundRef.current[convId] ?? 0)
     if (evt.type === 'toolProposed') {
-      const toolUseId = String(evt.toolUseId ?? '')
+      const toolUseId = `${envelope.turnId}:${evt.toolUseId}`
       setToolCalls(prev => {
         const conv = { ...(prev[convId] ?? {}) }
         conv[toolUseId] = { id: toolUseId, name: String(evt.name ?? ''), input: evt.input, afterMsg }
         return { ...prev, [convId]: conv }
       })
     } else if (evt.type === 'toolFinished') {
-      const toolUseId = String(evt.toolUseId ?? '')
+      const toolUseId = `${envelope.turnId}:${evt.toolUseId}`
       setToolCalls(prev => {
         const conv = { ...(prev[convId] ?? {}) }
         const result = evt.result as { content?: string; status?: string }
@@ -2016,19 +1966,12 @@ export default function App() {
         return { ...prev, [convId]: conv }
       })
     }
-    agentEventQueue.current = agentEventQueue.current
-      .then(() => handleAgentEnvelope(envelope))
-      .catch(() => diagnosticLog({
-        level: 'warn',
-        area: 'agent',
-        event: 'event-handler',
-        source: 'agent-capture',
-      }))
   }
 
   /** Aborts the local controller AND asks the backend to cancel the tab's
    *  active Turn (the engine then decides Cancelled vs OutcomeUnknown). */
   function abortAgentStream(tabId: string): void {
+    setPaused(prev => ({ ...prev, [tabId]: true }))
     agentAborts.current[tabId]?.abort()
     for (const [turnId, entry] of Object.entries(activeAgentTurn.current)) {
       if (entry.tabId === tabId) {
@@ -2060,7 +2003,7 @@ export default function App() {
       return
     }
 
-    // Streaming text lands in the conversation's trailing assistant message.
+    projectToolActivity(envelope)
     if (event.type === 'assistantMessageStarted') {
       patchConversation(conversationId, c => {
         const msgs = [...c.messages]
@@ -2080,7 +2023,7 @@ export default function App() {
           msgs[last] = { ...msgs[last], content: msgs[last].content + event.delta }
         }
         return { ...c, messages: msgs }
-      })
+      }, true)
       return
     }
     if (event.type === 'toolProposed') {
@@ -2095,7 +2038,11 @@ export default function App() {
     }
     if (event.type === 'toolFinished') {
       const id = `${turnId}:${event.toolUseId}`
+      if (entry.dispatch?.toolUseId === event.toolUseId) entry.dispatch.controller.abort()
       const tool = agentToolInputs.current[id]
+      const knownSample = entry.runningSample?.toolUseId === event.toolUseId && entry.runningSample.content === event.result.content
+      if (event.result.status === 'outcomeUnknown' && !knownSample) setPaused(prev => ({ ...prev, [entry.tabId]: true }))
+      if (entry.runningSample?.toolUseId === event.toolUseId) delete entry.runningSample
       if (tool?.name === 'local_read_file' || tool?.name === 'local_write_file') {
         let savedPath: string | undefined
         if (event.result.status === 'succeeded') {
@@ -2113,14 +2060,15 @@ export default function App() {
           continue
         }
         const tool = agentToolInputs.current[`${turnId}:${effect.toolUseId}`]
-        const input = tool?.input as { command?: string; content?: string; previousContent?: string; resolvedPath?: string; path?: string } | undefined
+        const input = tool?.input as { destination?: string; arguments?: unknown; command?: string; content?: string; previousContent?: string; resolvedPath?: string; path?: string } | undefined
         const isFile = tool?.name === 'local_write_file'
-        const allowed = await requestAgentRunPermission(
-          isFile ? input?.resolvedPath ?? input?.path ?? '' : entry.hostName,
-          isFile ? input?.content ?? '' : input?.command ?? '',
-          entry.controller.signal,
-          isFile ? { previousContent: input?.previousContent ?? '' } : undefined,
-        )
+        const backend = effect.reason === 'externalAction'
+        const allowed = await askAgentPermission({
+          kind: backend ? 'tool' : isFile ? 'file' : 'command',
+          target: backend ? (input?.destination ?? tool?.name ?? '') : isFile ? input?.resolvedPath ?? input?.path ?? '' : entry.hostName,
+          command: backend ? JSON.stringify(input?.arguments ?? tool?.input ?? {}, null, 2) : isFile ? input?.content ?? '' : input?.command ?? '',
+          previousContent: isFile ? input?.previousContent : undefined,
+        }, entry.controller.signal)
         if (entry.controller.signal.aborted) continue
         await respondToAgentTurn(turnId, {
           type: 'approvalDecision',
@@ -2144,34 +2092,52 @@ export default function App() {
           continue
         }
         const command = (effect.input as { command?: string } | undefined)?.command ?? ''
-        const executed = await executeAgentCommand(
-          entry.tabId,
-          entry.hostName,
-          entry.target,
-          conversationId,
-          command,
-          entry.controller,
-        )
-        if (!executed) {
-          if (entry.controller.signal.aborted) {
-            appendAgentRunWarning(conversationId, t('panels.agentOutcomeUnknown'))
-            await respondToAgentTurn(turnId, {
-              type: 'toolExecutionResult',
-              toolUseId: effect.toolUseId,
-              outcome: { status: 'outcomeUnknown', content: 'aborted; outcome unknown' },
-            })
-          }
+        if (entry.executionMode === 'manual' || !command || command !== (tool?.input as { command?: string })?.command || effect.target !== entry.requestedTarget) {
+          await respondToAgentTurn(turnId, { type: 'toolExecutionResult', toolUseId: effect.toolUseId, outcome: terminalResultToToolOutcome({ status: 'blocked', output: 'Command, target or execution mode does not match the authorized turn.', exitCode: null }) })
           continue
         }
+        const dispatch = new AbortController()
+        const abortDispatch = () => dispatch.abort()
+        entry.controller.signal.addEventListener('abort', abortDispatch, { once: true })
+        entry.dispatch = { toolUseId: effect.toolUseId, controller: dispatch }
+        let executed: Awaited<ReturnType<typeof executeAgentCommand>>
+        try {
+          const epoch = agentSubscriptionEpoch.current
+          const cardId = `${turnId}:${effect.toolUseId}`
+          executed = await executeAgentCommand(entry.tabId, entry.hostName, entry.target, conversationId, command, dispatch, receipt => {
+            if (!agentAlive.current || epoch !== agentSubscriptionEpoch.current) return
+            const finalTerminalReceipt = terminalResultToToolOutcome(receipt).content
+            setToolCalls(prev => {
+              const calls = prev[conversationId]
+              if (!calls?.[cardId]) return prev
+              return { ...prev, [conversationId]: { ...calls, [cardId]: { ...calls[cardId], finalTerminalReceipt } } }
+            })
+          })
+        } finally {
+          entry.controller.signal.removeEventListener('abort', abortDispatch)
+          if (entry.dispatch?.controller === dispatch) delete entry.dispatch
+        }
+        if (activeAgentTurn.current[turnId] !== entry || dispatch.signal.aborted) return
+        if (executed && 'backgroundSessionId' in executed) {
+          await respondToAgentTurn(turnId, { type: 'runInBackground', toolUseId: effect.toolUseId, sessionId: executed.backgroundSessionId })
+          continue
+        }
+        if (!executed) continue
         entry.target = executed.target
+        const outcome = terminalResultToToolOutcome(executed.result)
+        if (executed.result.stillRunning) entry.runningSample = { toolUseId: effect.toolUseId, content: outcome.content }
         await respondToAgentTurn(turnId, {
           type: 'toolExecutionResult',
           toolUseId: effect.toolUseId,
-          outcome: terminalResultToToolOutcome(executed.result),
+          outcome,
         })
       } else if (effect.type === 'showWarning') {
         appendAgentRunWarning(conversationId, t(`panels.${effect.code}`))
       } else if (effect.type === 'turnSettled') {
+        if (event.type !== 'turnFinished' || entry.controller.signal.aborted) setPaused(prev => ({ ...prev, [entry.tabId]: true }))
+        entry.controller.abort()
+        flushConversation(conversationId)
+        sendingConvs.current.delete(conversationId)
         setBusyConvs(prev => { const n = { ...prev }; delete n[conversationId]; return n })
         if (agentAborts.current[entry.tabId] === entry.controller) {
           delete agentAborts.current[entry.tabId]
@@ -2186,7 +2152,39 @@ export default function App() {
     }
   }
 
-  async function sendAgentMessage(tabId: string, text: string, opts?: { hasSelection?: boolean }) {
+  function targetKey(tab: Tab) {
+    return JSON.stringify([tab.connId, tab.sessionId, chanMapRef.current[tab.id], agentCfg.executionMode, agentCfg.provider, agentCfg.baseUrl, agentCfg.model])
+  }
+
+  function submitAgentMessage(tab: Tab, text: string, opts?: { hasSelection?: boolean; skillRef?: string; preview?: string }): boolean {
+    const conversationId = ensureConvId(tab)
+    if (agentAborts.current[tab.id] || sendingConvs.current.has(conversationId) || followups.current.some(item => item.tabId === tab.id)) {
+      if (followups.current.filter(item => item.tabId === tab.id).length >= 16) return false
+      replaceQueue([...followups.current, { id: String(++followupNumber.current), text, ...opts, preview: opts?.preview ?? text, tabId: tab.id, conversationId, targetKey: targetKey(tab) }])
+    } else {
+      setPaused(prev => ({ ...prev, [tab.id]: false }))
+      void sendAgentMessage(tab.id, conversationId, text, opts)
+    }
+    return true
+  }
+
+  useEffect(() => {
+    const seen = new Set<string>()
+    for (const item of followups.current) {
+      if (seen.has(item.tabId)) continue
+      seen.add(item.tabId)
+      if (paused[item.tabId] || agentAborts.current[item.tabId] || sendingConvs.current.has(item.conversationId)) continue
+      const tab = tabsRef.current.find(candidate => candidate.id === item.tabId)
+      if (!tab || currentConvByTab[item.tabId] !== item.conversationId || targetKey(tab) !== item.targetKey) {
+        setPaused(prev => ({ ...prev, [item.tabId]: true }))
+        continue
+      }
+      replaceQueue(followups.current.filter(candidate => candidate !== item))
+      void sendAgentMessage(tab.id, item.conversationId, item.text, { hasSelection: item.hasSelection, skillRef: item.skillRef })
+    }
+  }, [queue, busyConvs, paused, currentConvByTab])
+
+  async function sendAgentMessage(tabId: string, convId: string, text: string, opts?: { hasSelection?: boolean; skillRef?: string; preview?: string }) {
     const tab = tabs.find(tb => tb.id === tabId)
     if (!agentAlive.current || !tab || agentAborts.current[tabId]) return
     const config = agentCfg
@@ -2194,7 +2192,7 @@ export default function App() {
     const terminalTarget = tab.kind === 'terminal' ? resolveAgentRunTarget(tabId) : null
     const controller = new AbortController()
     agentAborts.current[tabId] = controller
-    const convId = ensureConvId(tab)
+    sendingConvs.current.add(convId)
     let startAcknowledged = false
     setBusyConvs(prev => ({ ...prev, [convId]: true }))
     try {
@@ -2251,10 +2249,7 @@ export default function App() {
         content: [{ type: 'text', text: m.content }],
       }))
 
-      // Enabled global skills are prepended so the in-app Agent follows their
-      // instructions (target-scoped skills bind to specific hosts/dbs only).
-      const enabledGlobal = agentSkills.filter(s => s.enabled && s.scope === 'global')
-      const skillBlock = enabledGlobal.map(s => s.promptTemplate.trim()).filter(Boolean).join('\n\n')
+      const skillBlock = opts?.skillRef ? await automationRenderSkill(tab.sessionId ?? tab.connId, opts.skillRef) : ''
       const userText = skillBlock ? `${skillBlock}\n\n${text}` : text
 
       const request: AgentTurnRequest = {
@@ -2287,6 +2282,8 @@ export default function App() {
         singleLineCommands: config.singleLineCommands,
         roundCap: config.maxShellSteps,
       }
+      if (controller.signal.aborted) return
+      pendingStarts.current.add(convId)
       const handle = await startAgentTurn(request, controller.signal)
       startAcknowledged = true
       const turnId = handle.turnId
@@ -2297,6 +2294,8 @@ export default function App() {
         tabId,
         hostName,
         target: terminalTarget,
+        requestedTarget: request.targetRef,
+        executionMode: request.executionMode,
         controller,
         turnId,
       }
@@ -2324,9 +2323,12 @@ export default function App() {
         return { ...c, messages: msgs }
       })
       // Start failed: the Turn never exists, so nothing will settle it.
+      setPaused(prev => ({ ...prev, [tabId]: true }))
       if (agentAborts.current[tabId] === controller) delete agentAborts.current[tabId]
       setBusyConvs(prev => { const n = { ...prev }; delete n[convId]; return n })
     } finally {
+      pendingStarts.current.delete(convId)
+      if (!startAcknowledged) sendingConvs.current.delete(convId)
       if (controller.signal.aborted) {
         if (!startAcknowledged) {
           if (agentAborts.current[tabId] === controller) delete agentAborts.current[tabId]
@@ -2358,6 +2360,8 @@ export default function App() {
   }
 
   function deleteAgentConversation(tabId: string, convId: string) {
+    if (sendingConvs.current.has(convId)) return
+    replaceQueue(followups.current.filter(item => item.conversationId !== convId))
     deleteConversationStore(convId)
     const next = conversationsRef.current.filter(c => c.id !== convId)
     conversationsRef.current = next
@@ -2498,7 +2502,14 @@ export default function App() {
                 conversation={activeConversation} busy={activeConvBusy || activeTabBusy} history={agentHistory}
                 fileActivity={activeConversation ? agentFileActivity[activeConversation.id] : undefined}
                 toolCalls={activeConversation ? Object.values(toolCalls[activeConversation.id] ?? {}) : undefined}
-                onSend={cur ? ((text, opts) => void sendAgentMessage(cur.id, text, opts)) : undefined}
+                onSample={activeConvId ? sampleActions[activeConvId] : undefined}
+                skills={agentSkills.filter(skill => skill.enabled && (skill.scope === 'global' || skill.targetRef === (cur?.sessionId ?? cur?.connId)))}
+                queued={queue.filter(item => item.tabId === cur?.id && item.conversationId === activeConvId)} queuePaused={cur ? paused[cur.id] : false}
+                onEditQueue={() => cur && setPaused(prev => ({ ...prev, [cur.id]: true }))}
+                onSaveQueued={(id, preview) => replaceQueue(followups.current.map(item => item.id !== id ? item : { ...item, preview, text: preview + item.text.slice(item.preview.length) }))}
+                onRemoveQueued={id => replaceQueue(followups.current.filter(item => item.id !== id))}
+                onResumeQueue={() => cur && setPaused(prev => ({ ...prev, [cur.id]: false }))}
+                onSend={cur ? ((text, opts) => submitAgentMessage(cur, text, opts)) : undefined}
                 onAbort={cur ? (() => abortAgentStream(cur.id)) : undefined}
                 onNewConversation={cur ? (() => newAgentConversation(cur.id)) : undefined}
                 onRestoreConversation={cur ? (convId => restoreConversation(cur.id, convId)) : undefined}
@@ -2632,17 +2643,17 @@ export default function App() {
       )}
 
       {pendingAgentRun && (
-        <ConfirmModal
-          title={t(pendingAgentRun.kind === 'file' ? 'panels.fileReplaceTitle' : pendingAgentRun.kind === 'split' ? 'panels.agentRunSplitTitle' : 'panels.agentRunPermissionTitle')}
+        <ConfirmModal nonBlocking
+          title={t(pendingAgentRun.canRunInBackground ? 'panels.agentRunBusyChoiceTitle' : pendingAgentRun.kind === 'tool' ? 'panels.agentToolApprove' : pendingAgentRun.kind === 'file' ? 'panels.fileReplaceTitle' : pendingAgentRun.kind === 'split' ? 'panels.agentRunSplitTitle' : 'panels.agentRunPermissionTitle')}
           message={
             <div className="col" style={{ gap: 12 }}>
               {pendingAgentRun.kind === 'split' && (
                 <div style={{ padding: '9px 10px', borderRadius: 10, background: 'var(--accent-soft-alt)', border: '1px solid var(--accent-border)', color: 'var(--text-secondary)' }}>
-                  {t('panels.agentRunSplitBody')}
+                  {t(pendingAgentRun.canRunInBackground ? 'panels.agentRunBusyChoiceBody' : 'panels.agentRunSplitBody')}
                 </div>
               )}
-              <div role="group" aria-label={t(pendingAgentRun.kind === 'file' ? 'panels.fileTargetLabel' : 'panels.agentRunTargetLabel')} className="row" style={{ alignItems: 'baseline', gap: 8, padding: '9px 10px', borderRadius: 10, background: 'var(--surface-sunken)', border: '1px solid var(--border-hairline)' }}>
-                <span style={{ flex: 'none', fontSize: 11.5, fontWeight: 700, color: 'var(--text-faint)' }}>{t(pendingAgentRun.kind === 'file' ? 'panels.fileTargetLabel' : 'panels.agentRunTargetLabel')}</span>
+              <div role="group" aria-label={t(pendingAgentRun.kind === 'tool' ? 'panels.agentToolDestination' : pendingAgentRun.kind === 'file' ? 'panels.fileTargetLabel' : 'panels.agentRunTargetLabel')} className="row" style={{ alignItems: 'baseline', gap: 8, padding: '9px 10px', borderRadius: 10, background: 'var(--surface-sunken)', border: '1px solid var(--border-hairline)' }}>
+                <span style={{ flex: 'none', fontSize: 11.5, fontWeight: 700, color: 'var(--text-faint)' }}>{t(pendingAgentRun.kind === 'tool' ? 'panels.agentToolDestination' : pendingAgentRun.kind === 'file' ? 'panels.fileTargetLabel' : 'panels.agentRunTargetLabel')}</span>
                 <span style={{ minWidth: 0, fontWeight: 650, color: 'var(--text-primary)', overflowWrap: 'anywhere' }}>{pendingAgentRun.target}</span>
               </div>
               {pendingAgentRun.kind === 'file' && <div className="col gap6">
@@ -2650,18 +2661,19 @@ export default function App() {
                 <pre className="mono" style={{ maxHeight: 140, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 12, margin: 0 }}>{pendingAgentRun.previousContent}</pre>
                 <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{t('panels.filePreviewHint')}</span>
               </div>}
-              <div role="group" aria-label={t(pendingAgentRun.kind === 'file' ? 'panels.fileNewContent' : 'panels.agentRunCommandLabel')} className="col" style={{ gap: 6 }}>
-                <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-faint)' }}>{t(pendingAgentRun.kind === 'file' ? 'panels.fileNewContent' : 'panels.agentRunCommandLabel')}</span>
+              <div role="group" aria-label={t(pendingAgentRun.kind === 'tool' ? 'panels.agentToolArgs' : pendingAgentRun.kind === 'file' ? 'panels.fileNewContent' : 'panels.agentRunCommandLabel')} className="col" style={{ gap: 6 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-faint)' }}>{t(pendingAgentRun.kind === 'tool' ? 'panels.agentToolArgs' : pendingAgentRun.kind === 'file' ? 'panels.fileNewContent' : 'panels.agentRunCommandLabel')}</span>
                 <code className="mono" style={{ display: 'block', width: '100%', maxHeight: 140, overflowY: 'auto', padding: '10px 12px', borderRadius: 10, background: 'var(--term-bg)', border: '1px solid var(--border-hairline-alt)', color: 'var(--term-fg)', fontSize: 12, lineHeight: 1.55, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                   {pendingAgentRun.kind === 'file' ? pendingAgentRun.command.slice(0, 16000) : pendingAgentRun.command}
                 </code>
               </div>
             </div>
           }
-          confirmLabel={t(pendingAgentRun.kind === 'split' ? 'panels.agentRunSplitAllow' : 'panels.agentRunPermissionAllow')}
+          confirmLabel={t(pendingAgentRun.canRunInBackground ? 'panels.agentRunBackground' : pendingAgentRun.kind === 'tool' ? 'panels.agentToolAllow' : pendingAgentRun.kind === 'split' ? 'panels.agentRunSplitAllow' : 'panels.agentRunPermissionAllow')}
+          secondaryAction={pendingAgentRun.canRunInBackground ? { label: t('panels.agentRunSplitAllow'), onClick: () => pendingAgentRun.settle(true) } : undefined}
           danger={pendingAgentRun.kind !== 'split'}
-          confirmIcon={pendingAgentRun.kind === 'file' ? 'file-code' : pendingAgentRun.kind === 'split' ? 'split-square' : 'terminal'}
-          onConfirm={() => pendingAgentRun.settle(true)}
+          confirmIcon={pendingAgentRun.canRunInBackground ? 'terminal' : pendingAgentRun.kind === 'file' ? 'file-code' : pendingAgentRun.kind === 'split' ? 'split-square' : 'terminal'}
+          onConfirm={() => pendingAgentRun.settle(pendingAgentRun.canRunInBackground ? 'background' : true)}
           onCancel={() => pendingAgentRun.settle(false)}
         />
       )}

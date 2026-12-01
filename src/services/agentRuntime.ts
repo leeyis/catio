@@ -70,6 +70,7 @@ export interface ProviderConfig {
 /** The frontend payload; `ownerId` is transport-owned and rejected server-side. */
 /** A tool the Agent called this turn — surfaced as a detail block in the panel. */
 export interface AgentToolCall {
+  finalTerminalReceipt?: string
   id: string
   name?: string
   input?: unknown
@@ -111,6 +112,7 @@ export interface ToolExecutionOutcome {
 }
 
 export type ClientTurnResponse =
+  | { type: 'runInBackground'; toolUseId: string; sessionId: string }
   | { type: 'approvalDecision'; toolUseId: string; decision: ApprovalDecision }
   | { type: 'toolExecutionResult'; toolUseId: string; outcome: ToolExecutionOutcome }
 
@@ -221,6 +223,7 @@ export function isClientTurnResponse(value: unknown): value is ClientTurnRespons
   if (typeof value !== 'object' || value === null) return false
   const v = value as Record<string, unknown>
   const type = v.type
+  if (type === 'runInBackground') return isNonEmptyString(v.toolUseId) && isNonEmptyString(v.sessionId)
   if (type === 'approvalDecision') {
     return typeof v.toolUseId === 'string' && (v.decision === 'allow' || v.decision === 'deny')
   }

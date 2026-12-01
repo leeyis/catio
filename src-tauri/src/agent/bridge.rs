@@ -71,6 +71,7 @@ const DEFAULT_BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// - after dispatch (tool result): timeout is `ToolBridgeTimeout` — the
 ///   dispatch already happened, so the engine reports `OutcomeUnknown`.
 pub struct RuntimeBridge {
+    background_ssh: Option<Arc<crate::ssh::manager::SessionManager>>,
     local_files: Option<Arc<super::local_files::FileSession>>,
     receiver: Arc<Mutex<mpsc::UnboundedReceiver<ClientTurnResponse>>>,
     cancel_token: CancellationToken,
@@ -78,6 +79,62 @@ pub struct RuntimeBridge {
 }
 
 impl RuntimeBridge {
+    pub(crate) fn with_background_ssh(
+        mut self,
+        sessions: Option<Arc<crate::ssh::manager::SessionManager>>,
+    ) -> Self {
+        self.background_ssh = sessions;
+        self
+    }
+
+    async fn run_in_background(
+        &self,
+        session_id: &str,
+        target: &str,
+        input: &Value,
+    ) -> ToolExecutionOutcome {
+        use crate::ssh::exec::{command_receipt, open_agent_channel};
+        use ToolExecutionStatus::{Blocked, Failed, OutcomeUnknown, Succeeded};
+        let blocked = || ToolExecutionOutcome {
+            status: Blocked,
+            content:
+                "The authorized SSH terminal is unavailable. The new command was not executed."
+                    .into(),
+        };
+        let (Some(sessions), Some(command)) = (
+            &self.background_ssh,
+            input.get("command").and_then(Value::as_str),
+        ) else {
+            return blocked();
+        };
+        if self.cancel_token.is_cancelled() {
+            return blocked();
+        }
+        let Ok(mut channel) = open_agent_channel(sessions, session_id, target).await else {
+            return blocked();
+        };
+        let Ok(receipt) =
+            command_receipt(&mut channel, command, self.timeout, &self.cancel_token).await
+        else {
+            return ToolExecutionOutcome {
+                status: OutcomeUnknown,
+                content: "No verified background execution receipt. Do not retry automatically."
+                    .into(),
+            };
+        };
+        let (capture, status) = match (receipt.timed_out, receipt.exit_code) {
+            (true, _) => ("timeout", OutcomeUnknown),
+            (false, None) => ("closed", OutcomeUnknown),
+            (false, Some(0)) => ("completed", Succeeded),
+            (false, Some(_)) => ("completed", Failed),
+        };
+        let output = [receipt.stdout, receipt.stderr]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        ToolExecutionOutcome { status, content: serde_json::json!({ "captureStatus": capture, "exitCode": receipt.exit_code, "output": output, "truncated": receipt.truncated, "execution": "background" }).to_string() }
+    }
     pub fn with_local_files(mut self, files: Option<Arc<super::local_files::FileSession>>) -> Self {
         self.local_files = files;
         self
@@ -97,6 +154,7 @@ impl RuntimeBridge {
         timeout: std::time::Duration,
     ) -> Self {
         Self {
+            background_ssh: None,
             local_files: None,
             receiver: Arc::new(Mutex::new(receiver)),
             cancel_token,
@@ -156,8 +214,8 @@ impl ClientBridge for RuntimeBridge {
     async fn execute_tool(
         &self,
         tool_use_id: &str,
-        _target: &str,
-        _input: Value,
+        target: &str,
+        input: Value,
     ) -> Result<ToolExecutionOutcome, AgentError> {
         let expected = ExpectedResponse::ToolResult {
             tool_use_id: tool_use_id.to_string(),
@@ -167,6 +225,7 @@ impl ClientBridge for RuntimeBridge {
         tokio::select! {
             response = &mut wait => match response? {
                 ClientTurnResponse::ToolExecutionResult { outcome, .. } => Ok(outcome),
+                ClientTurnResponse::RunInBackground { session_id, .. } => Ok(self.run_in_background(&session_id, target, &input).await),
                 _ => Err(AgentError::TurnStateConflict("wrong response kind".into())),
             },
             // The dispatch already happened; cancellation cannot prove the

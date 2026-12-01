@@ -45,6 +45,67 @@ fn decodes_text_stream_with_usage_and_stop() {
     assert!(decoded.tool_calls.is_empty());
 }
 
+#[tokio::test]
+async fn deepseek_streams_reasoning_before_the_answer_is_available() {
+    use axum::{body::Body, routing::post, Router};
+    use catio_lib::agent::provider::{openai::OpenAiProvider, Provider, ProviderObserver};
+    use catio_lib::agent::{AnthropicAuthMode, ProviderConfig, ProviderProtocol};
+    use futures_util::{stream, StreamExt};
+    use std::{convert::Infallible, sync::Arc, time::Duration};
+    use tokio::sync::{mpsc, Notify};
+
+    struct Observer(mpsc::UnboundedSender<ContentBlock>);
+    #[async_trait::async_trait]
+    impl ProviderObserver for Observer {
+        async fn text_delta(&self, text: &str) {
+            self.0.send(ContentBlock::Text { text: text.into() }).unwrap();
+        }
+        async fn thinking_delta(&self, thinking: &str) {
+            self.0.send(ContentBlock::Thinking { thinking: thinking.into() }).unwrap();
+        }
+    }
+
+    let gate = Arc::new(Notify::new());
+    let release = gate.clone();
+    let app = Router::new().route("/chat/completions", post(move || async move {
+        let first = stream::once(async { Ok::<_, Infallible>("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"核对\"}}]}\n\n") });
+        let rest = stream::once(async move {
+            release.notified().await;
+            Ok("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"结果\",\"content\":\"回答\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        });
+        Body::from_stream(first.chain(rest))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = OpenAiProvider::new(reqwest::Client::builder().no_proxy().build().unwrap(), ProviderConfig {
+        protocol: ProviderProtocol::Openai, base_url: format!("http://{address}"), model: "test".into(),
+        credential: String::new().into(), anthropic_auth_mode: AnthropicAuthMode::Auto,
+    });
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let completion = tokio::spawn(async move { provider.complete(text_request(), &Observer(sender)).await.unwrap() });
+    let first = tokio::time::timeout(Duration::from_secs(3), events.recv()).await.expect("delivered before answer or [DONE]");
+    assert_eq!(first, Some(ContentBlock::Thinking { thinking: "核对".into() }));
+    gate.notify_one();
+    let round = tokio::time::timeout(Duration::from_secs(3), completion).await.unwrap().unwrap();
+    assert_eq!(events.recv().await, Some(ContentBlock::Thinking { thinking: "结果".into() }));
+    assert_eq!(events.recv().await, Some(ContentBlock::Text { text: "回答".into() }));
+    assert_eq!(round.message.content, vec![ContentBlock::Thinking { thinking: "核对结果".into() }, ContentBlock::Text { text: "回答".into() }]);
+    server.abort();
+}
+
+#[test]
+fn thinking_tool_round_trips_fragmented_reasoning_separately_from_answer_text() {
+    let raw = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"读取\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"clock\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    let chunks: Vec<_> = raw.as_bytes().chunks(1).collect();
+    let mut request = text_request();
+    request.messages.push(decode_sse_chunks(&chunks).unwrap().into_round().message);
+    let body = encode_chat_request(&request, "test");
+    assert_eq!(body["messages"][2]["reasoning_content"], "读取");
+    assert!(body["messages"][2]["content"].is_null());
+    assert_eq!(body["messages"][2]["tool_calls"][0]["id"], "call-1");
+}
+
 #[test]
 fn reassembles_tool_call_fragments_across_chunks() {
     let decoded = decode_sse_chunks(&[&fixture("openai_tool.sse")]).unwrap();

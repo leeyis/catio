@@ -152,6 +152,10 @@ pub struct ToolSpec {
     rename_all_fields = "camelCase"
 )]
 pub enum ClientTurnResponse {
+    RunInBackground {
+        tool_use_id: String,
+        session_id: String,
+    },
     ApprovalDecision {
         tool_use_id: String,
         decision: ApprovalDecision,
@@ -468,7 +472,10 @@ impl ExpectedResponse {
             ) => tool_use_id == id,
             (
                 ExpectedResponse::ToolResult { tool_use_id },
-                ClientTurnResponse::ToolExecutionResult {
+                ClientTurnResponse::RunInBackground {
+                    tool_use_id: id, ..
+                }
+                | ClientTurnResponse::ToolExecutionResult {
                     tool_use_id: id, ..
                 },
             ) => tool_use_id == id,

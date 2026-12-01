@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use russh::client::{Handle, Msg};
 use russh::{Channel, ChannelMsg};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::ssh::conn::ClientHandler;
 use crate::ssh::manager::Session;
@@ -38,6 +39,7 @@ const CLOSE_DRAIN: Duration = Duration::from_secs(2);
 pub trait ExecChannel: Send {
     /// 发 `exec` 请求（`want_reply = true`）。
     async fn exec_cmd(&mut self, cmd: &str) -> Result<(), SshError>;
+    async fn finish_input(&mut self) -> Result<(), SshError>;
     /// 取下一条 channel 消息；`None` = 流结束。
     async fn next_msg(&mut self) -> Option<ChannelMsg>;
     /// 发 CHANNEL_CLOSE。
@@ -62,6 +64,9 @@ impl ExecChannel for Channel<Msg> {
     }
     async fn next_msg(&mut self) -> Option<ChannelMsg> {
         self.wait().await
+    }
+    async fn finish_input(&mut self) -> Result<(), SshError> {
+        self.eof().await.map_err(|error| SshError::Io(error.to_string()))
     }
     async fn close_channel(&mut self) -> Result<(), SshError> {
         self.close().await.map_err(|e| SshError::Io(e.to_string()))
@@ -176,6 +181,78 @@ fn lossy(out: Vec<u8>) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandReceipt {
+    pub exit_code: Option<u32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+pub(crate) async fn command_receipt<C: ExecChannel>(channel: &mut C, command: &str, limit: Duration, cancel: &CancellationToken) -> Result<CommandReceipt, SshError> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code = None;
+    let mut truncated = false;
+    let read = async {
+        channel.exec_cmd(command).await?;
+        channel.finish_input().await?;
+        while let Some(message) = channel.next_msg().await {
+            let (buffer, bytes) = match message {
+                ChannelMsg::Data { data } => (&mut stdout, data),
+                ChannelMsg::ExtendedData { ext: 1, data } => (&mut stderr, data),
+                ChannelMsg::ExitStatus { exit_status } => { exit_code = Some(exit_status); continue; }
+                ChannelMsg::Failure => return Err(SshError::Io("exec rejected".into())),
+                ChannelMsg::Close => break,
+                _ => continue,
+            };
+            let count = bytes.len().min(16_000 - buffer.len());
+            truncated |= count < bytes.len();
+            buffer.extend_from_slice(&bytes[..count]);
+        }
+        Ok(())
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(Err(SshError::Cancelled)),
+        result = tokio::time::timeout(limit, read) => result,
+    };
+    let timed_out = result.is_err();
+    let _ = tokio::time::timeout(CLOSE_DRAIN, channel.close_channel()).await;
+    if let Ok(result) = result { result?; }
+    Ok(CommandReceipt { exit_code, stdout: lossy(stdout), stderr: lossy(stderr), truncated, timed_out })
+}
+
+pub async fn run_with_receipt<O: ChannelOpener>(session: &Mutex<O>, command: &str, limit: Duration) -> Result<CommandReceipt, SshError> {
+    let mut channel = tokio::time::timeout(Duration::from_secs(5), async { session.lock().await.open_exec().await })
+        .await.map_err(|_| SshError::Io("opening exec channel timed out".into()))??;
+    command_receipt(&mut channel, command, limit, &CancellationToken::new()).await
+}
+
+pub(crate) async fn open_agent_channel(
+    manager: &crate::ssh::manager::SessionManager, session_id: &str, target_pty: &str,
+) -> Result<Channel<Msg>, SshError> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let session = manager.get(session_id).await.ok_or(SshError::ChannelClosed)?;
+        let mut session = session.lock().await;
+        if session.get_term(target_pty).is_none_or(|sender| sender.is_closed()) {
+            return Err(SshError::ChannelClosed);
+        }
+        session.open_exec().await
+    }).await.map_err(|_| SshError::Io("opening exec channel timed out".into()))?
+}
+
+#[tauri::command]
+pub async fn ssh_agent_probe(session_id: String, command: String, mgr: tauri::State<'_, std::sync::Arc<crate::ssh::manager::SessionManager>>) -> Result<CommandReceipt, SshError> {
+    if !matches!(command.as_str(), "uptime" | "uname -a" | "df -h" | "free -h") {
+        return Err(SshError::Io("not a supported independent probe".into()));
+    }
+    let session = mgr.get(&session_id).await.ok_or(SshError::NotFound(session_id))?;
+    run_with_receipt(&session, &command, Duration::from_secs(6)).await
+}
+
 // ─── 对外入口 ────────────────────────────────────────────────────────────────
 
 /// 会话锁内**只**开 channel，随即放锁，`exec` 与收流在锁外。
@@ -258,6 +335,7 @@ mod tests {
 
     #[async_trait]
     impl ExecChannel for FakeChan {
+        async fn finish_input(&mut self) -> Result<(), SshError> { Ok(()) }
         async fn exec_cmd(&mut self, _cmd: &str) -> Result<(), SshError> {
             Ok(())
         }
@@ -284,6 +362,42 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_background_receipt_closes_without_submitting_or_reporting_success() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut channel = FakeChan::hanging();
+        let (started, mut received) = tokio::sync::oneshot::channel();
+        channel.started = Some(started);
+        let result = command_receipt(&mut channel, "fixture", Duration::from_secs(1), &cancel).await;
+        assert!(matches!(result, Err(SshError::Cancelled)));
+        assert!(received.try_recv().is_err());
+        assert_eq!(channel.closed.load(Ordering::SeqCst), 1);
+
+        let cancel = CancellationToken::new();
+        let (started, received) = tokio::sync::oneshot::channel();
+        let mut channel = FakeChan::hanging();
+        channel.started = Some(started);
+        let closed = channel.closed.clone();
+        let signal = cancel.clone();
+        let run = tokio::spawn(async move { command_receipt(&mut channel, "fixture", Duration::from_secs(60), &signal).await });
+        received.await.unwrap();
+        cancel.cancel();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(1), run).await.unwrap().unwrap(), Err(SshError::Cancelled)));
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn receipt_waits_past_eof_for_exit_and_bounds_both_streams() {
+        let mut ch = FakeChan::new(vec![FakeChan::data(&"a".repeat(40_000)), ChannelMsg::ExtendedData { ext: 1, data: bytes::Bytes::from_static(b"oops") }, ChannelMsg::Eof, ChannelMsg::ExitStatus { exit_status: 7 }, ChannelMsg::Close]);
+        let receipt = command_receipt(&mut ch, "example", Duration::from_secs(1), &CancellationToken::new()).await.unwrap();
+        assert_eq!(receipt.exit_code, Some(7));
+        assert!(receipt.truncated && receipt.stdout.len() <= 32_000);
+        assert_eq!(receipt.stderr, "oops");
+        let mut disconnected = FakeChan::new(vec![ChannelMsg::Eof, ChannelMsg::Close]);
+        assert_eq!(command_receipt(&mut disconnected, "example", Duration::from_secs(1), &CancellationToken::new()).await.unwrap().exit_code, None);
     }
 
     struct FakeOpener {

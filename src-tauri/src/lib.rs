@@ -123,6 +123,7 @@ pub fn run() {
     }
 
     let local_workspaces = std::sync::Arc::new(agent::local_files::LocalWorkspaces::default());
+    let ssh_sessions = std::sync::Arc::new(SessionManager::default());
     let app = tauri::Builder::default()
         .append_invoke_initialization_script(include_str!("diagnostics-bootstrap.js"))
         .on_page_load(|_webview, payload| {
@@ -132,9 +133,9 @@ pub fn run() {
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(std::sync::Arc::new(SessionManager::default()))
+        .manage(ssh_sessions.clone())
         .manage(ConnManager::default())
-        .manage(std::sync::Arc::new(agent::AgentRuntime::production().with_local_workspaces(local_workspaces.clone())))
+        .manage(std::sync::Arc::new(agent::AgentRuntime::production().with_local_workspaces(local_workspaces.clone()).with_background_ssh(ssh_sessions)))
         .manage(local_workspaces)
         .manage(mcp::McpState::default())
         .manage(scan::ScanState::default())
@@ -191,6 +192,7 @@ pub fn run() {
             ssh::monitor::monitor_start,
             ssh::monitor::monitor_stop,
             ssh::monitor::ssh_sysinfo,
+            ssh::exec::ssh_agent_probe,
             ssh::monitor::ssh_detect_os,
             ssh::multiexec::multiexec_run,
             automation::commands::automation_list_tasks,
@@ -201,6 +203,9 @@ pub fn run() {
             automation::commands::automation_import_skill,
             automation::commands::automation_install_skill,
             automation::commands::automation_delete_skill,
+            automation::commands::automation_render_skill,
+            automation::web_search::automation_search_config,
+            automation::commands::automation_rollback_skill,
             automation::commands::automation_set_skill_enabled,
             automation::commands::automation_list_mcps,
             automation::commands::automation_add_mcp,
@@ -213,7 +218,6 @@ pub fn run() {
             automation::commands::automation_set_provider,
             automation::commands::automation_set_active_target,
             automation::commands::automation_scheduler_heartbeat,
-            automation::commands::automation_task_result,
             automation::commands::automation_read_skill_file,
             db::commands::db_connect,
             db::commands::db_test_connection,
@@ -323,7 +327,7 @@ pub fn run() {
                     .join("automation");
                 let store = std::sync::Arc::new(automation::AutomationStore::open(&auto_dir));
                 let history = std::sync::Arc::new(automation::PromptHistoryStore::open(&auto_dir));
-                let http = reqwest::Client::new();
+                let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
                 let client =
                     std::sync::Arc::new(automation::mcp_client::McpClient::new(http.clone()));
                 let results: automation::dispatcher::TaskResults =
@@ -347,8 +351,7 @@ pub fn run() {
                 // Backend tools are wired into the Agent runtime globally, so the
                 // in-app Agent panel can call BOTH task-CRUD tools and external-MCP
                 // tools. The scheduler scopes MCP tools per task via a scoped router.
-                runtime.set_tool_router(std::sync::Arc::new(automation::CompositeRouter::new(
-                    vec![
+                let mut routers: Vec<std::sync::Arc<dyn agent::engine::ToolRouter>> = vec![
                         std::sync::Arc::new(automation::task_router::TaskRouter::new(
                             store.clone(),
                             active_target.clone(),
@@ -357,8 +360,11 @@ pub fn run() {
                             store.clone(),
                             client.clone(),
                         )),
-                    ],
-                )));
+                ];
+                let search = std::sync::Arc::new(automation::web_search::WebSearch::new()?);
+                app.manage(search.clone());
+                routers.push(search);
+                runtime.set_tool_router(std::sync::Arc::new(automation::CompositeRouter::new(routers)));
                 let app_handle = app.handle().clone();
                 let dispatcher = std::sync::Arc::new(
                     automation::dispatcher::AutomationDispatcher::new(
@@ -375,13 +381,6 @@ pub fn run() {
                         std::sync::Arc::new(move |info| {
                             use tauri::Emitter;
                             let _ = app_handle.emit("automation://task-run", info);
-                        })
-                    })
-                    .with_on_shell_firing({
-                        let app_handle = app_handle.clone();
-                        std::sync::Arc::new(move |firing| {
-                            use tauri::Emitter;
-                            let _ = app_handle.emit("automation://task-fired", firing);
                         })
                     }),
                 );

@@ -23,6 +23,7 @@ import type { UiFontKey, MonoFontKey, Density } from '../../state/preferences'
 import { fetchModels, testModel } from '../../services'
 import type { ModelTestResult } from '../../services'
 import { isTauri } from '../../services/ssh'
+import { automationSearchConfig } from '../../services/automation'
 import { mcpStart, mcpStop, mcpStatus, mcpSetWhitelist, mcpRefreshToken, onMcpLog, onMcpServerLog, mcpTokenGet, mcpTokenRegenerate, mcpTokenSetEnabled } from '../../services/mcp'
 import type { McpInfo, McpLogEntry } from '../../services/mcp'
 import { exportConfig, importConfig } from '../../services/configSync'
@@ -750,6 +751,24 @@ function AgentConfigBlock() {
   )
 }
 
+function SearchSettings() {
+  const { t } = useTranslation()
+  const [key, setKey] = useState('')
+  const [enabled, setEnabled] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => { let current = true; void automationSearchConfig().then(value => { if (current) setEnabled(value) }).catch(() => {}); return () => { current = false } }, [])
+  async function save() {
+    setSaving(true)
+    try { setEnabled(await automationSearchConfig(key.trim())); setKey(''); setFailed(false) }
+    catch { setFailed(true) } finally { setSaving(false) }
+  }
+  return <SettingRow icon="search" title={t('panels.searchTitle')} desc={t(failed ? 'panels.searchConfigFailed' : 'panels.searchConfigHint')} control={<div className="row gap4">
+    <input type="password" autoComplete="off" aria-label={t('panels.searchKeyLabel')} placeholder={enabled ? '••••••••' : 'tvly-…'} value={key} onChange={event => setKey(event.target.value)} style={{ width: 105 }} />
+    <button className="btn sm" disabled={saving || (!key.trim() && !enabled)} onClick={() => void save()}>{t(key.trim() || !enabled ? 'panels.searchEnable' : 'panels.searchDisable')}</button>
+  </div>} />
+}
+
 function AISettings() {
   const { t } = useTranslation()
   const { prefs, update } = usePrefs()
@@ -764,6 +783,7 @@ function AISettings() {
     <Block title={t('settings.aiSettingsTitle')} hint={t('settings.aiSettingsHint')}>
       <AgentConfigBlock />
       <AgentWorkspaceSettings />
+      {isTauri() && <SearchSettings />}
       <SettingRow icon="terminal" title={t('settings.aiTermBuffer')} desc={t('settings.aiTermBufferDesc', { count: prefs.termBufferLines })}
         control={
           <div className="row gap8" style={{ alignItems: 'center' }}>

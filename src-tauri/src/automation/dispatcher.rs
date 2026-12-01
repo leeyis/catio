@@ -25,7 +25,7 @@ use crate::agent::types::{
 };
 use crate::agent::AgentEventSink;
 use crate::ssh::manager::SessionManager;
-use crate::ssh::multiexec::run_on;
+use crate::ssh::exec::run_with_receipt;
 
 use super::history::{PromptHistoryEntry, PromptHistoryStore, PromptOutcome, PromptSource};
 use super::mcp_client::McpClient;
@@ -36,7 +36,7 @@ use super::scheduler::TaskDispatcher;
 use super::types::{AutomationError, ScheduledTask, TaskKind, TaskPolicy};
 
 /// Result of one fired run, surfaced to the frontend task list.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRunInfo {
     pub task_id: String,
@@ -46,11 +46,12 @@ pub struct TaskRunInfo {
     pub at: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskRunStatus {
     Success,
     Failed,
+    Unknown,
     Running,
 }
 
@@ -87,20 +88,6 @@ pub type TaskResults = Arc<RwLock<HashMap<String, TaskRunInfo>>>;
 /// immediately instead of waiting for polling).
 pub type RunNotifier = Arc<dyn Fn(&TaskRunInfo) + Send + Sync>;
 
-/// Fired when a shell task triggers and must run in the user's terminal: the
-/// frontend listens, writes the command into that terminal's PTY (so it's
-/// visible + captured to history), then reports the result back.
-#[derive(Clone, Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShellFiring {
-    pub task_id: String,
-    pub target: String, // SSH session id
-    pub command: String,
-    pub at: String,
-}
-
-pub type ShellFiringNotifier = Arc<dyn Fn(&ShellFiring) + Send + Sync>;
-
 pub struct AutomationDispatcher {
     repo: Arc<AutomationStore>,
     sessions: Arc<SessionManager>,
@@ -110,7 +97,6 @@ pub struct AutomationDispatcher {
     results: TaskResults,
     mcp: Arc<McpClient>,
     on_run: Option<RunNotifier>,
-    on_shell_firing: Option<ShellFiringNotifier>,
 }
 
 impl AutomationDispatcher {
@@ -133,20 +119,12 @@ impl AutomationDispatcher {
             results,
             mcp,
             on_run: None,
-            on_shell_firing: None,
         }
     }
 
     /// Attach a notifier invoked on every recorded run.
     pub fn with_on_run(mut self, on_run: RunNotifier) -> Self {
         self.on_run = Some(on_run);
-        self
-    }
-
-    /// Attach a notifier invoked when a shell task fires (frontend runs it in
-    /// the terminal and reports back).
-    pub fn with_on_shell_firing(mut self, n: ShellFiringNotifier) -> Self {
-        self.on_shell_firing = Some(n);
         self
     }
 
@@ -157,6 +135,7 @@ impl AutomationDispatcher {
             summary,
             at: Utc::now().to_rfc3339(),
         };
+        if status != TaskRunStatus::Running { let _ = self.repo.runs.finish(&info); }
         self.results
             .write()
             .insert(task_id.to_string(), info.clone());
@@ -186,45 +165,12 @@ impl TaskDispatcher for AutomationDispatcher {
 }
 
 impl AutomationDispatcher {
-    /// Build the placeholder context for a prompt task from its target session
-    /// (host/user), so skill templates resolve `{{host}}` to the real host.
-    async fn target_ctx(&self, task: &ScheduledTask) -> std::collections::HashMap<String, String> {
-        let mut ctx = std::collections::HashMap::new();
-        let target = task.target_ref.clone().unwrap_or_default();
-        if !target.is_empty() {
-            if let Some(session) = self.sessions.get(&target).await {
-                if !session.lock().await.host.is_empty() {
-                    ctx.insert("host".into(), session.lock().await.host.clone());
-                }
-                if !session.lock().await.user.is_empty() {
-                    ctx.insert("user".into(), session.lock().await.user.clone());
-                }
-            }
-        }
-        ctx
-    }
-
     async fn run_shell(&self, task: &ScheduledTask) -> Result<(), AutomationError> {
         let target = task.target_ref.clone().unwrap_or_default();
         if target.is_empty() {
             self.record(&task.id, TaskRunStatus::Failed, "任务未指定目标连接".into());
             return Ok(());
         }
-        // Tell the frontend the task fired so it can run the command in the
-        // user's terminal (visible + captured to history). The frontend then
-        // reports the result back via `automation_task_result`.
-        if let Some(notify) = &self.on_shell_firing {
-            notify(&ShellFiring {
-                task_id: task.id.clone(),
-                target,
-                command: task.script.clone().unwrap_or_default(),
-                at: Utc::now().to_rfc3339(),
-            });
-            // Mark as "running" until the frontend reports the outcome.
-            self.record(&task.id, TaskRunStatus::Running, "正在执行…".to_string());
-            return Ok(());
-        }
-        // Fallback (no frontend attached / tests): execute directly.
         let session = match self.sessions.get(&target).await {
             Some(s) => s,
             None => {
@@ -237,23 +183,26 @@ impl AutomationDispatcher {
             }
         };
         let script = task.script.clone().unwrap_or_default();
-        match run_on(session, &script).await {
-            Ok(out) => {
-                let summary = if out.trim().is_empty() {
-                    "exit 0（无输出）".to_string()
-                } else {
-                    truncate(out.trim(), 200)
+        self.record(&task.id, TaskRunStatus::Running, "正在执行…".into());
+        match run_with_receipt(&session, &script, std::time::Duration::from_secs(120)).await {
+            Ok(receipt) => {
+                let (status, summary) = match receipt.exit_code {
+                    Some(0) => (TaskRunStatus::Success, "exit 0".into()),
+                    Some(code) => (TaskRunStatus::Failed, format!("exit {code}")),
+                    None => (TaskRunStatus::Unknown, "未收到退出码，请检查目标后再运行".into()),
                 };
-                self.record(&task.id, TaskRunStatus::Success, summary);
+                self.record(&task.id, status, summary);
             }
-            Err(e) => {
-                self.record(&task.id, TaskRunStatus::Failed, format!("执行失败: {e}"));
-            }
+            Err(_) => self.record(&task.id, TaskRunStatus::Unknown, "未取得执行回执，请检查目标".into()),
         }
         Ok(())
     }
 
     async fn run_prompt(&self, task: &ScheduledTask) -> Result<(), AutomationError> {
+        if !task.mcp_ids.is_empty() {
+            self.record(&task.id, TaskRunStatus::Failed, "指定的 MCP 工具需要交互审批，未运行".into());
+            return Ok(());
+        }
         let Some(provider) = self.provider.current().await else {
             self.record(
                 &task.id,
@@ -263,17 +212,12 @@ impl AutomationDispatcher {
             return Ok(());
         };
 
-        // Render the task's referenced skills, then prepend the task prompt.
-        let skills = self
-            .repo
-            .list_skills(&task.owner_id)
-            .into_iter()
-            .filter(|s| task.skill_ids.contains(&s.id))
-            .collect::<Vec<_>>();
-        // Render skill templates against the target context so `{{host}}` /
-        // `{{db}}` placeholders resolve to the actual session host. `target`
-        // is the live SSH session id; the session carries the host+user.
-        let ctx = self.target_ctx(&task).await;
+        let target = task.target_ref.as_deref().unwrap_or("");
+        let Some(skills) = task.skill_ids.iter().map(|id| self.repo.selected_skill(&task.owner_id, target, id)).collect::<Option<Vec<_>>>() else {
+            self.record(&task.id, TaskRunStatus::Failed, "引用的技能版本不可用于此目标".into());
+            return Ok(());
+        };
+        let ctx = super::prompt::target_context(&self.sessions, target).await;
         let user_prompt = build_user_prompt(task, &skills, &ctx);
 
         let request = StartTurnRequest {
@@ -282,11 +226,11 @@ impl AutomationDispatcher {
                 role: AgentRole::User,
                 content: vec![ContentBlock::Text { text: user_prompt }],
             }],
-            system_prompt: String::new(),
+            system_prompt: "Unattended text analysis only. No terminal, search or MCP tools are available. Do not claim to have executed or observed external work.".into(),
             terminal_context: String::new(),
             target_ref: task.target_ref.clone().unwrap_or_default(),
             provider,
-            execution_mode: ExecutionMode::Ask,
+            execution_mode: ExecutionMode::Manual,
             single_line_commands: true,
             round_cap: 5,
         };
@@ -300,8 +244,8 @@ impl AutomationDispatcher {
         let actor = ActorContext {
             owner_id: task.owner_id.clone(),
         };
-        let sink =
-            HistoryCollectingSink::new(self.history.clone(), self.results.clone(), task.clone());
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let sink = HistoryCollectingSink::new(self.history.clone(), done, task.clone());
         // Scope the turn's external-MCP tools to the task's chosen connections.
         let mcp_router: Option<Arc<dyn crate::agent::engine::ToolRouter>> =
             if task.mcp_ids.is_empty() {
@@ -319,6 +263,9 @@ impl AutomationDispatcher {
             .await
         {
             self.record(&task.id, TaskRunStatus::Failed, format!("启动失败: {e}"));
+        } else {
+            let (status, summary) = finished.await.unwrap_or((TaskRunStatus::Unknown, "未取得执行回执".to_string()));
+            self.record(&task.id, status, summary);
         }
         Ok(())
     }
@@ -328,16 +275,16 @@ impl AutomationDispatcher {
 /// task's last-run result on drop.
 struct HistoryCollectingSink {
     history: Arc<PromptHistoryStore>,
-    results: TaskResults,
+    done: Option<tokio::sync::oneshot::Sender<(TaskRunStatus, String)>>,
     task: ScheduledTask,
     outcome: Mutex<PromptOutcome>,
 }
 
 impl HistoryCollectingSink {
-    fn new(history: Arc<PromptHistoryStore>, results: TaskResults, task: ScheduledTask) -> Self {
+    fn new(history: Arc<PromptHistoryStore>, done: tokio::sync::oneshot::Sender<(TaskRunStatus, String)>, task: ScheduledTask) -> Self {
         Self {
             history,
-            results,
+            done: Some(done),
             task,
             outcome: Mutex::new(PromptOutcome::OutcomeUnknown),
         }
@@ -389,16 +336,8 @@ impl Drop for HistoryCollectingSink {
             PromptOutcome::Completed => (TaskRunStatus::Success, "已完成".to_string()),
             PromptOutcome::Failed => (TaskRunStatus::Failed, "失败".to_string()),
             PromptOutcome::Cancelled => (TaskRunStatus::Failed, "已取消".to_string()),
-            PromptOutcome::OutcomeUnknown => (TaskRunStatus::Failed, "结果未知".to_string()),
+            PromptOutcome::OutcomeUnknown => (TaskRunStatus::Unknown, "结果未知".to_string()),
         };
-        self.results.write().insert(
-            self.task.id.clone(),
-            TaskRunInfo {
-                task_id: self.task.id.clone(),
-                status,
-                summary,
-                at: Utc::now().to_rfc3339(),
-            },
-        );
+        if let Some(done) = self.done.take() { let _ = done.send((status, summary)); }
     }
 }

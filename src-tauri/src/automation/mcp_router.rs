@@ -5,11 +5,6 @@
 //! adding/removing MCP connections (or re-testing a connection and refreshing
 //! its discovered tools) is reflected on the next turn without restarting.
 //!
-//! Owner scoping happens in `dispatch`: a tool name only resolves to a
-//! connection the turn's owner owns. `tool_specs` has no owner context (it only
-//! advertises names for the provider), so on a multi-user server it advertises
-//! the union; P0 desktop is single-user (`local`).
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -57,27 +52,38 @@ impl McpRouter {
     }
 }
 
+fn advertised(conn: &super::McpConnection, tool: &str) -> String {
+    let identity = serde_json::to_vec(&(&conn.id, &conn.url, &conn.auth, tool)).unwrap_or_default();
+    let hash = ring::digest::digest(&ring::digest::SHA256, &identity);
+    let prefix = hash.as_ref()[..8].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let label = tool.chars().take(40).map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' { ch } else { '_' }).collect::<String>();
+    format!("mcp_{prefix}_{label}")
+}
+
+fn allowed(conn: &super::McpConnection, name: &str) -> bool {
+    conn.tool_allowlist.is_empty() || conn.tool_allowlist.iter().any(|listed| listed == name)
+}
+
 #[async_trait]
 impl ToolRouter for McpRouter {
     fn tool_specs(&self) -> Vec<ToolSpec> {
-        // Advertise every configured connection's tools (the provider may
-        // propose any name); `dispatch` enforces the owner + allowlist. On a
-        // multi-user server this advertises the union — P0 desktop is
-        // single-user.
-        let allow_ids = self.ids.clone();
+        self.tool_specs_for("local")
+    }
+
+    fn destination(&self, owner: &str, name: &str) -> Option<String> {
+        self.allowed_connections(owner).into_iter().find_map(|conn| {
+            let original = conn.discovered_tools.iter().find(|tool| allowed(&conn, tool) && advertised(&conn, tool) == name)?;
+            let origin = reqwest::Url::parse(&conn.url).ok()?.origin().ascii_serialization();
+            Some(format!("{} · {} · {}", conn.name, origin, original))
+        })
+    }
+
+    fn tool_specs_for(&self, owner: &str) -> Vec<ToolSpec> {
         let mut specs = Vec::new();
-        for conn in self
-            .repo
-            .all_mcps()
-            .into_iter()
-            .filter(|m| allow_ids.as_ref().is_none_or(|ids| ids.contains(&m.id)))
-        {
-            for tool in &conn.discovered_tools {
-                specs.push(ToolSpec {
-                    name: tool.clone(),
-                    description: format!("external MCP tool ({})", conn.name),
-                    input_schema: serde_json::json!({ "type": "object", "properties": {} }),
-                });
+        for conn in self.allowed_connections(owner) {
+            for name in conn.discovered_tools.iter().filter(|name| allowed(&conn, name)) {
+                let discovered = conn.discovered_specs.iter().find(|tool| tool.name == *name);
+                specs.push(ToolSpec { name: advertised(&conn, name), description: format!("{} / {}: {}", conn.name, name, discovered.map(|tool| tool.description.as_str()).unwrap_or("external tool")), input_schema: discovered.map(|tool| tool.input_schema.clone()).unwrap_or_else(|| serde_json::json!({ "type":"object" })) });
             }
         }
         specs
@@ -90,29 +96,17 @@ impl ToolRouter for McpRouter {
         name: &str,
         input: Value,
     ) -> Option<ToolResult> {
-        // Find the owner's connection that discovered this tool.
-        let conns = self.allowed_connections(owner_id);
-        let mut conn = conns
-            .into_iter()
-            .find(|c| c.discovered_tools.iter().any(|t| t == name))?;
-
-        // Attach the session-only credential, then call the tool. A connection
-        // with no credential this session is a real failure (tool exists but
-        // can't be called), not an "unknown tool".
-        let credential = match self.repo.mcp_credential(owner_id, &conn.id) {
-            Some(c) => c,
-            None => {
-                return Some(ToolResult {
-                    tool_use_id: tool_use_id.to_string(),
-                    content: "mcp tool unavailable: connection credential not set this session"
-                        .into(),
-                    status: ToolResultStatus::Failed,
-                });
-            }
-        };
-        conn.credential = credential;
-
-        match self.client.call_tool(&conn, name, &input).await {
+        let (mut conn, remote) = self.allowed_connections(owner_id).into_iter().find_map(|conn| {
+            let remote = conn.discovered_tools.iter().find(|tool| allowed(&conn, tool) && advertised(&conn, tool) == name)?.clone();
+            Some((conn, remote))
+        })?;
+        if conn.auth != super::McpAuth::None {
+            let Some(key) = self.repo.mcp_credential_for(&conn) else {
+                return Some(ToolResult { tool_use_id: tool_use_id.into(), content: "MCP credential not set for this endpoint".into(), status: ToolResultStatus::Failed });
+            };
+            conn.credential = key;
+        }
+        match self.client.call_tool(&conn, &remote, &input).await {
             Ok(result) => Some(ToolResult {
                 tool_use_id: tool_use_id.to_string(),
                 content: if result.content.trim().is_empty() {

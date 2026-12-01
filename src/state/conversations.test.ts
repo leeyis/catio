@@ -79,6 +79,15 @@ describe('conversations store', () => {
     expect(title.endsWith('…')).toBe(true)
   })
 
+  it('saves only the answer from legacy reasoning tags, without changing literal user input', () => {
+    const conversation = newConversation('host-a')
+    conversation.messages.push({ role: 'user', content: '<think>example</think>' },
+      { role: 'assistant', content: '<think>private marker' },
+      { role: 'assistant', content: '<thinking>another private marker</thinking>\n\nAnswer' })
+    saveConversation(conversation)
+    expect(loadConversations()[0].messages).toEqual([{ role: 'user', content: '<think>example</think>' }, { role: 'assistant', content: 'Answer' }])
+  })
+
   it('keeps an explicit title over the derived one', () => {
     const c = newConversation('host-a')
     c.title = 'Custom title'

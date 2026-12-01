@@ -148,6 +148,8 @@ pub struct McpConnection {
     pub status: McpStatus,
     #[serde(default)]
     pub discovered_tools: Vec<String>,
+    #[serde(default)]
+    pub discovered_specs: Vec<crate::agent::types::ToolSpec>,
     pub owner_id: String,
 }
 

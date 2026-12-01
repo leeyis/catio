@@ -50,6 +50,16 @@ beforeEach(() => {
 })
 
 describe('terminal command capture', () => {
+  it('releases the caller, but not the channel, when the SSH write acknowledgement never arrives', async () => {
+    terminalMock.termWrite.mockImplementation(() => new Promise<void>(() => {}))
+    const id = 'unacknowledged-write'
+    const pending = runTerminalCommandAndCapture({ kind: 'ssh', sessionId: 'session', chanId: id }, 'example', { startTimeoutMs: 10 })
+    const result = await Promise.race([pending, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('caller still blocked')), 200))])
+    expect(result.exitCode).toBeNull()
+    expect(isTerminalChannelBusy(id)).toBe(true)
+    terminalMock.listener?.({ closed: true })
+    expect(isTerminalChannelBusy(id)).toBe(false)
+  })
   it.each([
     ['completed', 0, 'succeeded'], ['completed', 7, 'failed'],
     ['completed', null, 'outcomeUnknown'], ['timeout', null, 'outcomeUnknown'],
@@ -58,6 +68,28 @@ describe('terminal command capture', () => {
     const outcome = terminalResultToToolOutcome({ status, exitCode, output: 'partial evidence', truncated: true, capturedAt: '2026-09-16T12:00:00Z' })
     expect(outcome.status).toBe(expected)
     expect(JSON.parse(outcome.content)).toMatchObject({ captureStatus: status, exitCode, output: 'partial evidence', truncated: true, capturedAt: '2026-09-16T12:00:00Z' })
+  })
+  it('takes a manual sample once without repeating the write or releasing a still-running channel', async () => {
+    const command = 'cat report'
+    const channel = 'manual-early-sample'
+    const sampleAction = vi.fn()
+    terminalMock.termWrite.mockImplementation(async () => {
+      terminalMock.listener?.({ execStart: true })
+      terminalMock.listener?.({ bytesBase64: encoded('first line') })
+    })
+    const pending = runTerminalCommandAndCapture({ kind: 'ssh', sessionId: 's1', chanId: channel }, command, { onSampleAvailable: sampleAction })
+    await vi.waitFor(() => expect(terminalMock.termWrite).toHaveBeenCalledTimes(1))
+    const sample = sampleAction.mock.calls[0][0]
+    sample(); sample()
+    const result = await pending
+    expect(result.output).toBe('first line')
+    expect(terminalResultToToolOutcome(result).status).toBe('outcomeUnknown')
+    expect(buildTerminalResultPrompt(command, result)).not.toContain('a four-second sample')
+    expect(isTerminalChannelBusy(channel)).toBe(true)
+    expect(sampleAction).toHaveBeenLastCalledWith(null)
+    terminalMock.listener?.({ execEnd: true, command, exitCode: 0 })
+    expect(isTerminalChannelBusy(channel)).toBe(false)
+    expect(terminalMock.termWrite).toHaveBeenCalledTimes(1)
   })
   it('marks completed but truncated output so reports cannot treat it as complete evidence', async () => {
     terminalMock.termWrite.mockImplementation(async () => {
@@ -246,7 +278,7 @@ describe('terminal command capture', () => {
     }
   })
 
-  it('does not background a finite command after the four-second streaming window', async () => {
+  it('keeps waiting for a finite command beyond the former 12-second SSH cutoff', async () => {
     vi.useFakeTimers()
     try {
       terminalMock.termWrite.mockImplementation(async () => {
@@ -261,7 +293,7 @@ describe('terminal command capture', () => {
       ).finally(() => { settled = true })
       await Promise.resolve()
       await Promise.resolve()
-      await vi.advanceTimersByTimeAsync(4_000)
+      await vi.advanceTimersByTimeAsync(12_001)
 
       expect(settled).toBe(false)
       expect(isTerminalChannelBusy('finite-1')).toBe(true)
@@ -280,19 +312,25 @@ describe('terminal command capture', () => {
         terminalMock.listener?.({ bytesBase64: encoded('working') })
       })
 
+      const finalReceipt = vi.fn()
       const pending = runTerminalCommandAndCapture(
         { kind: 'ssh', sessionId: 's1', chanId: 'slow-1' },
         'custom-task',
-        { timeoutMs: 4_000 },
+        { timeoutMs: 4_000, onFinalReceipt: finalReceipt },
       )
       await Promise.resolve()
       await Promise.resolve()
       await vi.advanceTimersByTimeAsync(4_000)
 
-      await expect(pending).resolves.toEqual({ status: 'timeout', output: 'working', exitCode: null, truncated: false, capturedAt: expect.any(String) })
+      await expect(pending).resolves.toMatchObject({ status: 'timeout', output: 'working', exitCode: null, stillRunning: true })
       expect(isTerminalChannelBusy('slow-1')).toBe(true)
 
-      terminalMock.listener?.({ execEnd: true, command: 'custom-task', exitCode: 0 })
+      terminalMock.listener?.({ bytesBase64: encoded(' later') })
+      terminalMock.listener?.({ execEnd: true, command: 'other-task', exitCode: 9 })
+      expect(finalReceipt).not.toHaveBeenCalled()
+      terminalMock.listener?.({ execEnd: true, command: 'custom-task', exitCode: 7 })
+      expect(finalReceipt).toHaveBeenCalledTimes(1)
+      expect(finalReceipt).toHaveBeenCalledWith(expect.objectContaining({ status: 'completed', output: 'working later', exitCode: 7 }))
       expect(isTerminalChannelBusy('slow-1')).toBe(false)
     } finally {
       vi.useRealTimers()

@@ -13,10 +13,12 @@ pub mod mcp_client;
 pub mod mcp_router;
 pub mod prompt;
 pub mod repo;
+pub mod runs;
 pub mod scheduler;
 pub mod skill;
 pub mod task_router;
 pub mod types;
+pub mod web_search;
 
 pub use composite::CompositeRouter;
 pub use history::{PromptHistoryEntry, PromptHistoryStore, PromptOutcome, PromptSource};

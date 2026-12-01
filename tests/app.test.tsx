@@ -1,5 +1,9 @@
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
-import { vi, beforeEach } from 'vitest'
+import { act, cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
+import { afterEach, describe, vi, beforeEach } from 'vitest'
+import * as ssh from '../src/services/ssh'
+import * as capture from '../src/services/terminalCapture'
+import { setAgentConfig } from '../src/state/agentConfig'
 import { LanguageProvider } from '../src/state/LanguageContext'
 import { DataProvider } from '../src/state/DataContext'
 import { saveProfile } from '../src/state/connections'
@@ -38,11 +42,8 @@ vi.mock('../src/services/automation', async () => {
     automationSetProvider: vi.fn().mockResolvedValue(undefined),
   }
 })
-// PTY capture adapter: no real terminal in jsdom. The busy check stays false so
-// executeAgentCommand never asks for a split.
 vi.mock('../src/services/terminalCapture', async () => ({
   ...await vi.importActual<typeof import('../src/services/terminalCapture')>('../src/services/terminalCapture'),
-  isTerminalChannelBusy: () => false,
   runTerminalCommandAndCapture: vi.fn(async () => ({ status: 'completed', exitCode: 0, output: '/tmp' })),
   buildTerminalResultPrompt: () => '',
 }))
@@ -657,6 +658,8 @@ it('scopes tool inputs by turn: a later turn with the same toolUseId cannot corr
   // The approval modal for turn-1 must show turn-1's own command.
   await waitFor(() => expect(screen.getByText('允许 Agent 执行命令？')).toBeInTheDocument())
   expect(within(screen.getByRole('group', { name: /执行命令/ })).getByText('pwd')).toBeInTheDocument()
+  emitAgent(4, { type: 'textDelta', messageId: 'm0', delta: 'other turn still responsive' }, 'turn-2', conv2)
+  expect(await screen.findByText('other turn still responsive')).toBeVisible()
 })
 
 async function openAgentForFileTest() {
@@ -675,6 +678,182 @@ async function openAgentForFileTest() {
   emitAgent(2, { type: 'assistantMessageStarted', messageId: 'm0', round: 0 })
 }
 
+it('streams public reasoning into one disclosure per round without replaying it in queued questions', async () => {
+  await openAgentForFileTest()
+  const firstSummary = screen.getByText('思考中…').closest('summary')
+  expect(firstSummary).not.toBeNull()
+  const first = firstSummary!.parentElement!
+  expect(first).not.toHaveAttribute('open')
+  fireEvent.click(firstSummary!)
+  act(() => {
+    emitAgent(3, { type: 'thinkingDelta', messageId: 'm0', delta: '正在分析' })
+    emitAgent(3, { type: 'thinkingDelta', messageId: 'm0', delta: '重复' })
+  })
+  expect(await within(first).findByText('正在分析')).toBeVisible()
+  fireEvent.click(firstSummary!)
+  await waitFor(() => expect(within(first).queryByText('正在分析')).toBeNull())
+  act(() => emitAgent(4, { type: 'thinkingDelta', messageId: 'm0', delta: '第一批数据' }))
+  expect(first).not.toHaveAttribute('open')
+  fireEvent.click(firstSummary!)
+  expect(await within(first).findByText('正在分析第一批数据')).toBeVisible()
+  act(() => {
+    emitAgent(5, { type: 'assistantMessageFinished', messageId: 'm0' })
+    emitAgent(6, { type: 'toolProposed', toolUseId: 'read-1', name: 'local_read_file', input: { path: 'test.txt' }, risk: [] })
+  })
+  expect(within(first).getByText('思考过程')).toBeVisible()
+  expect(screen.queryByText('思考中…')).toBeNull()
+  act(() => {
+    emitAgent(7, { type: 'assistantMessageStarted', messageId: 'm1', round: 1 })
+    emitAgent(8, { type: 'thinkingDelta', messageId: 'm0', delta: '过期的片段' })
+    emitAgent(9, { type: 'thinkingDelta', messageId: 'm1', delta: '汇总工具结果' })
+  })
+  const second = screen.getByText('思考中…').closest('details')!
+  expect(second).not.toBe(first)
+  expect(second).not.toHaveAttribute('open')
+  expect(first).toHaveAttribute('open')
+  fireEvent.click(second.querySelector('summary')!)
+  expect(await within(second).findByText('汇总工具结果')).toBeVisible()
+  const composer = screen.getByPlaceholderText(/生成 shell 命令/)
+  fireEvent.change(composer, { target: { value: '继续汇总' } })
+  fireEvent.keyDown(composer, { key: 'Enter' })
+  act(() => {
+    emitAgent(10, { type: 'textDelta', messageId: 'm1', delta: '汇总完毕' })
+    emitAgent(11, { type: 'assistantMessageFinished', messageId: 'm1' })
+    emitAgent(12, { type: 'turnFinished' })
+  })
+  expect(screen.getByText('汇总完毕')).toBeVisible()
+  expect(second).toHaveAttribute('open')
+  await waitFor(() => expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(2))
+  const outgoing = agentRuntimeMock.startAgentTurn.mock.calls[1][0].messages
+  expect(outgoing.map((message: { content: { text: string }[] }) => message.content[0].text)).toEqual(['汇总并保存报告', '汇总完毕', '继续汇总'])
+  expect(localStorage.getItem('catio-conversations')).not.toMatch(/正在分析|汇总工具结果|过期的片段/)
+})
+
+describe('busy desktop SSH terminal', () => {
+  const command = 'du -sh /tmp'
+  let originalPty = '', opens = 0
+  afterEach(() => {
+    cleanup()
+    capture.markTerminalChannelExecution(originalPty, false)
+    clearMocks()
+    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
+    for (const spy of [ssh.sshConnect, ssh.termOpen, ssh.termClose, ssh.listen]) vi.mocked(spy).mockRestore()
+  })
+
+  async function openChoice(busy = true) {
+    mockIPC(async () => [], { shouldMockEvents: true })
+    vi.spyOn(ssh, 'sshConnect').mockResolvedValue({ sessionId: 'ssh-1', hostKeyTrusted: true, hostKeyFingerprint: '' })
+    let nextPty = 0
+    vi.spyOn(ssh, 'termOpen').mockImplementation(async () => `pty-${++nextPty}`)
+    vi.mocked(capture.runTerminalCommandAndCapture).mockClear()
+    vi.spyOn(ssh, 'termClose').mockResolvedValue(undefined)
+    vi.spyOn(ssh, 'listen').mockResolvedValue(() => {})
+    localStorage.setItem('catio-agent-config', JSON.stringify({ provider: 'ollama', model: 'fixture' }))
+    wrap()
+    fireEvent.click(screen.getAllByText('新建连接')[0])
+    fireEvent.click(screen.getByText('主机 / 终端'))
+    const host = screen.getAllByText('主机').map(el => el.parentElement).find(el => el?.querySelector('input'))!
+    fireEvent.change(host.querySelector('input')!, { target: { value: 'fixture.invalid' } })
+    fireEvent.change(document.querySelector('input[type=password]')!, { target: { value: 'fixture' } })
+    fireEvent.click(screen.getByText('保存并连接'))
+    await waitFor(() => expect(ssh.termOpen).toHaveBeenCalled())
+    fireEvent.click(screen.getByTitle('Catio Agent · 跨终端与数据库'))
+    act(() => setAgentConfig({ executionMode: 'ask' }))
+    const composer = screen.getByPlaceholderText(/生成 shell 命令/)
+    fireEvent.change(composer, { target: { value: 'check disk usage' } })
+    fireEvent.click(screen.getByTitle('发送'))
+    await waitFor(() => expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledWith(expect.objectContaining({ targetRef: expect.stringMatching(/^pty-/), executionMode: 'ask' }), expect.anything()))
+    originalPty = agentRuntimeMock.startAgentTurn.mock.calls[0][0].targetRef
+    opens = nextPty
+    capture.markTerminalChannelExecution(originalPty, busy)
+    emitAgent(1, { type: 'turnStarted' })
+    emitAgent(2, { type: 'assistantMessageStarted', messageId: 'm0', round: 0 })
+    emitAgent(3, { type: 'toolProposed', toolUseId: 'disk', name: 'terminal_exec', input: { command }, risk: [] })
+    emitAgent(4, { type: 'toolExecutionRequested', toolUseId: 'disk', target: originalPty, input: { command } })
+    if (busy) await screen.findByRole('group', { name: /执行命令/ })
+    return composer
+  }
+
+  it('runs only the approved new command in background without creating a pane, and drains the queued follow-up once', async () => {
+    const composer = await openChoice()
+    fireEvent.change(composer, { target: { value: '共多大磁盘空间' } })
+    fireEvent.keyDown(composer, { key: 'Enter' })
+    expect(await screen.findByText('共多大磁盘空间')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '后台执行' }))
+    await waitFor(() => expect(agentRuntimeMock.respondToAgentTurn).toHaveBeenCalledWith('turn-1', { type: 'runInBackground', toolUseId: 'disk', sessionId: 'ssh-1' }))
+    expect(ssh.termOpen).toHaveBeenCalledTimes(opens)
+    expect(capture.runTerminalCommandAndCapture).not.toHaveBeenCalled()
+    expect(capture.isTerminalChannelBusy(originalPty)).toBe(true)
+    emitAgent(5, { type: 'toolFinished', toolUseId: 'disk', result: { toolUseId: 'disk', status: 'succeeded', content: '{"captureStatus":"completed","output":"42M","exitCode":0}' } })
+    emitAgent(6, { type: 'turnFinished' })
+    await waitFor(() => expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(2))
+    expect(agentRuntimeMock.startAgentTurn.mock.calls[1][0].messages.at(-1).content[0].text).toBe('共多大磁盘空间')
+  })
+
+  it('opens a visible split only when selected and submits once to that new PTY', async () => {
+    await openChoice()
+    fireEvent.click(screen.getByRole('button', { name: '分屏执行' }))
+    await waitFor(() => expect(capture.runTerminalCommandAndCapture).toHaveBeenCalledWith({ kind: 'ssh', chanId: `pty-${opens + 1}`, sessionId: 'ssh-1' }, command, expect.anything()))
+    expect(ssh.termOpen).toHaveBeenCalledTimes(opens + 1)
+    expect(agentRuntimeMock.respondToAgentTurn).not.toHaveBeenCalledWith('turn-1', expect.objectContaining({ type: 'runInBackground' }))
+  })
+
+  it('discards an unanswered choice when the backend already finished that tool', async () => {
+    await openChoice()
+    emitAgent(5, { type: 'toolFinished', toolUseId: 'disk', result: { toolUseId: 'disk', status: 'outcomeUnknown', content: 'tool bridge timed out' } })
+    await waitFor(() => expect(screen.queryByRole('group', { name: /执行命令/ })).not.toBeInTheDocument())
+    expect(ssh.termOpen).toHaveBeenCalledTimes(opens)
+    expect(agentRuntimeMock.respondToAgentTurn).not.toHaveBeenCalled()
+  })
+
+  it('does not run either route after cancel', async () => {
+    await openChoice()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(agentRuntimeMock.respondToAgentTurn).toHaveBeenCalledWith('turn-1', expect.objectContaining({ outcome: expect.objectContaining({ status: 'blocked' }) })))
+    expect(ssh.termOpen).toHaveBeenCalledTimes(opens)
+    expect(capture.runTerminalCommandAndCapture).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('only a verified live sample releases the queue (still running: %s)', async running => {
+    vi.mocked(capture.runTerminalCommandAndCapture).mockResolvedValueOnce({ status: running ? 'streaming' : 'closed', output: '', exitCode: null, stillRunning: running })
+    const composer = await openChoice(false)
+    await waitFor(() => expect(agentRuntimeMock.respondToAgentTurn).toHaveBeenCalledTimes(1))
+    fireEvent.change(composer, { target: { value: '查看容量' } })
+    fireEvent.keyDown(composer, { key: 'Enter' })
+    const { outcome } = agentRuntimeMock.respondToAgentTurn.mock.calls[0][1]
+    act(() => {
+      emitAgent(5, { type: 'toolFinished', toolUseId: 'disk', result: { toolUseId: 'disk', ...outcome } })
+      emitAgent(6, { type: 'turnFinished' })
+    })
+    if (running) await waitFor(() => expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(2))
+    else {
+      expect(await screen.findByRole('button', { name: '继续队列' })).toBeVisible()
+      expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(1)
+    }
+  })
+})
+
+it('queues follow-ups without interrupting, removes one, then starts the next exactly once in the same conversation', async () => {
+  await openAgentForFileTest()
+  const composer = screen.getByPlaceholderText(/生成 shell 命令/)
+  for (const value of ['撤回这条', '汇总上一步']) {
+    fireEvent.change(composer, { target: { value } })
+    fireEvent.keyDown(composer, { key: 'Enter' })
+    fireEvent.keyDown(composer, { key: 'Enter', repeat: true })
+  }
+  expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getAllByRole('button', { name: '移出队列' })[0])
+  expect(screen.queryByText('撤回这条')).toBeNull()
+  emitAgent(3, { type: 'textDelta', messageId: 'm0', delta: '第一轮结果' })
+  emitAgent(4, { type: 'assistantMessageFinished', messageId: 'm0' })
+  emitAgent(5, { type: 'turnFinished' })
+  await waitFor(() => expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(2))
+  const request = agentRuntimeMock.startAgentTurn.mock.calls[1][0]
+  expect(request.conversationId).toBe(currentConversationId())
+  expect(request.messages.slice(-2).map((message: { content: { text: string }[] }) => message.content[0].text)).toEqual(['第一轮结果', '汇总上一步'])
+  expect(agentRuntimeMock.cancelAgentTurn).not.toHaveBeenCalled()
+})
+
 it('cancels a late start acknowledgement when Stop was pressed while the HTTP call was pending', async () => {
   let resolve!: (value: { turnId: string }) => void
   agentRuntimeMock.startAgentTurn.mockImplementationOnce(() => new Promise<{ turnId: string }>(r => { resolve = r }))
@@ -684,6 +863,53 @@ it('cancels a late start acknowledgement when Stop was pressed while the HTTP ca
   await waitFor(() => expect(agentRuntimeMock.cancelAgentTurn).toHaveBeenCalledWith('turn-1'))
   emitAgent(3, { type: 'turnCancelled' })
   await waitFor(() => expect(screen.queryByTitle('停止')).toBeNull())
+})
+
+it('holds the queue on Stop even when a late normal finish arrives; ignores IME Enter', async () => {
+  await openAgentForFileTest()
+  const composer = screen.getByPlaceholderText(/生成 shell 命令/)
+  fireEvent.change(composer, { target: { value: '继续分析' } })
+  fireEvent.keyDown(composer, { key: 'Enter', isComposing: true, keyCode: 229 })
+  expect(composer).toHaveValue('继续分析')
+  fireEvent.keyDown(composer, { key: 'Enter' })
+  fireEvent.click(screen.getByTitle('停止'))
+  emitAgent(3, { type: 'turnFinished' })
+  await screen.findByText('继续队列')
+  expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByText('继续队列'))
+  await waitFor(() => expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(2))
+  emitAgent(4, { type: 'textDelta', messageId: 'm0', delta: '迟到的旧消息' })
+  expect(screen.queryByText('迟到的旧消息')).toBeNull()
+})
+
+it('edits queued text without replacing the composer draft or accidentally dispatching it', async () => {
+  await openAgentForFileTest()
+  const composer = screen.getByPlaceholderText(/生成 shell 命令/)
+  fireEvent.change(composer, { target: { value: '原问题' } })
+  fireEvent.keyDown(composer, { key: 'Enter' })
+  fireEvent.change(composer, { target: { value: '未发送的想法' } })
+  fireEvent.click(screen.getByTitle('编辑排队消息'))
+  fireEvent.change(screen.getByLabelText('排队消息内容'), { target: { value: '修改后的问题' } })
+  emitAgent(3, { type: 'turnFinished' })
+  fireEvent.click(screen.getByText('保存修改'))
+  expect(composer).toHaveValue('未发送的想法')
+  expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByText('继续队列'))
+  await waitFor(() => expect(agentRuntimeMock.startAgentTurn).toHaveBeenCalledTimes(2))
+  expect(agentRuntimeMock.startAgentTurn.mock.calls[1][0].messages.at(-1).content[0].text).toBe('修改后的问题')
+})
+
+it('coalesces stream persistence and ignores envelopes attributed to a different conversation', async () => {
+  await openAgentForFileTest()
+  const writes = vi.spyOn(Storage.prototype, 'setItem')
+  try {
+    emitAgent(3, { type: 'textDelta', messageId: 'm0', delta: '错会话' }, 'turn-1', 'different')
+    for (let sequence = 3; sequence < 33; sequence++) emitAgent(sequence, { type: 'textDelta', messageId: 'm0', delta: '字' })
+    emitAgent(33, { type: 'turnFinished' })
+    expect(await screen.findByText('字'.repeat(30))).toBeVisible()
+    expect(writes.mock.calls.filter(([key]) => key.includes('conversation')).length).toBeLessThan(5)
+    expect(screen.queryByText('错会话')).toBeNull()
+  } finally { writes.mockRestore() }
 })
 
 it('unmount removes the Agent subscription and cannot repersist old-owner history after a late start', async () => {

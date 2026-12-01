@@ -118,6 +118,21 @@ async fn create_then_list_then_enable_disable_then_delete() {
 }
 
 #[tokio::test]
+async fn model_task_fields_do_not_authorize_unattended_auto() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Arc::new(AutomationStore::open(dir.path()));
+    let router = TaskRouter::new(repo.clone(), Arc::new(parking_lot::RwLock::new(None)));
+    let mut input = valid_task_input();
+    input["policy"] = json!("auto");
+    input["autoConfirmed"] = json!(true);
+    let result = router.dispatch("call-1", "owner-a", "create_task", input).await.unwrap();
+    assert_eq!(result.status, ToolResultStatus::Failed);
+    assert!(repo.list_tasks("owner-a").is_empty());
+    let spec = router.tool_specs().into_iter().find(|tool| tool.name == "create_task").unwrap();
+    assert!(!spec.input_schema["properties"]["policy"]["enum"].as_array().unwrap().contains(&json!("auto")));
+}
+
+#[tokio::test]
 async fn delete_by_wrong_owner_fails() {
     let dir = std::env::temp_dir().join(format!("catio-tr-{}-{}", std::process::id(), "owner"));
     let router = TaskRouter::new(store_in(&dir), std::sync::Arc::new(parking_lot::RwLock::new(None)));

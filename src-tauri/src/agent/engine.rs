@@ -39,6 +39,8 @@ pub const TERMINAL_EXEC: &str = "terminal_exec";
 pub trait ToolRouter: Send + Sync {
     /// Extra tool specs offered to the provider this turn.
     fn tool_specs(&self) -> Vec<ToolSpec>;
+    fn destination(&self, _owner: &str, _name: &str) -> Option<String> { None }
+    fn tool_specs_for(&self, _owner: &str) -> Vec<ToolSpec> { self.tool_specs() }
     /// Try to execute `name` in the backend. `owner_id` is the turn's
     /// transport-injected owner; backend tools scope their data by it and never
     /// trust a client-supplied owner.
@@ -332,7 +334,7 @@ impl TurnEngine {
                     tools.extend(local_files::tool_specs());
                 }
                 if let Some(router) = &ctx.tool_router {
-                    tools.extend(router.tool_specs());
+                    tools.extend(router.tool_specs_for(&ctx.owner_id));
                 }
                 tools
             };
@@ -550,7 +552,7 @@ impl TurnEngine {
         let name = tool_use.name.as_str();
         let is_file = matches!(name, READ_FILE | WRITE_FILE);
         let files = ctx.bridge.local_files().filter(|f| f.is_active());
-        if (name != TERMINAL_EXEC && !(is_file && files.is_some()) && ctx.tool_router.is_none())
+        if (is_file && files.is_none()) || (name != TERMINAL_EXEC && !is_file && ctx.tool_router.is_none())
             || allowed_names.is_some_and(|names| !names.iter().any(|n| n == name))
         {
             let result = ToolResult {
@@ -574,45 +576,8 @@ impl TurnEngine {
                 .await?;
             return Ok(result);
         }
-        if name != TERMINAL_EXEC && !(is_file && files.is_some()) {
-            emitter
-                .emit(AgentEvent::ToolProposed {
-                    tool_use_id: tool_use_id.clone(),
-                    name: name.to_string(),
-                    input: tool_use.input.clone(),
-                    risk: Vec::new(),
-                })
-                .await?;
-            // Backend tools never reach the frontend bridge: a `ToolExecutionRequested`
-            // would wrongly drive the PTY adapter. The router handles them in-process.
-            let result = match &ctx.tool_router {
-                Some(router) => match router
-                    .dispatch(&tool_use_id, &ctx.owner_id, name, tool_use.input.clone())
-                    .await
-                {
-                    Some(result) => result,
-                    None => ToolResult {
-                        tool_use_id: tool_use_id.clone(),
-                        content: format!("unknown tool: {name}"),
-                        status: ToolResultStatus::Unsupported,
-                    },
-                },
-                None => ToolResult {
-                    tool_use_id: tool_use_id.clone(),
-                    content: format!("unknown tool: {name}"),
-                    status: ToolResultStatus::Unsupported,
-                },
-            };
-            emitter
-                .emit(AgentEvent::ToolFinished {
-                    tool_use_id: tool_use_id.clone(),
-                    result: result.clone(),
-                })
-                .await?;
-            return Ok(result);
-        }
-
-        let validation = if is_file {
+        let backend = name != TERMINAL_EXEC && !is_file;
+        let validation = if backend { Ok(None) } else if is_file {
             FileInput::parse(name, &tool_use.input).map(Some)
         } else {
             validate_terminal_input(&tool_use.input, single_line).map(|_| None)
@@ -643,7 +608,9 @@ impl TurnEngine {
             }
         };
 
-        let mut proposed_input = tool_use.input.clone();
+        let mut proposed_input = if backend {
+            serde_json::json!({"destination":ctx.tool_router.as_ref().and_then(|router| router.destination(&ctx.owner_id, name)).unwrap_or_else(|| name.to_string()), "arguments":tool_use.input})
+        } else { tool_use.input.clone() };
         if let (Some(files), Some(input)) = (&files, &file_input) {
             if !matches!(mode, ExecutionMode::Manual) {
                 let files = files.clone();
@@ -661,7 +628,9 @@ impl TurnEngine {
         }
         let terminal_command =
             validate_terminal_input(&tool_use.input, single_line).unwrap_or_default();
-        let decision = if let Some(input) = &file_input {
+        let decision = if backend {
+            ToolPolicy::authorize_backend(mode, ctx.unattended.is_some())
+        } else if let Some(input) = &file_input {
             ToolPolicy::authorize_file(mode, input.replaces())
         } else {
             ToolPolicy::authorize(mode, &terminal_command)
@@ -776,6 +745,20 @@ impl TurnEngine {
                     }
                 }
             }
+        }
+
+        if backend {
+            *ctx.expected.lock() = ExpectedResponse::None;
+            if ctx.cancel_token.is_cancelled() { return Err(AgentError::TurnCancelled); }
+            emitter.emit(AgentEvent::ToolStarted { tool_use_id: tool_use_id.clone() }).await?;
+            let router = ctx.tool_router.as_ref().expect("backend router checked");
+            let result = tokio::select! {
+                biased;
+                _ = ctx.cancel_token.cancelled() => ToolResult { tool_use_id: tool_use_id.clone(), content: "Stopped waiting; execution outcome unknown".into(), status: ToolResultStatus::OutcomeUnknown },
+                result = router.dispatch(&tool_use_id, &ctx.owner_id, name, tool_use.input.clone()) => result.unwrap_or_else(|| ToolResult { tool_use_id: tool_use_id.clone(), content: "Tool no longer available".into(), status: ToolResultStatus::Unsupported }),
+            };
+            emitter.emit(AgentEvent::ToolFinished { tool_use_id, result: result.clone() }).await?;
+            return Ok(result);
         }
 
         if is_file {

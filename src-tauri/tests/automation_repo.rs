@@ -55,6 +55,7 @@ fn mcp(owner: &str) -> McpConnection {
         credential: ApiCredential::from(format!("sk-{owner}")),
         tool_allowlist: vec![],
         status: Default::default(),
+        discovered_specs: vec![],
         discovered_tools: vec!["read_file".into()],
         owner_id: owner.into(),
     }
@@ -194,4 +195,24 @@ fn store_skill_version_bumps_on_update() {
     assert_eq!(store.list_skills("owner-a")[0].name, "改名巡检");
     assert_eq!(store.list_skills("owner-a").len(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn pinned_skill_cannot_follow_edits_or_cross_a_new_target_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AutomationStore::open(dir.path());
+    let mut original = skill("owner-a");
+    original.prompt_template = "original".into();
+    store.upsert_skill(&original).unwrap();
+    let pin = format!("{}@v1", original.id);
+    original.prompt_template = "edited".into();
+    original.scope = SkillScope::Target;
+    original.target_ref = Some("host-a".into());
+    store.upsert_skill(&original).unwrap();
+    let reopened = AutomationStore::open(dir.path());
+    assert_eq!(reopened.selected_skill("owner-a", "host-a", &pin).unwrap().prompt_template, "original");
+    assert!(reopened.selected_skill("owner-a", "host-b", &pin).is_none());
+    assert!(reopened.selected_skill("owner-b", "host-a", &pin).is_none());
+    reopened.set_skill_enabled("owner-a", &original.id, false).unwrap();
+    assert!(reopened.selected_skill("owner-a", "host-a", &pin).is_none());
 }

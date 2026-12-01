@@ -10,6 +10,16 @@ use std::collections::HashMap;
 /// render their template against `ctx` (host/db placeholders) and are joined
 /// before the task's own prompt. A blank/no prompt task still carries the
 /// rendered skill instructions.
+pub async fn target_context(sessions: &crate::ssh::manager::SessionManager, target: &str) -> HashMap<String, String> {
+    let mut context = HashMap::new();
+    if let Some(session) = sessions.get(target).await {
+        let guard = session.lock().await;
+        context.insert("host".into(), guard.host.clone());
+        context.insert("user".into(), guard.user.clone());
+    } else if !target.is_empty() { context.insert("db".into(), target.into()); }
+    context
+}
+
 pub fn build_user_prompt(
     task: &ScheduledTask,
     skills: &[Skill],
@@ -17,7 +27,7 @@ pub fn build_user_prompt(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     for skill in skills {
-        if skill.enabled {
+        if skill.enabled && skill.owner_id == task.owner_id && (skill.scope == super::SkillScope::Global || (skill.target_ref.is_some() && skill.target_ref == task.target_ref)) {
             let rendered = render_template(&skill.prompt_template, ctx)
                 .trim()
                 .to_string();

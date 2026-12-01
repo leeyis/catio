@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tauri::State;
 
-use super::dispatcher::{SessionProviderConfig, TaskResults, TaskRunInfo, TaskRunStatus};
+use super::dispatcher::{SessionProviderConfig, TaskResults, TaskRunInfo};
 use super::history::PromptHistoryStore;
 use super::mcp_client::{McpClient, McpError};
 use super::repo::AutomationStore;
@@ -209,6 +209,18 @@ pub async fn automation_install_skill(
 }
 
 #[tauri::command]
+pub async fn automation_render_skill(state: State<'_, AutomationService>, sessions: State<'_, Arc<crate::ssh::manager::SessionManager>>, target: String, reference: String) -> Result<String, String> {
+    let skill = state.store.selected_skill(DESKTOP_OWNER, &target, &reference).ok_or("Skill no longer available for this target")?;
+    let context = super::prompt::target_context(&sessions, &target).await;
+    Ok(super::skill::render_template(&skill.prompt_template, &context))
+}
+
+#[tauri::command]
+pub async fn automation_rollback_skill(state: State<'_, AutomationService>, id: String, expected: u32) -> Result<(), String> {
+    state.store.rollback_skill(DESKTOP_OWNER, &id, expected).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 pub async fn automation_delete_skill(
     state: State<'_, AutomationService>,
     id: String,
@@ -265,14 +277,15 @@ pub async fn automation_delete_mcp(
 
 #[tauri::command]
 pub async fn automation_test_mcp(
-    state: State<'_, AutomationService>,
-    conn: McpConnection,
-) -> Result<Vec<String>, String> {
-    let mut conn = conn;
-    conn.owner_id = DESKTOP_OWNER.to_string();
-    test_mcp(state.client.as_ref(), conn)
-        .await
-        .map_err(|e| e.to_string())
+    state: State<'_, AutomationService>, mut conn: McpConnection,
+) -> Result<Vec<crate::agent::types::ToolSpec>, String> {
+    conn.owner_id = DESKTOP_OWNER.into();
+    if conn.credential.expose().is_empty() {
+        if let Some(key) = state.store.mcp_credential_for(&conn) { conn.credential = key; }
+    }
+    let specs = state.client.discover(&conn).await.map_err(|err| err.to_string())?;
+    state.store.refresh_discovery(&conn, &specs).map_err(|err| err.to_string())?;
+    Ok(specs)
 }
 
 #[tauri::command]
@@ -308,32 +321,9 @@ pub async fn automation_delete_prompt_history(
 pub async fn automation_task_results(
     state: State<'_, AutomationService>,
 ) -> Result<Vec<TaskRunInfo>, String> {
-    Ok(state.results.read().values().cloned().collect())
-}
-
-/// The frontend reports the outcome of a shell task it ran in the terminal.
-/// `succeeded` maps to Success; anything else is a failure summary.
-#[tauri::command]
-pub async fn automation_task_result(
-    state: State<'_, AutomationService>,
-    task_id: String,
-    succeeded: bool,
-    summary: String,
-) -> Result<(), String> {
-    state.results.write().insert(
-        task_id.clone(),
-        TaskRunInfo {
-            task_id,
-            status: if succeeded {
-                TaskRunStatus::Success
-            } else {
-                TaskRunStatus::Failed
-            },
-            summary,
-            at: chrono::Utc::now().to_rfc3339(),
-        },
-    );
-    Ok(())
+    let mut latest = state.store.runs.previous()?;
+    latest.extend(state.results.read().clone());
+    Ok(latest.into_values().collect())
 }
 
 /// Read a skill-pack file (JSON/Markdown) selected in the frontend picker. The

@@ -99,7 +99,7 @@ async fn install_skill_downloads_and_parses() {
 
     let url = format!("http://{addr}/skills/s1.json");
     let skill = catio_lib::automation::skill::install_skill(
-        &reqwest::Client::new(),
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
         &url,
         SkillScope::Global,
         None,
@@ -129,7 +129,7 @@ async fn install_skill_fails_on_http_error() {
 
     let url = format!("http://{addr}/nope");
     assert!(catio_lib::automation::skill::install_skill(
-        &reqwest::Client::new(),
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
         &url,
         SkillScope::Global,
         None,
