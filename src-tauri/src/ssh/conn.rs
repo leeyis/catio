@@ -11,7 +11,7 @@
 //!   * `handle.disconnect(Disconnect::ByApplication, "", "en") -> Result<(), russh::Error>`。
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -72,6 +72,9 @@ pub struct JumpSpec {
     pub user: String,
     pub auth: AuthMethod,
     pub secret: Option<String>,
+    /// 可选二次认证密码（公钥部分通过后，服务端要求继续 password / keyboard-interactive）。
+    #[serde(default)]
+    pub second_factor: Option<String>,
 }
 
 // 手写 Debug 以遮蔽跳板 secret——理由同 ConnectArgs。
@@ -83,6 +86,10 @@ impl std::fmt::Debug for JumpSpec {
             .field("user", &self.user)
             .field("auth", &self.auth)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field(
+                "second_factor",
+                &self.second_factor.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -96,6 +103,10 @@ pub struct ConnectArgs {
     pub user: String,
     pub auth: AuthMethod,
     pub secret: Option<String>,
+    /// 可选二次认证密码（如服务端配置 `AuthenticationMethods publickey,password`
+    /// 或 `publickey,keyboard-interactive` 时所需的账号密码）。仅驻留内存、绝不持久化。
+    #[serde(default)]
+    pub second_factor: Option<String>,
     /// 可选跳板链（v1 仅支持单跳）。`None` → 直连（与历史行为逐字节等价）。
     #[serde(default)]
     pub jump: Option<JumpSpec>,
@@ -110,6 +121,10 @@ impl std::fmt::Debug for ConnectArgs {
             .field("user", &self.user)
             .field("auth", &self.auth)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field(
+                "second_factor",
+                &self.second_factor.as_ref().map(|_| "<redacted>"),
+            )
             .field("jump", &self.jump)
             .finish()
     }
@@ -229,6 +244,34 @@ async fn authenticate_keyboard_interactive(
     Ok(false)
 }
 
+/// 按服务端声明的 `methods` 集合执行密码认证（`password` 优先，回退 `keyboard-interactive`）。
+/// 空集（个别实现不返回列表）时两种都按序尝试以保证兼容性。
+/// 既用于常规密码登录（`authenticate_with_password`），也用于公钥部分通过（`partial_success`）
+/// 后的二次认证（如 `AuthenticationMethods publickey,password` / `publickey,keyboard-interactive`）。
+async fn authenticate_password_for_methods(
+    handle: &mut Handle<ClientHandler>,
+    user: &str,
+    password: &str,
+    methods: &russh::MethodSet,
+) -> Result<bool, SshError> {
+    let unknown = methods.is_empty();
+    if (unknown || methods.contains(&russh::MethodKind::Password))
+        && handle
+            .authenticate_password(user, password)
+            .await
+            .map_err(|e| SshError::Io(e.to_string()))?
+            .success()
+    {
+        return Ok(true);
+    }
+    if (unknown || methods.contains(&russh::MethodKind::KeyboardInteractive))
+        && authenticate_keyboard_interactive(handle, user, password).await?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// 密码认证:先用 `none` 方法探测服务端**声明接受**的认证方法,再只尝试其中可用于
 /// 密码登录的方法。这正是 OpenSSH 的做法,目的有二:
 ///   1. 避免对不接受 `password` 的服务端(典型如 ESXi 的 dropbear)做无谓的 `password`
@@ -252,51 +295,282 @@ async fn authenticate_with_password(
             remaining_methods, ..
         } => remaining_methods,
     };
-    // MethodSet derefs 到 &[MethodKind]。空集(个别实现不返回列表)时两种都按序尝试,
-    // 保证兼容性。
-    let unknown = methods.is_empty();
-    if (unknown || methods.contains(&russh::MethodKind::Password))
-        && handle
-            .authenticate_password(user, password)
-            .await
-            .map_err(|e| SshError::Io(e.to_string()))?
-            .success()
-    {
-        return Ok(true);
-    }
-    if (unknown || methods.contains(&russh::MethodKind::KeyboardInteractive))
-        && authenticate_keyboard_interactive(handle, user, password).await?
-    {
-        return Ok(true);
-    }
-    Ok(false)
+    authenticate_password_for_methods(handle, user, password, &methods).await
 }
 
-/// 对一个已建立的 handle 执行认证（密码或私钥），返回是否成功（`.success()`）。
-/// 跳板与目标共用此逻辑，避免重复。`secret` 仅传入、不记录。
-async fn authenticate(
+/// 规范化私钥文件路径：去除首尾空白与成对引号，并展开前缀 `~` / `~/` / `~\`。
+fn resolve_key_path_with_home(raw: &str, home: Option<PathBuf>) -> Result<PathBuf, SshError> {
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    if trimmed.is_empty() {
+        return Err(SshError::Io("key file path is empty".into()));
+    }
+    if trimmed == "~" {
+        let dir = home.ok_or_else(|| SshError::Io("cannot resolve home directory for ~".into()))?;
+        return Ok(dir);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let dir = home.ok_or_else(|| SshError::Io("cannot resolve home directory for ~".into()))?;
+        return Ok(dir.join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn resolve_key_path(raw: &str) -> Result<PathBuf, SshError> {
+    let home = dirs::home_dir().or_else(|| {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+    });
+    resolve_key_path_with_home(raw, home)
+}
+
+/// 清理私钥文本中常见的复制/跨平台噪音：UTF-8 BOM、CRLF 与 PEM 行首尾空白。
+/// 对 PuTTY PPK 仅做 BOM 与换行规范化，避免破坏 `Comment: ` 等头部字段格式。
+fn normalize_key_material(raw: &str) -> String {
+    let no_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed_start = no_bom.trim_start();
+    if trimmed_start.starts_with("PuTTY-User-Key-File-") {
+        return trimmed_start.replace("\r\n", "\n");
+    }
+    no_bom
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 判断规范化后的私钥文本是否带有加密标记（覆盖 OpenSSH / PKCS#8 / PEM / PPK）。
+fn is_encrypted_key_material(normalized: &str) -> bool {
+    if normalized.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+        || normalized.contains("Proc-Type: 4,ENCRYPTED")
+        || normalized.contains("DEK-Info:")
+    {
+        return true;
+    }
+    if normalized.starts_with("PuTTY-User-Key-File-") {
+        for line in normalized.lines() {
+            if let Some(val) = line.strip_prefix("Encryption:") {
+                return !val.trim().eq_ignore_ascii_case("none");
+            }
+        }
+    }
+    false
+}
+
+/// 解码私钥内容并返回 `(PrivateKey, was_encrypted)`。
+/// 先以 `None` 口令尝试解析，避免 russh 对未加密 PKCS#8 在收到非空 `secret` 时误走解密分支报错，
+/// 同时准确区分"未加密密钥"与"需要口令的加密密钥"。
+fn decode_private_key_material(
+    raw: &str,
+    passphrase: Option<&str>,
+) -> Result<(russh::keys::PrivateKey, bool), SshError> {
+    let normalized = normalize_key_material(raw);
+    let passphrase = passphrase.filter(|s| !s.is_empty());
+
+    match russh::keys::decode_secret_key(&normalized, None) {
+        Ok(key) => Ok((key, false)),
+        Err(err)
+            if matches!(err, russh::keys::Error::KeyIsEncrypted)
+                || is_encrypted_key_material(&normalized) =>
+        {
+            match passphrase {
+                Some(pw) => russh::keys::decode_secret_key(&normalized, Some(pw))
+                    .map(|key| (key, true))
+                    .map_err(|_| SshError::AuthFailed),
+                None => Err(SshError::PassphraseRequired),
+            }
+        }
+        Err(err) => Err(SshError::Io(format!("invalid private key: {err}"))),
+    }
+}
+
+fn load_private_key(
+    path: &str,
+    passphrase: Option<&str>,
+) -> Result<(russh::keys::PrivateKey, bool), SshError> {
+    let resolved = resolve_key_path(path)?;
+    let raw = std::fs::read_to_string(&resolved).map_err(|e| {
+        SshError::Io(format!(
+            "failed to read key file {}: {e}",
+            resolved.display()
+        ))
+    })?;
+    decode_private_key_material(&raw, passphrase)
+}
+
+/// 解析公钥部分通过（`partial_success`）后用于二次认证的账号密码。
+/// 优先使用显式 `second_factor`；仅当私钥本身未加密时才允许回退到 `secret`（兼容用户在
+/// 单口令框中直接填账号密码或通过 vault 单凭据缓存重连的场景）。若私钥已加密，则 `secret`
+/// 是私钥口令，绝不误当作账号密码发送。
+fn resolve_second_factor_password<'a>(
+    was_encrypted: bool,
+    secret: Option<&'a str>,
+    second_factor: Option<&'a str>,
+) -> Option<&'a str> {
+    second_factor
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!was_encrypted).then_some(secret).flatten().filter(|s| !s.is_empty()))
+}
+
+/// 预先准备认证材料：在建立网络连线前加载/校验本地私钥，缺失文件或缺少口令时立即返回，
+/// 避免对远端产生无谓的未认证断开（防止触发 fail2ban / MaxStartups）。
+enum PreparedAuth<'a> {
+    Password(&'a str),
+    KeyFile {
+        key: Arc<russh::keys::PrivateKey>,
+        was_encrypted: bool,
+        secret: Option<&'a str>,
+        second_factor: Option<&'a str>,
+    },
+}
+
+fn prepare_auth<'a>(
+    auth: &'a AuthMethod,
+    secret: Option<&'a str>,
+    second_factor: Option<&'a str>,
+) -> Result<PreparedAuth<'a>, SshError> {
+    match auth {
+        AuthMethod::Password => Ok(PreparedAuth::Password(secret.unwrap_or(""))),
+        AuthMethod::KeyFile { path } => {
+            let (key, was_encrypted) = load_private_key(path, secret)?;
+            Ok(PreparedAuth::KeyFile {
+                key: Arc::new(key),
+                was_encrypted,
+                secret,
+                second_factor,
+            })
+        }
+    }
+}
+
+/// 执行公钥认证。对 RSA 私钥优先采用服务端 `server-sig-algs` 协商出的 SHA-2 算法
+/// （修复现代 OpenSSH 8.8+ 默认禁用 legacy `ssh-rsa` SHA-1 导致 RSA 私钥失败的问题）；
+/// 服务端未通告 `server-sig-algs` 时按 `rsa-sha2-512` → `rsa-sha2-256` → `ssh-rsa` 依次尝试。
+async fn authenticate_publickey_best(
     handle: &mut Handle<ClientHandler>,
     user: &str,
-    auth: &AuthMethod,
-    secret: Option<&str>,
-) -> Result<bool, SshError> {
-    let ok = match auth {
-        AuthMethod::Password => {
-            let pw = secret.unwrap_or("");
-            authenticate_with_password(handle, user, pw).await?
-        }
-        AuthMethod::KeyFile { path } => {
-            let key = russh::keys::load_secret_key(Path::new(path), secret)
-                .map_err(|e| SshError::Io(e.to_string()))?;
-            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-            handle
-                .authenticate_publickey(user, key_with_alg)
-                .await
-                .map_err(|e| SshError::Io(e.to_string()))?
-                .success()
-        }
+    key: Arc<russh::keys::PrivateKey>,
+) -> Result<client::AuthResult, SshError> {
+    if !key.algorithm().is_rsa() {
+        let key_with_alg = PrivateKeyWithHashAlg::new(key, None);
+        return handle
+            .authenticate_publickey(user, key_with_alg)
+            .await
+            .map_err(|e| SshError::Io(e.to_string()));
+    }
+
+    let candidates: Vec<Option<ssh_key::HashAlg>> = match handle.best_supported_rsa_hash().await {
+        Ok(Some(alg)) => vec![alg],
+        Ok(None) => vec![
+            Some(ssh_key::HashAlg::Sha512),
+            Some(ssh_key::HashAlg::Sha256),
+            None,
+        ],
+        Err(e) => return Err(SshError::Io(e.to_string())),
     };
-    Ok(ok)
+
+    let mut last_res = client::AuthResult::Failure {
+        remaining_methods: russh::MethodSet::empty(),
+        partial_success: false,
+    };
+    for alg in candidates {
+        let key_with_alg = PrivateKeyWithHashAlg::new(key.clone(), alg);
+        let res = handle
+            .authenticate_publickey(user, key_with_alg)
+            .await
+            .map_err(|e| SshError::Io(e.to_string()))?;
+        match &res {
+            client::AuthResult::Success => return Ok(res),
+            client::AuthResult::Failure {
+                partial_success: true,
+                ..
+            } => return Ok(res),
+            client::AuthResult::Failure { .. } => {
+                last_res = res;
+            }
+        }
+    }
+    Ok(last_res)
+}
+
+/// 根据公钥认证结果决定后续动作（纯函数，便于完整覆盖 RFC 4252 `partial_success` 状态机）。
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAuthNext<'a> {
+    Done(bool),
+    ContinuePassword {
+        password: &'a str,
+        methods: russh::MethodSet,
+    },
+    RequireAdditionalAuth,
+}
+
+fn decide_after_publickey<'a>(
+    res: client::AuthResult,
+    was_encrypted: bool,
+    secret: Option<&'a str>,
+    second_factor: Option<&'a str>,
+) -> KeyAuthNext<'a> {
+    match res {
+        client::AuthResult::Success => KeyAuthNext::Done(true),
+        client::AuthResult::Failure {
+            remaining_methods,
+            partial_success: true,
+        } => {
+            let accepts_password = remaining_methods.is_empty()
+                || remaining_methods.contains(&russh::MethodKind::Password)
+                || remaining_methods.contains(&russh::MethodKind::KeyboardInteractive);
+            if !accepts_password {
+                return KeyAuthNext::Done(false);
+            }
+            match resolve_second_factor_password(was_encrypted, secret, second_factor) {
+                Some(password) => KeyAuthNext::ContinuePassword {
+                    password,
+                    methods: remaining_methods,
+                },
+                None => KeyAuthNext::RequireAdditionalAuth,
+            }
+        }
+        client::AuthResult::Failure {
+            partial_success: false,
+            ..
+        } => KeyAuthNext::Done(false),
+    }
+}
+
+/// 对一个已建立的 handle 执行认证（密码或私钥，含公钥后的双因素密码/keyboard-interactive 续认证）。
+/// 跳板与目标共用此逻辑，避免重复。`secret` / `second_factor` 仅传入、不记录。
+async fn authenticate_prepared(
+    handle: &mut Handle<ClientHandler>,
+    user: &str,
+    prepared: PreparedAuth<'_>,
+) -> Result<bool, SshError> {
+    match prepared {
+        PreparedAuth::Password(pw) => authenticate_with_password(handle, user, pw).await,
+        PreparedAuth::KeyFile {
+            key,
+            was_encrypted,
+            secret,
+            second_factor,
+        } => {
+            let res = authenticate_publickey_best(handle, user, key).await?;
+            match decide_after_publickey(res, was_encrypted, secret, second_factor) {
+                KeyAuthNext::Done(ok) => Ok(ok),
+                KeyAuthNext::RequireAdditionalAuth => Err(SshError::AdditionalAuthRequired),
+                KeyAuthNext::ContinuePassword { password, methods } => {
+                    authenticate_password_for_methods(handle, user, password, &methods).await
+                }
+            }
+        }
+    }
 }
 
 /// 建立 SSH 连接、完成认证，成功后返回 (handle, fingerprint, forwarded, jump)。
@@ -335,6 +609,12 @@ async fn connect_core_with_forwarded(
     match &args.jump {
         // ── 直连路径（与历史行为等价）─────────────────────────────────────
         None => {
+            let prepared = prepare_auth(
+                &args.auth,
+                args.secret.as_deref(),
+                args.second_factor.as_deref(),
+            )?;
+
             let handler = target_forwarded
                 .clone()
                 .map(ClientHandler::with_forwarded)
@@ -352,7 +632,7 @@ async fn connect_core_with_forwarded(
                 .and_then(|g| g.clone())
                 .unwrap_or_default();
 
-            if !authenticate(&mut handle, &args.user, &args.auth, args.secret.as_deref()).await? {
+            if !authenticate_prepared(&mut handle, &args.user, prepared).await? {
                 return Err(SshError::AuthFailed);
             }
 
@@ -361,6 +641,9 @@ async fn connect_core_with_forwarded(
 
         // ── 跳板路径：connect→auth(jump)→direct-tcpip→connect_stream→auth(target) ──
         Some(j) => {
+            let jump_prepared =
+                prepare_auth(&j.auth, j.secret.as_deref(), j.second_factor.as_deref())?;
+
             // 1. 连接 + 认证跳板主机。跳板主机密钥 TOFU 在 v1 暂接受任意 key
             //    （ClientHandler::default 的 check_server_key 返回 Ok(true) 并记录指纹）。
             //    跳板 TOFU 校验留作后续（follow-up）。
@@ -372,10 +655,16 @@ async fn connect_core_with_forwarded(
             .await
             .map_err(|e| SshError::HostUnreachable(format!("jump: {e}")))?;
 
-            if !authenticate(&mut jump_handle, &j.user, &j.auth, j.secret.as_deref()).await? {
+            if !authenticate_prepared(&mut jump_handle, &j.user, jump_prepared).await? {
                 // 认证失败发生在跳板这一跳。
                 return Err(SshError::AuthFailed);
             }
+
+            let target_prepared = prepare_auth(
+                &args.auth,
+                args.secret.as_deref(),
+                args.second_factor.as_deref(),
+            )?;
 
             // 2. 经跳板打开到目标的 direct-tcpip channel，取其字节流。
             let ch = jump_handle
@@ -402,7 +691,7 @@ async fn connect_core_with_forwarded(
                 .and_then(|g| g.clone())
                 .unwrap_or_default();
 
-            if !authenticate(&mut handle, &args.user, &args.auth, args.secret.as_deref()).await? {
+            if !authenticate_prepared(&mut handle, &args.user, target_prepared).await? {
                 return Err(SshError::AuthFailed);
             }
 
@@ -584,6 +873,8 @@ pub struct TestResult {
     pub ok: bool,
     pub latency_ms: u64,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
 }
 
 /// 可测试核心：用 `args`（含 secret）建立连接 + 认证，随即断开。
@@ -601,12 +892,14 @@ pub async fn test_connection(args: ConnectArgs) -> TestResult {
                 ok: true,
                 latency_ms: start.elapsed().as_millis() as u64,
                 error: None,
+                error_kind: None,
             }
         }
         Err(e) => TestResult {
             ok: false,
             latency_ms: start.elapsed().as_millis() as u64,
             error: Some(e.to_string()),
+            error_kind: Some(e.kind_name().to_string()),
         },
     }
 }
@@ -726,7 +1019,14 @@ pub async fn ssh_trust_host(
 
 #[cfg(test)]
 mod tests {
-    use super::{reconnect_backoff, KEX_ORDER};
+    use super::{
+        decide_after_publickey, decode_private_key_material, reconnect_backoff,
+        resolve_key_path_with_home, resolve_second_factor_password, AuthMethod, ConnectArgs,
+        JumpSpec, KeyAuthNext, KEX_ORDER,
+    };
+    use crate::ssh::SshError;
+    use russh::keys::{Algorithm, PrivateKey};
+    use std::path::PathBuf;
 
     fn pos(name: russh::kex::Name) -> usize {
         KEX_ORDER
@@ -764,5 +1064,249 @@ mod tests {
             .map(|attempt| reconnect_backoff(attempt).as_secs())
             .collect::<Vec<_>>();
         assert_eq!(seconds, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    #[test]
+    fn resolve_key_path_expands_tilde_and_strips_quotes() {
+        let home = Some(PathBuf::from("/Users/tester"));
+        assert_eq!(
+            resolve_key_path_with_home("~/.ssh/id_ed25519", home.clone()).unwrap(),
+            PathBuf::from("/Users/tester/.ssh/id_ed25519")
+        );
+        assert_eq!(
+            resolve_key_path_with_home("~", home.clone()).unwrap(),
+            PathBuf::from("/Users/tester")
+        );
+        assert_eq!(
+            resolve_key_path_with_home("  '~/.ssh/my key.pem'  ", home.clone()).unwrap(),
+            PathBuf::from("/Users/tester/.ssh/my key.pem")
+        );
+        assert_eq!(
+            resolve_key_path_with_home("\"/tmp/test.key\"", home.clone()).unwrap(),
+            PathBuf::from("/tmp/test.key")
+        );
+        assert!(resolve_key_path_with_home("   ", home).is_err());
+    }
+
+    #[test]
+    fn decode_handles_bom_crlf_and_trailing_spaces() {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pem = key.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap();
+        let dirty = format!(
+            "\u{feff}{}",
+            pem.lines()
+                .map(|line| format!("  {line}  "))
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        );
+        let (decoded, encrypted) = decode_private_key_material(&dirty, None).unwrap();
+        assert!(!encrypted);
+        assert_eq!(decoded.public_key(), key.public_key());
+    }
+
+    #[test]
+    fn decode_unencrypted_pkcs8_ignores_unrelated_secret() {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let mut buf = Vec::new();
+        russh::keys::encode_pkcs8_pem(&key, &mut buf).unwrap();
+        let pem = String::from_utf8(buf).unwrap();
+
+        let (decoded, encrypted) =
+            decode_private_key_material(&pem, Some("account-password-not-passphrase")).unwrap();
+        assert!(!encrypted);
+        assert_eq!(decoded.public_key(), key.public_key());
+    }
+
+    #[test]
+    fn decode_encrypted_openssh_and_pkcs8_keys_report_passphrase_states() {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let enc_openssh = key
+            .encrypt(&mut rand::rng(), "my-passphrase")
+            .unwrap()
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap()
+            .to_string();
+
+        assert!(matches!(
+            decode_private_key_material(&enc_openssh, None),
+            Err(SshError::PassphraseRequired)
+        ));
+        assert!(matches!(
+            decode_private_key_material(&enc_openssh, Some("")),
+            Err(SshError::PassphraseRequired)
+        ));
+        assert!(matches!(
+            decode_private_key_material(&enc_openssh, Some("wrong")),
+            Err(SshError::AuthFailed)
+        ));
+        let (decoded, encrypted) =
+            decode_private_key_material(&enc_openssh, Some("my-passphrase")).unwrap();
+        assert!(encrypted);
+        assert_eq!(decoded.public_key(), key.public_key());
+
+        let mut pkcs8_buf = Vec::new();
+        russh::keys::encode_pkcs8_pem_encrypted(&key, b"pkcs8-pass", 2, &mut pkcs8_buf).unwrap();
+        let enc_pkcs8 = String::from_utf8(pkcs8_buf).unwrap();
+
+        assert!(matches!(
+            decode_private_key_material(&enc_pkcs8, None),
+            Err(SshError::PassphraseRequired)
+        ));
+        assert!(matches!(
+            decode_private_key_material(&enc_pkcs8, Some("wrong")),
+            Err(SshError::AuthFailed)
+        ));
+        let (decoded2, encrypted2) =
+            decode_private_key_material(&enc_pkcs8, Some("pkcs8-pass")).unwrap();
+        assert!(encrypted2);
+        assert_eq!(decoded2.public_key(), key.public_key());
+    }
+
+    #[test]
+    fn second_factor_resolution_never_leaks_key_passphrase_as_password() {
+        assert_eq!(
+            resolve_second_factor_password(false, Some("linux-pw"), None),
+            Some("linux-pw")
+        );
+        assert_eq!(
+            resolve_second_factor_password(true, Some("key-passphrase"), None),
+            None
+        );
+        assert_eq!(
+            resolve_second_factor_password(true, Some("key-passphrase"), Some("linux-pw")),
+            Some("linux-pw")
+        );
+        assert_eq!(
+            resolve_second_factor_password(false, Some("old"), Some("explicit")),
+            Some("explicit")
+        );
+        assert_eq!(
+            resolve_second_factor_password(false, Some(""), Some("")),
+            None
+        );
+    }
+
+    #[test]
+    fn decide_after_publickey_handles_partial_success_and_remaining_methods() {
+        use russh::client::AuthResult;
+        use russh::{MethodKind, MethodSet};
+
+        assert_eq!(
+            decide_after_publickey(AuthResult::Success, false, None, None),
+            KeyAuthNext::Done(true)
+        );
+        assert_eq!(
+            decide_after_publickey(
+                AuthResult::Failure {
+                    remaining_methods: MethodSet::from(&[MethodKind::Password][..]),
+                    partial_success: false,
+                },
+                false,
+                Some("pw"),
+                Some("pw"),
+            ),
+            KeyAuthNext::Done(false)
+        );
+        // 公钥部分通过 + 未加密密钥 + 显式 second_factor → 续认证密码
+        let pw_only = MethodSet::from(&[MethodKind::Password][..]);
+        assert_eq!(
+            decide_after_publickey(
+                AuthResult::Failure {
+                    remaining_methods: pw_only.clone(),
+                    partial_success: true,
+                },
+                false,
+                None,
+                Some("linux-pw"),
+            ),
+            KeyAuthNext::ContinuePassword {
+                password: "linux-pw",
+                methods: pw_only.clone(),
+            }
+        );
+        // 公钥部分通过 + 未加密密钥 + secret 槽位填了账号密码 → 自动复用
+        let kbd_only = MethodSet::from(&[MethodKind::KeyboardInteractive][..]);
+        assert_eq!(
+            decide_after_publickey(
+                AuthResult::Failure {
+                    remaining_methods: kbd_only.clone(),
+                    partial_success: true,
+                },
+                false,
+                Some("linux-pw"),
+                None,
+            ),
+            KeyAuthNext::ContinuePassword {
+                password: "linux-pw",
+                methods: kbd_only,
+            }
+        );
+        // 公钥部分通过 + 加密密钥（secret 为私钥口令）+ 未填 second_factor → 触发二次认证提示
+        assert_eq!(
+            decide_after_publickey(
+                AuthResult::Failure {
+                    remaining_methods: pw_only.clone(),
+                    partial_success: true,
+                },
+                true,
+                Some("key-passphrase"),
+                None,
+            ),
+            KeyAuthNext::RequireAdditionalAuth
+        );
+        // 公钥部分通过 + 未填任何密码 → 触发二次认证提示
+        assert_eq!(
+            decide_after_publickey(
+                AuthResult::Failure {
+                    remaining_methods: pw_only,
+                    partial_success: true,
+                },
+                false,
+                None,
+                None,
+            ),
+            KeyAuthNext::RequireAdditionalAuth
+        );
+        // 服务端要求非密码类的后续认证（如 hostbased）→ 不误弹密码框，直接返回 false
+        assert_eq!(
+            decide_after_publickey(
+                AuthResult::Failure {
+                    remaining_methods: MethodSet::from(&[MethodKind::HostBased][..]),
+                    partial_success: true,
+                },
+                false,
+                None,
+                Some("pw"),
+            ),
+            KeyAuthNext::Done(false)
+        );
+    }
+
+    #[test]
+    fn debug_redacts_secret_and_second_factor() {
+        let args = ConnectArgs {
+            host: "127.0.0.1".into(),
+            port: 22,
+            user: "admin".into(),
+            auth: AuthMethod::KeyFile {
+                path: "/tmp/k".into(),
+            },
+            secret: Some("super-passphrase".into()),
+            second_factor: Some("super-linux-pw".into()),
+            jump: Some(JumpSpec {
+                host: "bastion".into(),
+                port: 22,
+                user: "jump".into(),
+                auth: AuthMethod::Password,
+                secret: Some("jump-secret".into()),
+                second_factor: Some("jump-2fa".into()),
+            }),
+        };
+        let dbg = format!("{args:?}");
+        assert!(!dbg.contains("super-passphrase"));
+        assert!(!dbg.contains("super-linux-pw"));
+        assert!(!dbg.contains("jump-secret"));
+        assert!(!dbg.contains("jump-2fa"));
+        assert!(dbg.contains("<redacted>"));
     }
 }

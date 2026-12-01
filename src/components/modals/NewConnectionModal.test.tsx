@@ -11,6 +11,10 @@ const h = vi.hoisted(() => ({
   saveProfile: vi.fn(),
   saveDbConnection: vi.fn(),
   sshTest: vi.fn(),
+  dialogOpen: vi.fn(),
+}))
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: h.dialogOpen,
 }))
 vi.mock('../../services/db', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../../services/db')>()
@@ -525,5 +529,110 @@ describe('NewConnectionModal — edit mode', () => {
     // No secret in saved profile
     expect(JSON.stringify(saved)).not.toContain('"secret"')
     expect(onSaved).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('NewConnectionModal — SSH key file picker & 2FA', () => {
+  beforeEach(() => {
+    h.saveProfile.mockClear()
+    h.sshTest.mockReset()
+    h.dialogOpen.mockReset()
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+  })
+
+  it('picks a key file via native dialog (no extension restriction) and threads secondFactor without persisting it', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
+    h.dialogOpen.mockResolvedValue('/Users/tester/.ssh/spark-temp.key')
+    h.sshTest.mockResolvedValue({ ok: true, latencyMs: 12 })
+    const onConnect = vi.fn()
+
+    wrap(<NewConnectionModal onClose={() => {}} onConnect={onConnect} initialKind="host" />)
+
+    const host = screen.getByText('主机').parentElement!.querySelector('input') as HTMLInputElement
+    const user = screen.getByText('用户名').parentElement!.querySelector('input') as HTMLInputElement
+    fireEvent.input(host, { target: { value: 'example.com' } })
+    fireEvent.input(user, { target: { value: 'admin' } })
+
+    // Switch to key-file auth
+    fireEvent.click(screen.getByText('密钥文件'))
+
+    // Empty key path disables SSH test button
+    const testBtn = screen.getByText('测试连接').closest('button') as HTMLButtonElement
+    expect(testBtn.disabled).toBe(true)
+
+    // Pick key file via native dialog button
+    fireEvent.click(screen.getByRole('button', { name: /选择文件/ }))
+    await waitFor(() => expect(h.dialogOpen).toHaveBeenCalledTimes(1))
+    expect(h.dialogOpen).toHaveBeenCalledWith(expect.objectContaining({ multiple: false }))
+    expect(h.dialogOpen.mock.calls[0][0]).not.toHaveProperty('filters')
+
+    const keyInput = screen.getByLabelText('密钥路径') as HTMLInputElement
+    await waitFor(() => expect(keyInput.value).toBe('/Users/tester/.ssh/spark-temp.key'))
+    expect(testBtn.disabled).toBe(false)
+
+    // Fill optional 2FA account password
+    const mfaInput = screen.getByPlaceholderText('仅服务器要求「密钥 + 密码」双重认证时填写') as HTMLInputElement
+    fireEvent.change(mfaInput, { target: { value: 'linux-account-pw' } })
+
+    // Test connection sends keyFile + secondFactor
+    fireEvent.click(testBtn)
+    await waitFor(() => expect(h.sshTest).toHaveBeenCalledTimes(1))
+    expect(h.sshTest.mock.calls[0][0]).toMatchObject({
+      host: 'example.com',
+      user: 'admin',
+      auth: { method: 'keyFile', path: '/Users/tester/.ssh/spark-temp.key' },
+      secondFactor: 'linux-account-pw',
+    })
+
+    // Save & Connect sends secondFactor in memory, but NEVER persists it to profile
+    fireEvent.click(screen.getByText('保存并连接'))
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0]).toMatchObject({
+      auth: { method: 'keyFile', path: '/Users/tester/.ssh/spark-temp.key' },
+      secondFactor: 'linux-account-pw',
+    })
+    expect(h.saveProfile).toHaveBeenCalledTimes(1)
+    const saved = h.saveProfile.mock.calls[0][0] as ConnectionProfile
+    expect(saved.auth).toEqual({ method: 'keyFile', path: '/Users/tester/.ssh/spark-temp.key' })
+    expect(JSON.stringify(saved)).not.toContain('linux-account-pw')
+    expect(JSON.stringify(saved)).not.toContain('secondFactor')
+  })
+
+  it('picks a jump host key file via native dialog when jump auth is keyFile', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
+    h.dialogOpen.mockResolvedValue('/Users/tester/.ssh/bastion_ed25519')
+
+    wrap(<NewConnectionModal onClose={() => {}} onConnect={() => {}} initialKind="host" />)
+    fireEvent.click(screen.getByRole('switch'))
+
+    // Second "密钥文件" button belongs to the jump host auth selector
+    const keyFileBtns = screen.getAllByText('密钥文件')
+    fireEvent.click(keyFileBtns[1])
+
+    fireEvent.click(screen.getByRole('button', { name: /选择文件/ }))
+    await waitFor(() => {
+      const jumpInput = document.getElementById('ssh-jump-key-path') as HTMLInputElement
+      expect(jumpInput.value).toBe('/Users/tester/.ssh/bastion_ed25519')
+    })
+  })
+
+  it('shows localized hints for PassphraseRequired and AdditionalAuthRequired test results', async () => {
+    h.sshTest
+      .mockResolvedValueOnce({ ok: false, latencyMs: 5, error: 'private key requires a passphrase', errorKind: 'PassphraseRequired' })
+      .mockResolvedValueOnce({ ok: false, latencyMs: 18, error: 'public key accepted; password required', errorKind: 'AdditionalAuthRequired' })
+
+    wrap(<NewConnectionModal onClose={() => {}} onConnect={() => {}} initialKind="host" />)
+    const host = screen.getByText('主机').parentElement!.querySelector('input') as HTMLInputElement
+    const user = screen.getByText('用户名').parentElement!.querySelector('input') as HTMLInputElement
+    fireEvent.input(host, { target: { value: 'example.com' } })
+    fireEvent.input(user, { target: { value: 'admin' } })
+    fireEvent.click(screen.getByText('密钥文件'))
+    fireEvent.change(screen.getByLabelText('密钥路径'), { target: { value: '~/.ssh/id_ed25519' } })
+
+    fireEvent.click(screen.getByText('测试连接'))
+    await waitFor(() => expect(screen.getByText(/私钥已加密，请填写密钥口令/)).toBeTruthy())
+
+    fireEvent.click(screen.getByText(/私钥已加密，请填写密钥口令/).closest('button')!)
+    await waitFor(() => expect(screen.getByText(/公钥已通过，请填写账号密码完成二次认证/)).toBeTruthy())
   })
 })

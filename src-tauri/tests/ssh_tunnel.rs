@@ -32,6 +32,7 @@ async fn connect_into_manager() -> (SessionManager, String) {
         user: test_server::TEST_USER.into(),
         auth: AuthMethod::Password,
         secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
         jump: None,
     };
     let (handle, _, forwarded, _) = connect_authenticated(&args).await.unwrap();

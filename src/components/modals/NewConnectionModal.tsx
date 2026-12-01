@@ -245,6 +245,9 @@ export function NewConnectionModal({
   // In-memory secret only: password (password auth) or key passphrase (key-file auth).
   // Never prefilled (secrets are not persisted) and never written to a profile.
   const [secret, setSecret] = useState('')
+  // In-memory second-factor account password for servers requiring both publickey + password.
+  // Never prefilled and never written to a profile.
+  const [secondFactor, setSecondFactor] = useState('')
   // ProxyJump / SSH-tunnel toggle — defaults OFF.
   const [tunnel, setTunnel] = useState(isEdit ? !!editHost?.jump : false)
   const [via, setVia] = useState('h-bastion')
@@ -266,8 +269,28 @@ export function NewConnectionModal({
   // Reactive enablement for the SSH Test button — host & user must be non-empty.
   // host/user are uncontrolled refs; recompute on their input events.
   const [canTest, setCanTest] = useState(editHost ? !!editHost.host && !!editHost.user : false)
-  const recomputeCanTest = () =>
+  const recomputeCanTest = () => {
     setCanTest(!!(hostRef.current?.value || '').trim() && !!(userRef.current?.value || '').trim())
+    setTestResult(null)
+  }
+  const sshCanTest = canTest && (authMethod !== 'keyFile' || keyPath.trim().length > 0)
+
+  // Clear stale SSH test status whenever auth / key / secret / jump params change.
+  useEffect(() => {
+    setTestResult(null)
+  }, [authMethod, keyPath, secret, secondFactor, tunnel, jumpAuthMethod, jumpKeyPath, jumpSecret])
+
+  // Native file picker for SSH private key files (desktop Tauri only).
+  // Intentionally omits restrictive extension filters because SSH keys are often extensionless (e.g. id_ed25519).
+  async function pickKeyFile(onPick: (path: string) => void) {
+    if (!isTauri()) return
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog')
+      const picked = await open({ multiple: false, title: t('modals.chooseKeyFileTitle') })
+      const path = Array.isArray(picked) ? picked[0] : picked
+      if (typeof path === 'string' && path) onPick(path)
+    } catch { /* user cancelled or dialog unavailable */ }
+  }
   // Vault group selection — persisted to the profile (SSH + DB). '' = 未分组.
   const groups = useGroups()
   const [group, setGroup] = useState<string>(
@@ -393,6 +416,8 @@ export function NewConnectionModal({
     const port = Number(portRef.current?.value) || 22
     // password auth → password; key-file auth → optional passphrase. Empty → undefined.
     const sec = secret.length > 0 ? secret : undefined
+    // key-file auth → optional 2FA account password (in-memory only). Empty → undefined.
+    const second = authMethod === 'keyFile' && secondFactor.length > 0 ? secondFactor : undefined
     // Jump config — include secret only when present.
     let jump: SshConnectArgs['jump'] | undefined
     if (tunnel) {
@@ -404,7 +429,7 @@ export function NewConnectionModal({
         jump = { host: jHost, port: jPort, user: jUser, auth: currentJumpAuth(), secret: jSec }
       }
     }
-    return { host, port, user, auth: currentAuth(), secret: sec, jump }
+    return { host, port, user, auth: currentAuth(), secret: sec, ...(second ? { secondFactor: second } : {}), jump }
   }
 
   // Real SSH connection test (host kind).
@@ -1033,16 +1058,45 @@ export function NewConnectionModal({
                 />
               </div>
               {authMethod === 'keyFile' && (
-                <label className="col" style={{ gap: 5 }}>
-                  <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.keyPath')}</span>
-                  <input
-                    value={keyPath}
-                    onChange={e => setKeyPath(e.target.value)}
-                    placeholder={t('modals.keyPathPlaceholder')}
-                    className="mono"
-                    style={{ height: 36, padding: '0 12px', borderRadius: 10, border: '1px solid var(--border-hairline-alt)', background: 'var(--surface-sunken)', fontSize: 13, color: 'var(--text-primary)', outline: 'none' }}
-                  />
-                </label>
+                <>
+                  <div className="col" style={{ gap: 5 }}>
+                    <label htmlFor="ssh-key-path" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.keyPath')}</label>
+                    <div className="row gap8" style={{ alignItems: 'center' }}>
+                      <input
+                        id="ssh-key-path"
+                        value={keyPath}
+                        onChange={e => setKeyPath(e.target.value)}
+                        placeholder={t('modals.keyPathPlaceholder')}
+                        className="mono"
+                        style={{ flex: 1, minWidth: 0, height: 36, padding: '0 12px', borderRadius: 10, border: '1px solid var(--border-hairline-alt)', background: 'var(--surface-sunken)', fontSize: 13, color: 'var(--text-primary)', outline: 'none' }}
+                      />
+                      {isTauri() && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => { void pickKeyFile(setKeyPath) }}
+                          style={{ height: 36, flex: 'none' }}
+                        >
+                          <Icon name="folder-open" size={14} /> {t('modals.chooseKeyFile')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <label className="col" style={{ gap: 5 }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.fieldSecondFactor')}</span>
+                    <div className="row" style={{ height: 36, borderRadius: 10, border: '1px solid var(--border-hairline-alt)', background: 'var(--surface-sunken)', paddingLeft: 10, paddingRight: 12, gap: 6, alignItems: 'center' }}>
+                      <Icon name="lock" size={12} style={{ color: 'var(--text-faint)', flex: 'none' }} />
+                      <input
+                        type="password"
+                        value={secondFactor}
+                        onChange={e => setSecondFactor(e.target.value)}
+                        placeholder={t('modals.fieldSecondFactorPlaceholder')}
+                        className="mono"
+                        style={{ flex: 1, height: '100%', border: 'none', background: 'transparent', fontSize: 13, color: 'var(--text-primary)', outline: 'none' }}
+                      />
+                    </div>
+                  </label>
+                </>
               )}
             </div>
           )}
@@ -1118,16 +1172,29 @@ export function NewConnectionModal({
                   />
                 </div>
                 {jumpAuthMethod === 'keyFile' && (
-                  <label className="col" style={{ gap: 5 }}>
-                    <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.keyPath')}</span>
-                    <input
-                      value={jumpKeyPath}
-                      onChange={e => setJumpKeyPath(e.target.value)}
-                      placeholder={t('modals.keyPathPlaceholder')}
-                      className="mono"
-                      style={{ height: 36, padding: '0 12px', borderRadius: 10, border: '1px solid var(--border-hairline-alt)', background: 'var(--surface-sunken)', fontSize: 13, color: 'var(--text-primary)', outline: 'none' }}
-                    />
-                  </label>
+                  <div className="col" style={{ gap: 5 }}>
+                    <label htmlFor="ssh-jump-key-path" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.keyPath')}</label>
+                    <div className="row gap8" style={{ alignItems: 'center' }}>
+                      <input
+                        id="ssh-jump-key-path"
+                        value={jumpKeyPath}
+                        onChange={e => setJumpKeyPath(e.target.value)}
+                        placeholder={t('modals.keyPathPlaceholder')}
+                        className="mono"
+                        style={{ flex: 1, minWidth: 0, height: 36, padding: '0 12px', borderRadius: 10, border: '1px solid var(--border-hairline-alt)', background: 'var(--surface-sunken)', fontSize: 13, color: 'var(--text-primary)', outline: 'none' }}
+                      />
+                      {isTauri() && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => { void pickKeyFile(setJumpKeyPath) }}
+                          style={{ height: 36, flex: 'none' }}
+                        >
+                          <Icon name="folder-open" size={14} /> {t('modals.chooseKeyFile')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 )}
                 {/* Jump chain preview */}
                 <div className="row gap8" style={{ padding: '8px 10px', background: 'var(--surface-sunken)', borderRadius: 10 }}>
@@ -1186,15 +1253,22 @@ export function NewConnectionModal({
             // Host/SSH kind: real sshTest with latency + ok/error. Only SSH can be tested;
             // VNC/RDP/telnet/serial/local connect directly (no test step).
             <button className="btn btn-secondary" onClick={runTest}
-              disabled={testing || !canTest}
-              style={{ opacity: testing || !canTest ? 0.55 : 1, cursor: testing || !canTest ? 'not-allowed' : 'pointer' }}>
+              disabled={testing || !sshCanTest}
+              title={!testResult?.ok ? (testResult?.error ?? undefined) : undefined}
+              style={{ maxWidth: 360, opacity: testing || !sshCanTest ? 0.55 : 1, cursor: testing || !sshCanTest ? 'not-allowed' : 'pointer' }}>
               {testing ? (
                 <><Icon name="loader" size={15} className="spin" /> {t('modals.testing')}</>
               ) : testResult ? (
                 testResult.ok ? (
                   <><Icon name="circle-check" size={15} style={{ color: 'var(--signal-green)' }} /> <span style={{ color: 'var(--signal-green)' }}>{t('modals.testOk')} · {testResult.latencyMs}ms</span></>
                 ) : (
-                  <><Icon name="alert-triangle" size={15} style={{ color: 'var(--danger-fg)' }} /> <span style={{ color: 'var(--danger-fg)' }}>{t('modals.testFail')} · {testResult.error}</span></>
+                  <><Icon name="alert-triangle" size={15} style={{ color: 'var(--danger-fg)', flex: 'none' }} /> <span style={{ color: 'var(--danger-fg)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('modals.testFail')} · {
+                    testResult.errorKind === 'PassphraseRequired'
+                      ? t('modals.testErrPassphraseRequired')
+                      : testResult.errorKind === 'AdditionalAuthRequired'
+                        ? t('modals.testErrAdditionalAuthRequired')
+                        : testResult.error
+                  }</span></>
                 )
               ) : (
                 <><Icon name="zap" size={15} /> {t('modals.testConn')}</>

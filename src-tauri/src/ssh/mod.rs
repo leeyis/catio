@@ -22,6 +22,10 @@ use serde::Serialize;
 pub enum SshError {
     #[error("authentication failed")]
     AuthFailed,
+    #[error("private key requires a passphrase")]
+    PassphraseRequired,
+    #[error("public key accepted; password required to complete authentication")]
+    AdditionalAuthRequired,
     #[error("host unreachable: {0}")]
     HostUnreachable(String),
     #[error("host key mismatch")]
@@ -46,22 +50,31 @@ pub enum SshError {
     Cancelled,
 }
 
+impl SshError {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            SshError::AuthFailed => "AuthFailed",
+            SshError::PassphraseRequired => "PassphraseRequired",
+            SshError::AdditionalAuthRequired => "AdditionalAuthRequired",
+            SshError::HostUnreachable(_) => "HostUnreachable",
+            SshError::HostKeyMismatch => "HostKeyMismatch",
+            SshError::ChannelClosed => "ChannelClosed",
+            SshError::NotFound(_) => "NotFound",
+            SshError::Sftp(_) => "Sftp",
+            SshError::Tunnel(_) => "Tunnel",
+            SshError::Io(_) => "Io",
+            SshError::Conflict => "Conflict",
+            SshError::TimedOut { .. } => "TimedOut",
+            SshError::Cancelled => "Cancelled",
+        }
+    }
+}
+
 impl Serialize for SshError {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let (kind, message) = match self {
-            SshError::AuthFailed => ("AuthFailed", self.to_string()),
-            SshError::HostUnreachable(_) => ("HostUnreachable", self.to_string()),
-            SshError::HostKeyMismatch => ("HostKeyMismatch", self.to_string()),
-            SshError::ChannelClosed => ("ChannelClosed", self.to_string()),
-            SshError::NotFound(_) => ("NotFound", self.to_string()),
-            SshError::Sftp(_) => ("Sftp", self.to_string()),
-            SshError::Tunnel(_) => ("Tunnel", self.to_string()),
-            SshError::Io(_) => ("Io", self.to_string()),
-            SshError::Conflict => ("Conflict", self.to_string()),
-            SshError::TimedOut { .. } => ("TimedOut", self.to_string()),
-            SshError::Cancelled => ("Cancelled", self.to_string()),
-        };
+        let kind = self.kind_name();
+        let message = self.to_string();
         let mut st = s.serialize_struct("SshError", 2)?;
         st.serialize_field("kind", kind)?;
         st.serialize_field("message", &message)?;

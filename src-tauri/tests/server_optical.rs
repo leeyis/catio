@@ -44,6 +44,7 @@ async fn optical_http_auth_isolation_and_real_sftp_roundtrip() {
         user: test_server::TEST_USER.into(),
         auth: AuthMethod::Password,
         secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
         jump: None,
     })
     .await

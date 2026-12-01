@@ -20,6 +20,7 @@ async fn sample_reflects_canned_monitor_data() {
         user: test_server::TEST_USER.into(),
         auth: AuthMethod::Password,
         secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
         jump: None,
     };
     let (handle, _, _, _) = connect_authenticated(&args).await.unwrap();
@@ -81,6 +82,7 @@ async fn run_cmd_nonzero_exit_returns_empty_ok() {
         user: test_server::TEST_USER.into(),
         auth: AuthMethod::Password,
         secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
         jump: None,
     };
     let (handle, _, _, _) = connect_authenticated(&args).await.unwrap();

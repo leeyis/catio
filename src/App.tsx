@@ -46,7 +46,7 @@ import {
   setActiveDbConnection, removeDbConnection, removeActiveDbConnection, saveDbConnection,
   type DbProfile,
 } from './state/dbConnections'
-import { sshConnect, sshDisconnect, sshTrustHost, isTauri, onHistory, sshSysinfo, sshDetectOs, importSshConfig, tunnelOpen, rdpLaunch } from './services/ssh'
+import { sshConnect, sshDisconnect, sshTrustHost, sshErrorKind, isTauri, onHistory, sshSysinfo, sshAgentProbe, sshDetectOs, importSshConfig, tunnelOpen, rdpLaunch } from './services/ssh'
 import { isServer } from './services/transport'
 import { useServerAuth } from './components/auth/ServerAuthGate'
 import { secretRecall, secretRemember } from './services/secrets'
@@ -360,7 +360,12 @@ export default function App() {
   // Connect-flow state machine: collect secret, then (maybe) trust host key.
   // pendingJumpSecret: when a profile has a jump host, collect jump secret first.
   const [pendingJumpSecret, setPendingJumpSecret] = useState<{ args: SshConnectArgs; name: string; profileId?: string } | null>(null)
-  const [pendingConnect, setPendingConnect] = useState<{ args: SshConnectArgs; name: string; profileId?: string } | null>(null)
+  const [pendingConnect, setPendingConnect] = useState<{
+    args: SshConnectArgs
+    name: string
+    profileId?: string
+    stage?: 'secret' | 'passphrase' | 'secondFactor'
+  } | null>(null)
   const [pendingTrust, setPendingTrust] = useState<{ args: SshConnectArgs; name: string; sessionId: string; fingerprint: string; profileId?: string } | null>(null)
   // Connect feedback: host name while a connect is in flight (shows an overlay so
   // there's immediate feedback instead of a 1–2s silent gap), and a styled in-app
@@ -857,10 +862,10 @@ export default function App() {
       openLiveTab(args, display.name, undefined, display.profileId)
       return true
     }
-    // If the modal already supplied a target secret, the jump secret (if any) also
-    // came from the form — connect directly (skip all prompts).
-    if (args.secret && args.secret.length > 0) {
-      return performConnect(args, display.name, args.secret, display.profileId)
+    // If the modal already supplied a target secret or 2FA password, the jump secret
+    // (if any) also came from the form — connect directly (skip all prompts).
+    if ((args.secret && args.secret.length > 0) || (args.secondFactor && args.secondFactor.length > 0)) {
+      return performConnect(args, display.name, args.secret ?? '', display.profileId)
     }
     // 扫描导入的 ✓authed 主机：本次会话内存里存有命中凭证，首连直连免再输。
     // 注意用 !== undefined 判断：私钥命中存的是空口令标记（''），也应直连（用私钥免口令）。
@@ -872,20 +877,26 @@ export default function App() {
     }
     // Auth-gated cache: reuse a remembered secret (no prompt). Skipped when a jump
     // host still needs its own secret (we only cache the target secret).
-    if (display.profileId && (!args.jump || args.jump.secret)) {
+    if (display.profileId && (!args.jump || args.jump.secret || args.jump.auth.method === 'keyFile')) {
       const cached = await cachedSecret(display.profileId)
       if (cached) {
         return performConnect(args, display.name, cached, display.profileId)
       }
     }
     // Reconnect path: collect secrets interactively.
-    // If a jump host is configured AND it has no secret yet, collect jump secret first.
-    if (args.jump && !args.jump.secret) {
+    // If a jump host is configured AND uses password auth without a secret yet, collect jump secret first.
+    if (args.jump && !args.jump.secret && args.jump.auth.method !== 'keyFile') {
       setPendingJumpSecret({ args, name: display.name, profileId: display.profileId })
       return false
     }
+    // Key-file connections try connecting directly without prompting first: unencrypted
+    // single-factor keys connect immediately; encrypted keys or 2FA (publickey+password)
+    // servers return structured PassphraseRequired / AdditionalAuthRequired to prompt on demand.
+    if (args.auth.method === 'keyFile') {
+      return performConnect(args, display.name, '', display.profileId)
+    }
     // Otherwise collect target secret.
-    setPendingConnect({ args, name: display.name, profileId: display.profileId })
+    setPendingConnect({ args, name: display.name, profileId: display.profileId, stage: 'secret' })
     return false
   }
 
@@ -895,9 +906,13 @@ export default function App() {
     // Immediate feedback: show the connecting overlay before the (1–2s) await.
     setConnecting(name)
     try {
-      const result = await sshConnect({ ...args, secret, jump: args.jump }, name)
-      // Auth succeeded → the secret is valid; cache it (when auth + vault allow).
-      if (profileId) rememberConnSecret(profileId, secret)
+      const result = await sshConnect(
+        { ...args, secret: secret.length > 0 ? secret : undefined, jump: args.jump },
+        name,
+      )
+      // Auth succeeded → cache the active secret (avoid caching empty string for unencrypted keys).
+      const secretToCache = secret.length > 0 ? secret : (args.secondFactor ?? '')
+      if (profileId && secretToCache) rememberConnSecret(profileId, secretToCache)
       if (result.hostKeyTrusted === false) {
         setPendingTrust({ args, name, sessionId: result.sessionId, fingerprint: result.hostKeyFingerprint, profileId })
         return false
@@ -905,7 +920,20 @@ export default function App() {
       openLiveTab(args, name, result.sessionId, profileId)
       return true
     } catch (err) {
-      const kind = (err as { kind?: string } | null)?.kind
+      const kind = sshErrorKind(err)
+      if (kind === 'PassphraseRequired') {
+        setPendingConnect({ args: { ...args, secret: undefined }, name, profileId, stage: 'passphrase' })
+        return false
+      }
+      if (kind === 'AdditionalAuthRequired') {
+        setPendingConnect({
+          args: { ...args, secret: secret.length > 0 ? secret : args.secret },
+          name,
+          profileId,
+          stage: 'secondFactor',
+        })
+        return false
+      }
       if (kind === 'HostKeyMismatch') {
         setConnectError(t('modals.connectErrorMismatch'))
       } else {
@@ -1113,9 +1141,9 @@ export default function App() {
     // 无法补齐其凭据 → 返回 'needs-auth'，交给正常交互流程收集。
     if (profile.jump) return 'needs-auth'
     const cached = await cachedSecret(profile.id)
-    if (!cached) return 'needs-auth'
+    if (!cached && profile.auth.method !== 'keyFile') return 'needs-auth'
     try {
-      const result = await sshConnect({ ...args, secret: cached }, profile.name)
+      const result = await sshConnect({ ...args, ...(cached ? { secret: cached } : {}) }, profile.name)
       // 首次信任未建立 → 静默路径不能弹信任框：断开并返回 'needs-auth'。
       if (result.hostKeyTrusted === false) {
         sshDisconnect(result.sessionId).catch(() => { /* best-effort */ })
@@ -1124,7 +1152,9 @@ export default function App() {
       // 成功 → openLiveTab 注册 sessionMap 并开标签，返回新 sessionId。
       openLiveTab(args, profile.name, result.sessionId, profile.id)
       return result.sessionId
-    } catch {
+    } catch (err) {
+      const kind = sshErrorKind(err)
+      if (kind === 'PassphraseRequired' || kind === 'AdditionalAuthRequired') return 'needs-auth'
       return 'failed'
     }
   }
@@ -2720,12 +2750,16 @@ export default function App() {
           onSubmit={jumpSec => {
             const p = pendingJumpSecret
             setPendingJumpSecret(null)
-            // Attach the jump secret (in-memory only) then collect target secret.
+            // Attach the jump secret (in-memory only) then proceed to target auth.
             const argsWithJump: SshConnectArgs = {
               ...p.args,
               jump: p.args.jump ? { ...p.args.jump, secret: jumpSec } : undefined,
             }
-            setPendingConnect({ args: argsWithJump, name: p.name, profileId: p.profileId })
+            if (argsWithJump.auth.method === 'keyFile') {
+              void performConnect(argsWithJump, p.name, '', p.profileId)
+            } else {
+              setPendingConnect({ args: argsWithJump, name: p.name, profileId: p.profileId, stage: 'secret' })
+            }
           }}
           onCancel={() => setPendingJumpSecret(null)}
         />
@@ -2733,11 +2767,21 @@ export default function App() {
 
       {pendingConnect && (
         <ConnectSecretPrompt
-          label={pendingConnect.args.auth.method === 'keyFile' ? t('modals.secretPromptPassphrase') : t('modals.secretPromptPassword')}
-          onSubmit={secret => {
+          label={
+            pendingConnect.stage === 'secondFactor'
+              ? t('modals.secretPromptSecondFactor')
+              : pendingConnect.stage === 'passphrase' || pendingConnect.args.auth.method === 'keyFile'
+                ? t('modals.secretPromptPassphrase')
+                : t('modals.secretPromptPassword')
+          }
+          onSubmit={val => {
             const p = pendingConnect
             setPendingConnect(null)
-            void performConnect(p.args, p.name, secret, p.profileId)
+            if (p.stage === 'secondFactor') {
+              void performConnect({ ...p.args, secondFactor: val }, p.name, p.args.secret ?? '', p.profileId)
+            } else {
+              void performConnect(p.args, p.name, val, p.profileId)
+            }
           }}
           onCancel={() => setPendingConnect(null)}
         />

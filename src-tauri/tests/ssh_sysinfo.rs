@@ -26,6 +26,7 @@ async fn ssh_sysinfo_run_cmd_returns_ok_nonempty() {
         user: test_server::TEST_USER.into(),
         auth: AuthMethod::Password,
         secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
         jump: None,
     };
     let (handle, _, _, _) = connect_authenticated(&args).await.unwrap();

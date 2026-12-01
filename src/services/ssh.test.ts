@@ -71,6 +71,18 @@ describe('services/ssh', () => {
     expect(isSshSessionLostError(new Error('sftp error: Permission denied'))).toBe(false)
     expect(sshErrorMessage({ message: 'session not found: sess-1' })).toBe('session not found: sess-1')
   })
+
+  it('extracts structured SSH error kinds from both Tauri objects and server error strings', async () => {
+    const { sshErrorKind } = await import('./ssh')
+
+    expect(sshErrorKind({ kind: 'PassphraseRequired', message: 'private key requires a passphrase' })).toBe('PassphraseRequired')
+    expect(sshErrorKind({ kind: 'AdditionalAuthRequired', message: 'public key accepted; password required' })).toBe('AdditionalAuthRequired')
+    expect(sshErrorKind(new Error('private key requires a passphrase'))).toBe('PassphraseRequired')
+    expect(sshErrorKind(new Error('public key accepted; password required to complete authentication'))).toBe('AdditionalAuthRequired')
+    expect(sshErrorKind(new Error('host key mismatch'))).toBe('HostKeyMismatch')
+    expect(sshErrorKind(new Error('authentication failed'))).toBe('AuthFailed')
+    expect(sshErrorKind(new Error('host unreachable: Disconnected'))).toBeUndefined()
+  })
 })
 
 // Port-forwarding (tunnels) must route over the HTTP transport in server (web) mode — the original

@@ -22,6 +22,7 @@ async fn live_ssh_executes_commands_on_ubuntu_container() {
         user: USER.into(),
         auth: AuthMethod::Password,
         secret: Some(PASS.into()),
+        second_factor: None,
         jump: None,
     };
     let (handle, fp, _fwd, _jump) = connect_authenticated(&args).await.expect("connect failed");
@@ -41,6 +42,7 @@ async fn live_ssh_runs_a_real_shell_command() {
         user: USER.into(),
         auth: AuthMethod::Password,
         secret: Some(PASS.into()),
+        second_factor: None,
         jump: None,
     };
     let (handle, _, _, _) = connect_authenticated(&args).await.expect("connect failed");

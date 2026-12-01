@@ -33,6 +33,7 @@ async fn manager_with_session(addr: std::net::SocketAddr) -> SessionManager {
         user: test_server::TEST_USER.into(),
         auth: AuthMethod::Password,
         secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
         jump: None,
     };
     let (handle, _fp, forwarded, jump) = connect_authenticated(&args).await.expect("connect");
@@ -732,6 +733,7 @@ async fn exec_base64_fallback_round_trip_end_to_end() {
         user: test_server::TEST_USER.into(),
         auth: AuthMethod::Password,
         secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
         jump: None,
     };
     let (handle, _fp, _fwd, _jmp) = connect_authenticated(&args).await.expect("connect");

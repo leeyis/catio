@@ -30,6 +30,19 @@ export function sshErrorMessage(error: unknown): string {
   return String(error)
 }
 
+export function sshErrorKind(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'kind' in error) {
+    const kind = (error as { kind?: unknown }).kind
+    if (typeof kind === 'string' && kind) return kind
+  }
+  const msg = sshErrorMessage(error).toLowerCase()
+  if (msg.includes('private key requires a passphrase')) return 'PassphraseRequired'
+  if (msg.includes('public key accepted; password required')) return 'AdditionalAuthRequired'
+  if (msg.includes('host key mismatch')) return 'HostKeyMismatch'
+  if (msg.includes('authentication failed')) return 'AuthFailed'
+  return undefined
+}
+
 export function isSshSessionLostError(error: unknown): boolean {
   const kind = error && typeof error === 'object' && 'kind' in error
     ? String((error as { kind?: unknown }).kind)
@@ -56,6 +69,7 @@ export interface JumpConfig {
   user: string
   auth: AuthMethod
   secret?: string
+  secondFactor?: string
 }
 
 export interface SshConnectArgs {
@@ -64,6 +78,7 @@ export interface SshConnectArgs {
   user: string
   auth: AuthMethod
   secret?: string
+  secondFactor?: string
   jump?: JumpConfig
 }
 
@@ -77,6 +92,7 @@ export interface SshTestResult {
   ok: boolean
   latencyMs: number
   error?: string
+  errorKind?: string
 }
 
 // `name` is the SSH profile display name, threaded through as a top-level sibling of `args` so the
@@ -490,6 +506,10 @@ export async function multiexecRun(sessionIds: string[], cmd: string): Promise<s
 export async function sshSysinfo(sessionId: string): Promise<string> {
   if (!isTauri() && !isServer()) return ''
   return rpc<string>('ssh_sysinfo', { sessionId })
+}
+
+export function sshAgentProbe(sessionId: string, command: string) {
+  return tauriInvoke<{ stdout: string; stderr: string; exitCode: number | null; truncated: boolean; timedOut: boolean }>('ssh_agent_probe', { sessionId, command })
 }
 
 /** Detect the remote OS id (ubuntu/debian/alpine/centos/fedora/arch/rhel/macos/linux)

@@ -523,6 +523,7 @@ async fn scan_host_target(
             user: cred.user.clone(),
             auth: AuthMethod::Password,
             secret: Some(cred.password.clone()),
+            second_factor: None,
             jump: None,
         };
         match timeout(AUTH_ATTEMPT_TIMEOUT, conn::connect_authenticated(&args)).await {
@@ -576,6 +577,7 @@ async fn scan_host_target(
                     path: key.path.clone(),
                 },
                 secret: None,
+                second_factor: None,
                 jump: None,
             };
             match timeout(AUTH_ATTEMPT_TIMEOUT, conn::connect_authenticated(&args)).await {

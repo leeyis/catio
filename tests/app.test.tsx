@@ -966,3 +966,63 @@ it('rejects a file tool wrongly sent to the client execution branch', async () =
   await waitFor(() => expect(agentRuntimeMock.respondToAgentTurn).toHaveBeenCalledWith('turn-1', expect.objectContaining({ outcome: expect.objectContaining({ status: 'unsupported' }) })))
   expect(capture.runTerminalCommandAndCapture).not.toHaveBeenCalled()
 })
+
+describe('SSH key-file multi-step auth flow', () => {
+  afterEach(() => {
+    cleanup()
+    clearMocks()
+    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
+    for (const spy of [ssh.sshConnect, ssh.termOpen, ssh.termClose, ssh.listen]) vi.mocked(spy).mockRestore()
+  })
+
+  it('connects keyFile directly without pre-prompting, then handles PassphraseRequired and AdditionalAuthRequired in sequence', async () => {
+    mockIPC(async () => [], { shouldMockEvents: true })
+    const connectSpy = vi.spyOn(ssh, 'sshConnect')
+      .mockRejectedValueOnce({ kind: 'PassphraseRequired', message: 'private key requires a passphrase' })
+      .mockRejectedValueOnce({ kind: 'AdditionalAuthRequired', message: 'public key accepted; password required to complete authentication' })
+      .mockResolvedValueOnce({ sessionId: 'ssh-mfa-1', hostKeyTrusted: true, hostKeyFingerprint: 'SHA256:test' })
+    vi.spyOn(ssh, 'termOpen').mockResolvedValue('pty-mfa-1')
+    vi.spyOn(ssh, 'termClose').mockResolvedValue(undefined)
+    vi.spyOn(ssh, 'listen').mockResolvedValue(() => {})
+
+    wrap()
+    fireEvent.click(screen.getAllByText('新建连接')[0])
+    fireEvent.click(screen.getByText('主机 / 终端'))
+    const host = screen.getAllByText('主机').map(el => el.parentElement).find(el => el?.querySelector('input'))!
+    const user = screen.getAllByText('用户名').map(el => el.parentElement).find(el => el?.querySelector('input'))!
+    fireEvent.input(host.querySelector('input')!, { target: { value: 'mfa.example.invalid' } })
+    fireEvent.input(user.querySelector('input')!, { target: { value: 'admin' } })
+    fireEvent.click(screen.getByText('密钥文件'))
+    fireEvent.change(screen.getByLabelText('密钥路径'), { target: { value: '/tmp/temp.key' } })
+    fireEvent.click(screen.getByText('保存并连接'))
+
+    // 1st attempt: direct connect without pre-prompting; backend asks for passphrase.
+    const passInput = await screen.findByLabelText('输入密钥口令')
+    expect(connectSpy).toHaveBeenCalledTimes(1)
+    expect(connectSpy.mock.calls[0][0]).toMatchObject({
+      host: 'mfa.example.invalid',
+      user: 'admin',
+      auth: { method: 'keyFile', path: '/tmp/temp.key' },
+      secret: undefined,
+    })
+
+    // Submit key passphrase -> backend accepts publickey (partial success) and asks for account password.
+    fireEvent.change(passInput, { target: { value: 'key-pass-1' } })
+    fireEvent.click(screen.getByText('确认'))
+    const secondInput = await screen.findByLabelText('公钥已通过，请输入账号密码')
+    expect(connectSpy).toHaveBeenCalledTimes(2)
+    expect(connectSpy.mock.calls[1][0]).toMatchObject({
+      secret: 'key-pass-1',
+    })
+
+    // Submit 2FA account password -> backend receives BOTH passphrase and secondFactor and succeeds!
+    fireEvent.change(secondInput, { target: { value: 'linux-pw-2' } })
+    fireEvent.click(screen.getByText('确认'))
+    await waitFor(() => expect(ssh.termOpen).toHaveBeenCalled())
+    expect(connectSpy).toHaveBeenCalledTimes(3)
+    expect(connectSpy.mock.calls[2][0]).toMatchObject({
+      secret: 'key-pass-1',
+      secondFactor: 'linux-pw-2',
+    })
+  })
+})

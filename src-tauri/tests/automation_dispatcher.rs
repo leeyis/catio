@@ -136,6 +136,7 @@ async fn live_shell_task_runs_on_connected_target() {
         user: "root".into(),
         auth: AuthMethod::Password,
         secret: Some("testpass123".into()),
+        second_factor: None,
         jump: None,
     };
     let (handle, _fp, forwarded, jump) =

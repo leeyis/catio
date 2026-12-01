@@ -29,7 +29,7 @@ async fn background_choice_uses_an_independent_channel_on_the_authorized_pty_ses
     struct TerminalEvents;
     impl EventSink for TerminalEvents { fn emit(&self, _: &str, _: Value) {} }
     let addr = common::test_server::start().await;
-    let args = ConnectArgs { host: addr.ip().to_string(), port: addr.port(), user: common::test_server::TEST_USER.into(), auth: AuthMethod::Password, secret: Some(common::test_server::TEST_PW.into()), jump: None };
+    let args = ConnectArgs { host: addr.ip().to_string(), port: addr.port(), user: common::test_server::TEST_USER.into(), auth: AuthMethod::Password, secret: Some(common::test_server::TEST_PW.into()), second_factor: None, jump: None };
     let (handle, _, forwarded, jump) = connect_authenticated(&args).await.unwrap();
     let sessions = Arc::new(SessionManager::default());
     let live = sessions.insert("session".into(), Session { handle, host: args.host, user: args.user, terms: Default::default(), forwarded, _jump: jump }).await;
