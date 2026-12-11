@@ -10,10 +10,53 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 
 use crate::ssh::manager::SessionManager;
 use crate::ssh::SshError;
+
+/// POSIX `S_IFMT` 文件类型判别（刻意绕开 `russh-sftp 2.3.0` 的 `is_regular()`/`is_dir()`
+/// 位掩码 bug：该版本用 `FileMode::contains` 导致 symlink `0xA000` 与 socket `0xC000`
+/// 均被误判为 `is_regular() == true`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpFileKind {
+    Regular,
+    Dir,
+    Symlink,
+    Other,
+    /// 服务端省略了 `permissions` 或类型位（`ft == 0`），调用方不应无故误拒。
+    Unknown,
+}
+
+pub fn classify_sftp_attrs(attrs: &FileAttributes) -> SftpFileKind {
+    let Some(perms) = attrs.permissions else {
+        return SftpFileKind::Unknown;
+    };
+    match perms & 0o170000 {
+        0 => SftpFileKind::Unknown,
+        0o100000 => SftpFileKind::Regular,
+        0o040000 => SftpFileKind::Dir,
+        0o120000 => SftpFileKind::Symlink,
+        _ => SftpFileKind::Other,
+    }
+}
+
+/// 构造仅带权限位的 `FileAttributes`（严禁使用 `..FileAttributes::default()`：
+/// `russh-sftp 2.3.0` 的 `Default` 会填充 `size: Some(0), uid: Some(0), gid: Some(0)`，
+/// 直接调用 `set_metadata` 会截断目标文件并触发 `chown(0,0)` 权限错误）。
+pub fn empty_attrs_with_mode(mode: u32) -> FileAttributes {
+    FileAttributes {
+        permissions: Some(mode & 0o7777),
+        ..FileAttributes::empty()
+    }
+}
+
+/// 下载结果：同时回报是否取消与实际写入本地字节数（支持 `/proc` 与 `size == None`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadOutcome {
+    pub cancelled: bool,
+    pub bytes_written: u64,
+}
 
 /// 低于此大小不分段，走单流顺序传输。
 pub const SEGMENT_THRESHOLD: u64 = 8 * 1024 * 1024;
@@ -85,25 +128,45 @@ pub async fn open_sftp_cancellable(
                 SshError::NotFound(session_id.to_string())
             }
         })?;
-    let channel = {
+    let mut channel = {
         let guard = sess.lock().await;
-        guard
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(|e| SshError::Io(e.to_string()))?
+        crate::ssh::exec::open_session_channel_bounded(&guard.handle).await?
     };
     channel
         .request_subsystem(true, "sftp")
         .await
         .map_err(|e| SshError::Sftp(e.to_string()))?;
+    // 等待 RFC 4254 channel-request 应答：若服务端拒绝 sftp 子系统（如 ESXi ash），
+    // 立刻快速失败以触发 exec+base64 回退，而非在 SFTP INIT 上死等 REQUEST_STALL_SECS（5 分钟）。
+    tokio::time::timeout(crate::ssh::exec::OPEN_CHANNEL_TIMEOUT, async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Success => return Ok(()),
+                russh::ChannelMsg::Failure => {
+                    return Err(SshError::Sftp("remote rejected sftp subsystem".into()));
+                }
+                russh::ChannelMsg::Close | russh::ChannelMsg::Eof => {
+                    return Err(SshError::Sftp("sftp subsystem channel closed".into()));
+                }
+                _ => {}
+            }
+        }
+        Err(SshError::Sftp("sftp subsystem channel ended".into()))
+    })
+    .await
+    .map_err(|_| SshError::Sftp("sftp subsystem request timed out".into()))??;
+
     let config = russh_sftp::client::Config {
         request_timeout_secs: REQUEST_STALL_SECS,
         ..Default::default()
     };
-    SftpSession::new_with_config(channel.into_stream(), config)
-        .await
-        .map_err(|e| SshError::Sftp(e.to_string()))
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        SftpSession::new_with_config(channel.into_stream(), config),
+    )
+    .await
+    .map_err(|_| SshError::Sftp("sftp session init timed out".into()))?
+    .map_err(|e| SshError::Sftp(e.to_string()))
 }
 
 // ─── 按大小分发（命令层入口）────────────────────────────────────────────────
@@ -124,10 +187,44 @@ pub async fn upload_dispatch<F>(
 where
     F: Fn(u64) + Send + Sync + 'static,
 {
+    upload_dispatch_with_options(sftp, local_path, remote_path, total, cancel, true, on_progress)
+        .await
+}
+
+pub async fn upload_dispatch_with_options<F>(
+    sftp: Arc<SftpSession>,
+    local_path: &str,
+    remote_path: &str,
+    total: u64,
+    cancel: Arc<AtomicBool>,
+    remove_on_failure: bool,
+    on_progress: F,
+) -> Result<bool, SshError>
+where
+    F: Fn(u64) + Send + Sync + 'static,
+{
     if total >= SEGMENT_THRESHOLD {
-        upload_sftp_segmented(sftp, local_path, remote_path, total, cancel, on_progress).await
+        upload_sftp_segmented_with_options(
+            sftp,
+            local_path,
+            remote_path,
+            total,
+            cancel,
+            remove_on_failure,
+            on_progress,
+        )
+        .await
     } else {
-        upload_sftp(&sftp, local_path, remote_path, total, cancel, on_progress).await
+        upload_sftp_with_options(
+            &sftp,
+            local_path,
+            remote_path,
+            total,
+            cancel,
+            remove_on_failure,
+            on_progress,
+        )
+        .await
     }
 }
 
@@ -144,10 +241,40 @@ pub async fn download_dispatch<F>(
 where
     F: Fn(u64) + Send + Sync + 'static,
 {
-    if total >= SEGMENT_THRESHOLD {
-        download_sftp_segmented(sftp, remote_path, local_path, total, cancel, on_progress).await
+    let outcome = download_dispatch_with_outcome(
+        sftp,
+        remote_path,
+        local_path,
+        Some(total),
+        cancel,
+        on_progress,
+    )
+    .await?;
+    Ok(outcome.cancelled)
+}
+
+/// 下载分发（支持 `size == None` 流式读取并返回实际写入字节数）。
+pub async fn download_dispatch_with_outcome<F>(
+    sftp: Arc<SftpSession>,
+    remote_path: &str,
+    local_path: &str,
+    total_hint: Option<u64>,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<DownloadOutcome, SshError>
+where
+    F: Fn(u64) + Send + Sync + 'static,
+{
+    if let Some(total) = total_hint.filter(|&t| t >= SEGMENT_THRESHOLD) {
+        let cancelled =
+            download_sftp_segmented(sftp, remote_path, local_path, total, cancel, on_progress)
+                .await?;
+        Ok(DownloadOutcome {
+            cancelled,
+            bytes_written: if cancelled { 0 } else { total },
+        })
     } else {
-        download_sftp(&sftp, remote_path, local_path, total, cancel, on_progress).await
+        download_sftp_with_outcome(&sftp, remote_path, local_path, cancel, on_progress).await
     }
 }
 
@@ -164,6 +291,21 @@ pub async fn upload_sftp<F>(
     remote_path: &str,
     total: u64,
     cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<bool, SshError>
+where
+    F: FnMut(u64),
+{
+    upload_sftp_with_options(sftp, local_path, remote_path, total, cancel, true, on_progress).await
+}
+
+pub async fn upload_sftp_with_options<F>(
+    sftp: &SftpSession,
+    local_path: &str,
+    remote_path: &str,
+    total: u64,
+    cancel: Arc<AtomicBool>,
+    remove_on_failure: bool,
     mut on_progress: F,
 ) -> Result<bool, SshError>
 where
@@ -191,22 +333,32 @@ where
     let mut last_emit: u64 = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            // 关闭句柄后删除远端半成品。
             let _ = remote.shutdown().await;
-            let _ = sftp.remove_file(remote_path).await;
+            if remove_on_failure {
+                let _ = sftp.remove_file(remote_path).await;
+            }
             return Ok(true);
         }
-        let n = local
-            .read(&mut buf)
-            .await
-            .map_err(|e| SshError::Io(e.to_string()))?;
+        let n = match local.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = remote.shutdown().await;
+                if remove_on_failure {
+                    let _ = sftp.remove_file(remote_path).await;
+                }
+                return Err(SshError::Io(e.to_string()));
+            }
+        };
         if n == 0 {
             break;
         }
-        remote
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| SshError::Sftp(e.to_string()))?;
+        if let Err(e) = remote.write_all(&buf[..n]).await {
+            let _ = remote.shutdown().await;
+            if remove_on_failure {
+                let _ = sftp.remove_file(remote_path).await;
+            }
+            return Err(SshError::Sftp(e.to_string()));
+        }
         done += n as u64;
         if done - last_emit >= PROGRESS_STEP {
             last_emit = done;
@@ -214,11 +366,13 @@ where
         }
     }
 
-    remote
-        .shutdown()
-        .await
-        .map_err(|e| SshError::Sftp(e.to_string()))?;
-    on_progress(total);
+    if let Err(e) = remote.shutdown().await {
+        if remove_on_failure {
+            let _ = sftp.remove_file(remote_path).await;
+        }
+        return Err(SshError::Sftp(e.to_string()));
+    }
+    on_progress(total.max(done));
     Ok(false)
 }
 
@@ -229,10 +383,25 @@ pub async fn download_sftp<F>(
     sftp: &SftpSession,
     remote_path: &str,
     local_path: &str,
-    total: u64,
+    _total: u64,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<bool, SshError>
+where
+    F: FnMut(u64),
+{
+    let outcome =
+        download_sftp_with_outcome(sftp, remote_path, local_path, cancel, on_progress).await?;
+    Ok(outcome.cancelled)
+}
+
+pub async fn download_sftp_with_outcome<F>(
+    sftp: &SftpSession,
+    remote_path: &str,
+    local_path: &str,
     cancel: Arc<AtomicBool>,
     mut on_progress: F,
-) -> Result<bool, SshError>
+) -> Result<DownloadOutcome, SshError>
 where
     F: FnMut(u64),
 {
@@ -240,14 +409,14 @@ where
 
     on_progress(0);
 
-    let mut local = tokio::fs::File::create(local_path)
-        .await
-        .map_err(|e| SshError::Io(e.to_string()))?;
-
     let mut remote = sftp
         .open_with_flags(remote_path, OpenFlags::READ)
         .await
         .map_err(|e| SshError::Sftp(e.to_string()))?;
+
+    let mut local = tokio::fs::File::create(local_path)
+        .await
+        .map_err(|e| SshError::Io(e.to_string()))?;
 
     let mut buf = vec![0u8; CHUNK];
     let mut done: u64 = 0;
@@ -256,19 +425,27 @@ where
         if cancel.load(Ordering::Relaxed) {
             drop(local);
             let _ = tokio::fs::remove_file(local_path).await;
-            return Ok(true);
+            return Ok(DownloadOutcome {
+                cancelled: true,
+                bytes_written: 0,
+            });
         }
-        let n = remote
-            .read(&mut buf)
-            .await
-            .map_err(|e| SshError::Sftp(e.to_string()))?;
+        let n = match remote.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                drop(local);
+                let _ = tokio::fs::remove_file(local_path).await;
+                return Err(SshError::Sftp(e.to_string()));
+            }
+        };
         if n == 0 {
             break;
         }
-        local
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| SshError::Io(e.to_string()))?;
+        if let Err(e) = local.write_all(&buf[..n]).await {
+            drop(local);
+            let _ = tokio::fs::remove_file(local_path).await;
+            return Err(SshError::Io(e.to_string()));
+        }
         done += n as u64;
         if done - last_emit >= PROGRESS_STEP {
             last_emit = done;
@@ -276,12 +453,16 @@ where
         }
     }
 
-    local
-        .flush()
-        .await
-        .map_err(|e| SshError::Io(e.to_string()))?;
-    on_progress(total);
-    Ok(false)
+    if let Err(e) = local.flush().await {
+        drop(local);
+        let _ = tokio::fs::remove_file(local_path).await;
+        return Err(SshError::Io(e.to_string()));
+    }
+    on_progress(done);
+    Ok(DownloadOutcome {
+        cancelled: false,
+        bytes_written: done,
+    })
 }
 
 // ─── 分段并行下载（设计文档 §5.2）──────────────────────────────────────────
@@ -505,6 +686,30 @@ pub async fn upload_sftp_segmented<F>(
 where
     F: Fn(u64) + Send + Sync + 'static,
 {
+    upload_sftp_segmented_with_options(
+        sftp,
+        local_path,
+        remote_path,
+        total,
+        cancel,
+        true,
+        on_progress,
+    )
+    .await
+}
+
+pub async fn upload_sftp_segmented_with_options<F>(
+    sftp: Arc<SftpSession>,
+    local_path: &str,
+    remote_path: &str,
+    total: u64,
+    cancel: Arc<AtomicBool>,
+    remove_on_failure: bool,
+    on_progress: F,
+) -> Result<bool, SshError>
+where
+    F: Fn(u64) + Send + Sync + 'static,
+{
     use tokio::io::AsyncWriteExt;
 
     on_progress(0);
@@ -572,13 +777,15 @@ where
     }
 
     if let Some(e) = first_err {
-        // 失败：删除远端半成品后向上报错。
-        let _ = sftp.remove_file(remote_path).await;
+        if remove_on_failure {
+            let _ = sftp.remove_file(remote_path).await;
+        }
         return Err(e);
     }
     if cancel.load(Ordering::Relaxed) {
-        // 取消：删除远端半成品。
-        let _ = sftp.remove_file(remote_path).await;
+        if remove_on_failure {
+            let _ = sftp.remove_file(remote_path).await;
+        }
         return Ok(true);
     }
 
@@ -589,7 +796,9 @@ where
         .map_err(|e| SshError::Io(e.to_string()))?
         .len();
     if local_size != total {
-        let _ = sftp.remove_file(remote_path).await;
+        if remove_on_failure {
+            let _ = sftp.remove_file(remote_path).await;
+        }
         return Err(SshError::Io(format!(
             "本地文件大小 {local_size} 与预期 {total} 不一致，疑似传输中被改写，已中止以避免远端静默截断"
         )));
@@ -772,5 +981,26 @@ mod tests {
         let segs = plan_segments(total);
         assert_eq!(segs.len(), 3, "应为 3 段");
         assert_invariants(total, &segs);
+    }
+
+    #[test]
+    fn classify_sftp_attrs_uses_posix_ifmt_mask_without_symlink_false_positive() {
+        let mk = |p: Option<u32>| FileAttributes {
+            permissions: p,
+            ..FileAttributes::empty()
+        };
+        assert_eq!(classify_sftp_attrs(&mk(Some(0o100644))), SftpFileKind::Regular);
+        assert_eq!(classify_sftp_attrs(&mk(Some(0o040755))), SftpFileKind::Dir);
+        assert_eq!(classify_sftp_attrs(&mk(Some(0o120777))), SftpFileKind::Symlink);
+        assert_eq!(classify_sftp_attrs(&mk(Some(0o140755))), SftpFileKind::Other);
+        assert_eq!(classify_sftp_attrs(&mk(Some(0o010644))), SftpFileKind::Other);
+        assert_eq!(classify_sftp_attrs(&mk(Some(0o000644))), SftpFileKind::Unknown);
+        assert_eq!(classify_sftp_attrs(&mk(None)), SftpFileKind::Unknown);
+
+        let attrs = empty_attrs_with_mode(0o600);
+        assert_eq!(attrs.permissions, Some(0o600));
+        assert!(attrs.size.is_none());
+        assert!(attrs.uid.is_none());
+        assert!(attrs.gid.is_none());
     }
 }

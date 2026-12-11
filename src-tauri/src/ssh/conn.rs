@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -148,12 +149,15 @@ pub type ForwardedRoutes = Arc<
     std::sync::Mutex<HashMap<u32, tokio::sync::mpsc::UnboundedSender<russh::Channel<client::Msg>>>>,
 >;
 
-/// 客户端 Handler：在 `check_server_key` 中捕获服务端主机密钥指纹；并持有
-/// R 转发路由表，用以把服务端发起的 forwarded-tcpip channel 路由到隧道任务。
-#[derive(Clone, Default)]
+/// 客户端 Handler：在 `check_server_key` 中捕获服务端主机密钥指纹；持有 R 转发路由表；
+/// 并维护连接物理断开标志（`Handler::disconnected` 与 `Drop` 双保险置位，规避 `russh` 在
+/// `stream_write.shutdown().await?` 早退时跳过 `disconnected()` 回调的问题）。
+/// 刻意不实现 `Clone`，避免临时副本 drop 误将活跃连接标记为断开。
+#[derive(Default)]
 pub struct ClientHandler {
     pub fingerprint: Arc<std::sync::Mutex<Option<String>>>,
     pub forwarded: ForwardedRoutes,
+    pub disconnected: Arc<AtomicBool>,
 }
 
 impl ClientHandler {
@@ -161,7 +165,14 @@ impl ClientHandler {
         Self {
             fingerprint: Arc::new(std::sync::Mutex::new(None)),
             forwarded,
+            disconnected: Arc::new(AtomicBool::new(false)),
         }
+    }
+}
+
+impl Drop for ClientHandler {
+    fn drop(&mut self) {
+        self.disconnected.store(true, Ordering::Release);
     }
 }
 
@@ -206,6 +217,17 @@ impl client::Handler for ClientHandler {
             let _ = tx.send(channel);
         }
         Ok(())
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        self.disconnected.store(true, Ordering::Release);
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(e) => Err(e),
+        }
     }
 }
 
@@ -589,6 +611,7 @@ async fn connect_core_with_forwarded(
         String,
         ForwardedRoutes,
         Option<Handle<ClientHandler>>,
+        Arc<AtomicBool>,
     ),
     SshError,
 > {
@@ -622,6 +645,7 @@ async fn connect_core_with_forwarded(
                 .unwrap_or_default();
             let fp_slot = handler.fingerprint.clone();
             let forwarded = handler.forwarded.clone();
+            let disconnected = handler.disconnected.clone();
 
             let mut handle = client::connect(config, (args.host.as_str(), args.port), handler)
                 .await
@@ -637,7 +661,7 @@ async fn connect_core_with_forwarded(
                 return Err(SshError::AuthFailed);
             }
 
-            Ok((handle, fingerprint, forwarded, None))
+            Ok((handle, fingerprint, forwarded, None, disconnected))
         }
 
         // ── 跳板路径：connect→auth(jump)→direct-tcpip→connect_stream→auth(target) ──
@@ -681,6 +705,7 @@ async fn connect_core_with_forwarded(
                 .unwrap_or_default();
             let fp_slot = target_handler.fingerprint.clone();
             let forwarded = target_handler.forwarded.clone();
+            let disconnected = target_handler.disconnected.clone();
 
             let mut handle = client::connect_stream(config, stream, target_handler)
                 .await
@@ -697,7 +722,7 @@ async fn connect_core_with_forwarded(
             }
 
             // 4. 把跳板 handle 一并返回，由调用方保活，维持 direct-tcpip 通道。
-            Ok((handle, fingerprint, forwarded, Some(jump_handle)))
+            Ok((handle, fingerprint, forwarded, Some(jump_handle), disconnected))
         }
     }
 }
@@ -746,6 +771,26 @@ pub async fn connect_checked(
     ),
     SshError,
 > {
+    let (handle, fp, forwarded, jump, trusted, _disconnected) =
+        connect_checked_with_forwarded(args, known_hosts_dir, None).await?;
+    Ok((handle, fp, forwarded, jump, trusted))
+}
+
+/// 带 TOFU 校验并返回物理断连标志（供 Desktop / Server 注册无锁会话健康态）。
+pub async fn connect_checked_with_health(
+    args: &ConnectArgs,
+    known_hosts_dir: Option<&std::path::Path>,
+) -> Result<
+    (
+        Handle<ClientHandler>,
+        String,
+        ForwardedRoutes,
+        Option<Handle<ClientHandler>>,
+        bool,
+        Arc<AtomicBool>,
+    ),
+    SshError,
+> {
     connect_checked_with_forwarded(args, known_hosts_dir, None).await
 }
 
@@ -760,10 +805,11 @@ async fn connect_checked_with_forwarded(
         ForwardedRoutes,
         Option<Handle<ClientHandler>>,
         bool,
+        Arc<AtomicBool>,
     ),
     SshError,
 > {
-    let (handle, fingerprint, forwarded, jump) =
+    let (handle, fingerprint, forwarded, jump, disconnected) =
         connect_core_with_forwarded(args, forwarded).await?;
 
     // TOFU 针对的是**目标**主机指纹，键为 target_host:target_port（行为不变）。
@@ -791,7 +837,7 @@ async fn connect_checked_with_forwarded(
         }
     };
 
-    Ok((handle, fingerprint, forwarded, jump, trusted))
+    Ok((handle, fingerprint, forwarded, jump, trusted, disconnected))
 }
 
 /// 第一次失败后等待 1 秒，随后 2/4/8/16 秒，30 秒封顶；无限重试直到用户断开。
@@ -806,6 +852,7 @@ async fn supervise_reconnect(
     args: ConnectArgs,
     known_hosts_dir: PathBuf,
     control: Arc<ReconnectControl>,
+    disconnected_slot: Arc<std::sync::Mutex<Arc<AtomicBool>>>,
 ) {
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -839,7 +886,7 @@ async fn supervise_reconnect(
             )
             .await;
             match reconnect {
-                Ok(Ok((handle, _fingerprint, forwarded, jump, _trusted))) => {
+                Ok(Ok((handle, _fingerprint, forwarded, jump, _trusted, new_disconnected))) => {
                     if control.is_stopped() {
                         let _ = handle
                             .disconnect(russh::Disconnect::ByApplication, "", "en")
@@ -851,6 +898,11 @@ async fn supervise_reconnect(
                         guard.handle = handle;
                         guard.forwarded = forwarded;
                         guard._jump = jump;
+                    }
+                    // 严格先换新连接的 disconnected 标志，再 mark_connected(Release)，
+                    // 与 session_snapshot() 先 Acquire phase 再读 slot 配对消除窗口期误报。
+                    if let Ok(mut slot) = disconnected_slot.lock() {
+                        *slot = new_disconnected;
                     }
                     control.mark_connected();
                     break;
@@ -928,23 +980,25 @@ pub async fn ssh_connect(
         .map_err(|e| SshError::Io(e.to_string()))?;
     std::fs::create_dir_all(&dir).map_err(|e| SshError::Io(e.to_string()))?;
 
-    let (handle, fingerprint, forwarded, jump, host_key_trusted) =
-        connect_checked(&args, Some(dir.as_path())).await?;
+    let (handle, fingerprint, forwarded, jump, host_key_trusted, disconnected) =
+        connect_checked_with_health(&args, Some(dir.as_path())).await?;
 
     let session_id = SESS_IDS.next();
-    let session = mgr.insert(
-        session_id.clone(),
-        Session {
-            handle,
-            host: args.host.clone(),
-            user: args.user.clone(),
-            terms: std::collections::HashMap::new(),
-            forwarded,
-            // 保活跳板 handle（若有），维持目标会话经跳板的 direct-tcpip 传输。
-            _jump: jump,
-        },
-    )
-    .await;
+    let (session, disconnected_slot) = mgr
+        .insert_with_health(
+            session_id.clone(),
+            Session {
+                handle,
+                host: args.host.clone(),
+                user: args.user.clone(),
+                terms: std::collections::HashMap::new(),
+                forwarded,
+                // 保活跳板 handle（若有），维持目标会话经跳板的 direct-tcpip 传输。
+                _jump: jump,
+            },
+            disconnected,
+        )
+        .await;
 
     // secret 只由监督任务保留在进程内存中，不持久化、不记录；用户主动 ssh_disconnect
     // 时 manager 会 stop + abort 此任务，逻辑会话才真正结束。
@@ -954,6 +1008,7 @@ pub async fn ssh_connect(
         args,
         dir,
         reconnect.clone(),
+        disconnected_slot,
     ));
     mgr.register_reconnect(session_id.clone(), reconnect, task.abort_handle())
         .await;

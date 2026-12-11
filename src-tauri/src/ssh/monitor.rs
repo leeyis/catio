@@ -381,6 +381,12 @@ pub async fn monitor_start_core(
             let snap = sample_locked(&sess, &host, interval).await;
             let snap = match snap {
                 Ok(m) => m,
+                // 瞬态通道拒绝（如并发 MCP 作业短暂触顶 sshd MaxSessions）：退避跳过本轮，
+                // 绝不永久杀死前端监控任务；会话真正断开等致命错误仍正常退出。
+                Err(SshError::ChannelOpenFailed(_)) => {
+                    tokio::time::sleep(interval).await;
+                    continue;
+                }
                 // 采样失败（会话断开等）：结束监控任务。
                 Err(_) => break,
             };

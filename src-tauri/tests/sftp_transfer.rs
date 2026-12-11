@@ -790,3 +790,365 @@ async fn exec_base64_fallback_round_trip_end_to_end() {
         .ok();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ─── M1-A 专项回归：防空文件、原子上传、软链保护、严格写入与无锁健康态 ───────
+
+struct TestNoopSink;
+impl catio_lib::events::EventSink for TestNoopSink {
+    fn emit(&self, _topic: &str, _payload: serde_json::Value) {}
+}
+
+fn noop_sink() -> Arc<dyn catio_lib::events::EventSink> {
+    Arc::new(TestNoopSink)
+}
+
+#[tokio::test]
+async fn download_missing_and_dir_leave_no_empty_local_file() {
+    use catio_lib::ssh::sftp::download_blocking_cancellable;
+    let sink = noop_sink();
+
+    // 1) SFTP 正常模式：不存在文件 & 目录都必须报错，且不得留下本地 0 字节文件或 .part 文件。
+    let root = std::env::temp_dir().join(format!("catio-dl-guard-sftp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("subdir")).unwrap();
+    let addr = test_server::start_with_root(root.clone()).await;
+    let mgr = manager_with_session(addr).await;
+
+    let dst_missing = root.join("should-not-exist-1.bin");
+    let err = download_blocking_cancellable(
+        &mgr,
+        "sess-1",
+        "no-such-file.txt",
+        dst_missing.to_str().unwrap(),
+        &sink,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .expect_err("downloading missing remote file must error");
+    assert!(
+        !dst_missing.exists(),
+        "missing remote file must NOT leave empty local file (err={err})"
+    );
+
+    let dst_dir = root.join("should-not-exist-dir.bin");
+    let err_dir = download_blocking_cancellable(
+        &mgr,
+        "sess-1",
+        "subdir",
+        dst_dir.to_str().unwrap(),
+        &sink,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .expect_err("downloading a directory must error");
+    assert!(
+        !dst_dir.exists(),
+        "downloading a directory must NOT leave empty local file (err={err_dir})"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 2) no_sftp 回退模式：不存在文件同样报错且不留本地文件。
+    let root2 = std::env::temp_dir().join(format!("catio-dl-guard-nosftp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root2);
+    std::fs::create_dir_all(&root2).unwrap();
+    let addr2 = test_server::start_no_sftp(root2.clone()).await;
+    let mgr2 = manager_with_session(addr2).await;
+
+    let dst_missing2 = root2.join("should-not-exist-2.bin");
+    let err2 = download_blocking_cancellable(
+        &mgr2,
+        "sess-1",
+        "no-such-file-2.txt",
+        dst_missing2.to_str().unwrap(),
+        &sink,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .expect_err("no_sftp downloading missing remote file must error");
+    assert!(
+        !dst_missing2.exists(),
+        "no_sftp missing download must NOT leave empty local file (err={err2})"
+    );
+    let _ = std::fs::remove_dir_all(&root2);
+}
+
+#[tokio::test]
+async fn download_stat_omit_size_and_atomic_part_cleanup() {
+    use catio_lib::ssh::sftp::download_blocking_cancellable;
+    let sink = noop_sink();
+
+    let root = std::env::temp_dir().join(format!("catio-dl-nosize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let payload = b"proc-like dynamic payload without stat size\n";
+    std::fs::write(root.join("dynamic.txt"), payload).unwrap();
+
+    let addr = test_server::start_with_root_stat_omit_size(root.clone()).await;
+    let mgr = manager_with_session(addr).await;
+
+    let dst = root.join("local-dynamic.txt");
+    let bytes = download_blocking_cancellable(
+        &mgr,
+        "sess-1",
+        "dynamic.txt",
+        dst.to_str().unwrap(),
+        &sink,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .expect("stat-omit-size download should succeed");
+    assert_eq!(bytes, payload.len() as u64);
+    assert_eq!(std::fs::read(&dst).unwrap(), payload);
+    // 确认无残留 .catio.part 文件。
+    for entry in std::fs::read_dir(&root).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(
+            !name.contains(".catio.part."),
+            "leftover local .part file found: {name}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn upload_atomic_round_trip_and_zero_byte_file() {
+    use catio_lib::ssh::sftp::upload_blocking_with_outcome;
+    let sink = noop_sink();
+
+    let root = std::env::temp_dir().join(format!("catio-up-atomic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let addr = test_server::start_with_root(root.clone()).await;
+    let mgr = manager_with_session(addr).await;
+
+    // 正常文件应走原子临时文件 + rename（atomic = true）。
+    let src = root.join("src.txt");
+    std::fs::write(&src, b"hello atomic upload").unwrap();
+    let remote = root.join("target.txt");
+    std::fs::write(&remote, b"old content").unwrap();
+
+    let out = upload_blocking_with_outcome(
+        &mgr,
+        "sess-1",
+        src.to_str().unwrap(),
+        remote.to_str().unwrap(),
+        &sink,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .expect("atomic upload ok");
+    assert!(out.atomic, "regular file upload should complete atomically");
+    assert_eq!(out.bytes_written, b"hello atomic upload".len() as u64);
+    assert_eq!(std::fs::read(&remote).unwrap(), b"hello atomic upload");
+
+    // 0 字节文件上传同样走原子语义且不留 .tmp。
+    let empty_src = root.join("empty.txt");
+    std::fs::write(&empty_src, b"").unwrap();
+    let out0 = upload_blocking_with_outcome(
+        &mgr,
+        "sess-1",
+        empty_src.to_str().unwrap(),
+        remote.to_str().unwrap(),
+        &sink,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .expect("zero-byte upload ok");
+    assert!(out0.atomic);
+    assert_eq!(out0.bytes_written, 0);
+    assert_eq!(std::fs::read(&remote).unwrap(), b"");
+
+    for entry in std::fs::read_dir(&root).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(
+            !name.contains(".catio.tmp."),
+            "leftover remote .tmp file found: {name}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn upload_over_symlink_preserves_symlink_in_place() {
+    use catio_lib::ssh::sftp::upload_blocking_with_outcome;
+    let sink = noop_sink();
+
+    let root = std::env::temp_dir().join(format!("catio-up-sym-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let real = root.join("real.txt");
+    std::fs::write(&real, b"before").unwrap();
+    let link = root.join("link.txt");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let addr = test_server::start_with_root(root.clone()).await;
+    let mgr = manager_with_session(addr).await;
+
+    let src = root.join("new.txt");
+    std::fs::write(&src, b"after-symlink-write").unwrap();
+    let out = upload_blocking_with_outcome(
+        &mgr,
+        "sess-1",
+        src.to_str().unwrap(),
+        link.to_str().unwrap(),
+        &sink,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .expect("upload over symlink ok");
+    assert!(
+        !out.atomic,
+        "symlink target should fall back to in-place write to avoid replacing symlink"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+        "symlink itself must be preserved"
+    );
+    assert_eq!(std::fs::read(&real).unwrap(), b"after-symlink-write");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sftp_write_file_strict_handles_mode_conflict_and_symlink() {
+    use catio_lib::ssh::sftp::sftp_write_file_strict;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("catio-strict-w-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let addr = test_server::start_with_root(root.clone()).await;
+    let mgr = manager_with_session(addr).await;
+
+    // 1) 新建文件默认 0600 权限。
+    let created = root.join("secret.env");
+    let mtime1 = sftp_write_file_strict(
+        &mgr,
+        "sess-1",
+        created.to_str().unwrap(),
+        "TOKEN=abc\n",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("create new file ok");
+    assert!(mtime1 > 0);
+    let mode1 = std::fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode1, 0o600, "newly created file must default to 0600");
+
+    // 2) 覆写已有文件继承其原权限（例如 0755），并支持乐观锁冲突检测。
+    std::fs::set_permissions(&created, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let conflict = sftp_write_file_strict(
+        &mgr,
+        "sess-1",
+        created.to_str().unwrap(),
+        "SHOULD_NOT_WRITE",
+        Some(12345), // 故意错误 mtime
+        None,
+        None,
+    )
+    .await;
+    assert!(conflict.is_err(), "stale base_modified must be rejected");
+    assert_eq!(std::fs::read(&created).unwrap(), b"TOKEN=abc\n");
+
+    let _mtime2 = sftp_write_file_strict(
+        &mgr,
+        "sess-1",
+        created.to_str().unwrap(),
+        "TOKEN=updated\n",
+        Some(mtime1),
+        Some("TOKEN=abc\n".len() as u64),
+        None,
+    )
+    .await
+    .expect("matching optimistic lock should succeed");
+    assert_eq!(std::fs::read(&created).unwrap(), b"TOKEN=updated\n");
+    let mode2 = std::fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode2, 0o755, "overwrite must preserve existing file mode 0755");
+
+    // 3) 软链目标透过 canonicalize 更新真实文件，且保留软链本身。
+    let link = root.join("secret-link.env");
+    std::os::unix::fs::symlink(&created, &link).unwrap();
+    let _mtime3 = sftp_write_file_strict(
+        &mgr,
+        "sess-1",
+        link.to_str().unwrap(),
+        "TOKEN=via-link\n",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("write via symlink ok");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&created).unwrap(), b"TOKEN=via-link\n");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn session_manager_snapshot_and_remove_hook_behavior() {
+    use catio_lib::ssh::conn::connect_checked_with_health;
+    use catio_lib::ssh::manager::{SessionHealth, SessionManager};
+
+    let addr = test_server::start().await;
+    let args = ConnectArgs {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        user: test_server::TEST_USER.into(),
+        auth: AuthMethod::Password,
+        secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
+        jump: None,
+    };
+    let (handle, _fp, forwarded, jump, _trusted, disconnected) =
+        connect_checked_with_health(&args, None)
+            .await
+            .expect("connect_checked_with_health");
+    let mgr = SessionManager::default();
+    let hooked_id = Arc::new(tokio::sync::Mutex::new(None::<String>));
+    let hooked_clone = hooked_id.clone();
+    mgr.set_remove_hook(Arc::new(move |sid| {
+        let h = hooked_clone.clone();
+        Box::pin(async move {
+            *h.lock().await = Some(sid);
+        })
+    }));
+
+    mgr.insert_with_health(
+        "sess-health".into(),
+        Session {
+            handle,
+            host: args.host.clone(),
+            user: args.user.clone(),
+            terms: HashMap::new(),
+            forwarded,
+            _jump: jump,
+        },
+        disconnected.clone(),
+    )
+    .await;
+
+    let snap = mgr.session_snapshot("sess-health").expect("snapshot exists");
+    assert_eq!(snap.user, test_server::TEST_USER);
+    assert_eq!(snap.health, SessionHealth::Connected);
+
+    // 模拟传输层断开标志置位，无锁快照立即可见 Disconnected。
+    disconnected.store(true, Ordering::Release);
+    let snap2 = mgr.session_snapshot("sess-health").expect("snapshot exists");
+    assert_eq!(snap2.health, SessionHealth::Disconnected);
+
+    let removed = mgr.remove("sess-health").await;
+    assert!(removed.is_some());
+    assert!(mgr.session_snapshot("sess-health").is_none());
+    assert_eq!(
+        hooked_id.lock().await.as_deref(),
+        Some("sess-health"),
+        "remove_hook must fire with removed session id"
+    );
+}

@@ -178,14 +178,53 @@ impl Server for TestServer {
     }
 }
 
-/// 解析 `sftp::shell_escape` 形式的单引号路径（测试只用无特殊字符的裸路径，故只需
-/// 去掉首尾单引号即可）。返回去引号后的字符串。
+/// 解析 `sftp::shell_escape` 形式的单引号路径，还原 `'\''` 转义。
 fn unquote(s: &str) -> String {
     let t = s.trim();
-    t.strip_prefix('\'')
-        .and_then(|x| x.strip_suffix('\''))
-        .unwrap_or(t)
-        .to_string()
+    if let Some(inner) = t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+        inner.replace("'\\''", "'")
+    } else {
+        t.to_string()
+    }
+}
+
+/// 拆分形如 `'src' 'dst'` 的一对 POSIX 单引号参数（支持内部 `'\''` 转义）。
+fn split_shell_quoted_pair(s: &str) -> Option<(String, String)> {
+    let mut rest = s.trim();
+    let mut out = Vec::with_capacity(2);
+    for _ in 0..2 {
+        rest = rest.trim_start();
+        if let Some(after_open) = rest.strip_prefix('\'') {
+            let mut val = String::new();
+            let mut cur = after_open;
+            loop {
+                let idx = cur.find('\'')?;
+                val.push_str(&cur[..idx]);
+                cur = &cur[idx + 1..];
+                if let Some(next) = cur.strip_prefix("\\''") {
+                    val.push('\'');
+                    cur = next;
+                } else {
+                    rest = cur;
+                    break;
+                }
+            }
+            out.push(val);
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if end == 0 {
+                return None;
+            }
+            out.push(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+    }
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    let dst = out.pop()?;
+    let src = out.pop()?;
+    Some((src, dst))
 }
 
 /// 把 base64 上传/下载命令里的路径解析为真实文件系统路径（相对路径 join 到 root）。
@@ -348,15 +387,83 @@ impl Handler for TestHandler {
             return Ok(());
         }
 
+        // ── 真实 sftp_root 文件系统命令支撑（支持原子替换 mv -f / mkdir / rm / test / base64）──
+        if let Some(root) = self.sftp_root.clone() {
+            if let Some(rest) = cmd.strip_prefix("mv -f -- ") {
+                let parts = split_shell_quoted_pair(rest);
+                if let Some((src, dst)) = parts {
+                    let src_p = resolve_under(&root, &src);
+                    let dst_p = resolve_under(&root, &dst);
+                    match std::fs::rename(&src_p, &dst_p) {
+                        Ok(()) => {
+                            session.exit_status_request(channel, 0)?;
+                            session.close(channel)?;
+                        }
+                        Err(e) => {
+                            session.extended_data(channel, 1, e.to_string().into_bytes())?;
+                            session.exit_status_request(channel, 1)?;
+                            session.close(channel)?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            if let Some(rest) = cmd.strip_prefix("rm -f -- ") {
+                let p = resolve_under(&root, &unquote(rest));
+                let _ = std::fs::remove_file(&p);
+                session.exit_status_request(channel, 0)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+            if let Some(rest) = cmd.strip_prefix("mkdir -p -- ") {
+                let p = resolve_under(&root, &unquote(rest));
+                match std::fs::create_dir_all(&p) {
+                    Ok(()) => {
+                        session.exit_status_request(channel, 0)?;
+                        session.close(channel)?;
+                    }
+                    Err(e) => {
+                        session.extended_data(channel, 1, e.to_string().into_bytes())?;
+                        session.exit_status_request(channel, 1)?;
+                        session.close(channel)?;
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(rest) = cmd.strip_prefix(": > ") {
+                let p = resolve_under(&root, &unquote(rest));
+                match std::fs::write(&p, b"") {
+                    Ok(()) => {
+                        session.exit_status_request(channel, 0)?;
+                        session.close(channel)?;
+                    }
+                    Err(e) => {
+                        session.extended_data(channel, 1, e.to_string().into_bytes())?;
+                        session.exit_status_request(channel, 1)?;
+                        session.close(channel)?;
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(rest) = cmd.strip_prefix("test -f ") {
+                if let Some((first, _)) = rest.split_once(" && test -r ") {
+                    let p = resolve_under(&root, &unquote(first));
+                    let ok = p.is_file() && std::fs::File::open(&p).is_ok();
+                    session.exit_status_request(channel, if ok { 0 } else { 1 })?;
+                    session.close(channel)?;
+                    return Ok(());
+                }
+            }
+        }
+
         // ── exec + base64 传输回退（仅 no_sftp 模式真正执行 base64）──────────────
-        // 客户端在 open_sftp 失败后走 `base64 -d > 'path'`（上传）/ `base64 'path'`（下载）。
-        // 默认服务器只回显命令，无法端到端验证回退；这里实现真实 base64，使回退路径可测。
+        // 客户端在 open_sftp 失败后走 `base64 -d > 'path'`（上传）/ `base64 < 'path'`（下载，兼顾旧 `base64 'path'`）。
         if self.no_sftp {
             let root = self.sftp_root.clone().unwrap_or_else(std::env::temp_dir);
-            // 下载：base64 'path' → 读文件、整体 base64 编码作为一行输出，再 exit/close。
             if let Some(rest) = cmd.strip_prefix("base64 ") {
                 if !rest.starts_with("-d") {
-                    let path = resolve_under(&root, &unquote(rest));
+                    let raw_path = rest.trim().strip_prefix('<').unwrap_or(rest).trim();
+                    let path = resolve_under(&root, &unquote(raw_path));
                     match std::fs::read(&path) {
                         Ok(bytes) => {
                             use base64::Engine;
@@ -376,7 +483,6 @@ impl Handler for TestHandler {
                     return Ok(());
                 }
                 // 上传：base64 -d > 'path' → 注册 sink，等客户端把 base64 数据流过来。
-                // rest 形如 "-d > 'path'"；取最后一个单引号片段作为目标路径。
                 let after = rest.trim_start_matches("-d").trim();
                 let after = after.strip_prefix('>').unwrap_or(after).trim();
                 let path = resolve_under(&root, &unquote(after));
@@ -759,7 +865,8 @@ impl russh_sftp::server::Handler for SftpBackend {
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<SftpName, Self::Error> {
         let resolved = self.resolve(&path);
-        let s = resolved.to_string_lossy().to_string();
+        let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let s = canon.to_string_lossy().to_string();
         Ok(SftpName {
             id,
             files: vec![SftpFile::dummy(s)],
@@ -805,7 +912,46 @@ impl russh_sftp::server::Handler for SftpBackend {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<SftpStatAttrs, Self::Error> {
-        self.stat(id, path).await
+        let resolved = self.resolve(&path);
+        let m = std::fs::symlink_metadata(&resolved).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(SftpStatAttrs {
+            id,
+            attrs: self.attrs_for(&m),
+        })
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: SftpAttrs,
+    ) -> Result<SftpStatus, Self::Error> {
+        let resolved = self.resolve(&path);
+        #[cfg(unix)]
+        if let Some(perms) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(perms & 0o7777));
+        }
+        #[cfg(not(unix))]
+        let _ = (&resolved, attrs);
+        Ok(Self::ok_status(id))
+    }
+
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: String,
+        attrs: SftpAttrs,
+    ) -> Result<SftpStatus, Self::Error> {
+        let (path, _) = self.files.get(&handle).ok_or(StatusCode::Failure)?;
+        #[cfg(unix)]
+        if let Some(perms) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(perms & 0o7777));
+        }
+        #[cfg(not(unix))]
+        let _ = (path, attrs);
+        Ok(Self::ok_status(id))
     }
 
     // ── B2: 文件读写（open/read/write/fstat）────────────────────────────────
@@ -814,7 +960,7 @@ impl russh_sftp::server::Handler for SftpBackend {
         id: u32,
         filename: String,
         pflags: OpenFlags,
-        _attrs: SftpAttrs,
+        attrs: SftpAttrs,
     ) -> Result<SftpHandle, Self::Error> {
         let path = self.resolve(&filename);
         let mut opts = std::fs::OpenOptions::new();
@@ -824,7 +970,9 @@ impl russh_sftp::server::Handler for SftpBackend {
         if pflags.contains(OpenFlags::WRITE) {
             opts.write(true);
         }
-        if pflags.contains(OpenFlags::CREATE) {
+        if pflags.contains(OpenFlags::CREATE) && pflags.contains(OpenFlags::EXCLUDE) {
+            opts.create_new(true);
+        } else if pflags.contains(OpenFlags::CREATE) {
             opts.create(true);
         }
         if pflags.contains(OpenFlags::TRUNCATE) {
@@ -838,6 +986,13 @@ impl russh_sftp::server::Handler for SftpBackend {
             opts.read(true);
         }
         let f = opts.open(&path).map_err(|_| StatusCode::Failure)?;
+        #[cfg(unix)]
+        if let Some(perms) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(perms & 0o7777));
+        }
+        #[cfg(not(unix))]
+        let _ = attrs;
         let handle = format!("f:{}", self.next_file);
         self.next_file += 1;
         self.files.insert(handle.clone(), (path, f));

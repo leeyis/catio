@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, Notify};
 use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::ssh::conn::{ClientHandler, ForwardedRoutes};
 
@@ -121,10 +124,49 @@ pub struct TunnelStatus {
     pub status: String,
 }
 
+/// 逻辑会话当前健康状态（O(1) 无锁快照，不阻塞重连也不碰 `Mutex<Session>`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionHealth {
+    Connected,
+    Reconnecting,
+    Disconnected,
+}
+
+impl SessionHealth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionHealth::Connected => "connected",
+            SessionHealth::Reconnecting => "reconnecting",
+            SessionHealth::Disconnected => "disconnected",
+        }
+    }
+}
+
+/// 会话无锁只读快照（供 `list_hosts` 与作业注册二次验活使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    pub host: String,
+    pub user: String,
+    pub health: SessionHealth,
+}
+
+struct SessionMeta {
+    host: String,
+    user: String,
+    disconnected_slot: Arc<StdMutex<Arc<AtomicBool>>>,
+    reconnect: Option<Arc<ReconnectControl>>,
+}
+
+/// 会话移除前的异步清理钩子（在释放 `sessions`/`meta` 锁之后、调用物理 `disconnect()` 之前触发，有界 500ms）。
+pub type SessionRemoveHook =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// 进程内会话表。以会话 id（"sess-N"）为键。另持隧道注册表（以隧道 id 为键）。
 #[derive(Default)]
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
+    /// O(1) 无锁只读会话元数据与物理断连状态槽，供 `session_snapshot` 避免触碰 `Mutex<Session>`。
+    meta: StdMutex<HashMap<String, SessionMeta>>,
     /// 逻辑会话 id → 自动重连监督任务。仅主动 remove 才停止任务并删除逻辑会话。
     reconnects: Mutex<HashMap<String, ReconnectEntry>>,
     tunnels: Mutex<HashMap<String, TunnelEntry>>,
@@ -132,17 +174,134 @@ pub struct SessionManager {
     monitors: Mutex<HashMap<String, AbortHandle>>,
     /// 进行中的 SFTP 传输取消标志：transfer id → flag。置 true 即请求取消。
     transfers: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// 会话移除回调（用于级联清理挂载在该会话上的 MCP Attached 作业）。
+    remove_hook: StdMutex<Option<SessionRemoveHook>>,
 }
 
 impl SessionManager {
     pub async fn insert(&self, id: String, sess: Session) -> Arc<Mutex<Session>> {
-        let sess = Arc::new(Mutex::new(sess));
-        self.sessions.lock().await.insert(id, sess.clone());
+        let (sess, _) = self
+            .insert_with_health(id, sess, Arc::new(AtomicBool::new(false)))
+            .await;
         sess
+    }
+
+    pub async fn insert_with_health(
+        &self,
+        id: String,
+        sess: Session,
+        disconnected: Arc<AtomicBool>,
+    ) -> (Arc<Mutex<Session>>, Arc<StdMutex<Arc<AtomicBool>>>) {
+        let host = sess.host.clone();
+        let user = sess.user.clone();
+        let disconnected_slot = Arc::new(StdMutex::new(disconnected));
+        let sess = Arc::new(Mutex::new(sess));
+        self.sessions.lock().await.insert(id.clone(), sess.clone());
+        self.meta.lock().unwrap().insert(
+            id,
+            SessionMeta {
+                host,
+                user,
+                disconnected_slot: disconnected_slot.clone(),
+                reconnect: None,
+            },
+        );
+        (sess, disconnected_slot)
+    }
+
+    /// 注册会话移除前的清理回调（如取消挂载在该会话上的 MCP Attached 作业）。
+    pub fn set_remove_hook(&self, hook: SessionRemoveHook) {
+        *self.remove_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// O(1) 无锁非阻塞健康快照：永不等待自动重连，也永不锁 `Mutex<Session>`。
+    /// 与 `supervise_reconnect` 逆序配对：先 `Acquire` 读 `control.phase`，仅在 `CONNECTED`
+    /// （或无 `control` 的 Server 会话）时读 `disconnected_slot`。
+    pub fn session_snapshot(&self, id: &str) -> Option<SessionSnapshot> {
+        let guard = self.meta.lock().unwrap();
+        let entry = guard.get(id)?;
+        let health = if let Some(control) = entry.reconnect.as_ref() {
+            let phase = control.phase.load(Ordering::Acquire);
+            if phase == RECONNECTING {
+                SessionHealth::Reconnecting
+            } else if phase == RECONNECT_STOPPED {
+                SessionHealth::Disconnected
+            } else {
+                let closed = entry
+                    .disconnected_slot
+                    .lock()
+                    .ok()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                if closed {
+                    SessionHealth::Disconnected
+                } else {
+                    SessionHealth::Connected
+                }
+            }
+        } else {
+            let closed = entry
+                .disconnected_slot
+                .lock()
+                .ok()
+                .is_some_and(|flag| flag.load(Ordering::Acquire));
+            if closed {
+                SessionHealth::Disconnected
+            } else {
+                SessionHealth::Connected
+            }
+        };
+        Some(SessionSnapshot {
+            host: entry.host.clone(),
+            user: entry.user.clone(),
+            health,
+        })
     }
 
     pub async fn get(&self, id: &str) -> Option<Arc<Mutex<Session>>> {
         self.get_cancellable(id, None).await
+    }
+
+    /// 与 `get_cancellable` 同语义，但使用 `CancellationToken` 实现零轮询延迟取消。
+    pub async fn get_with_cancel(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Option<Arc<Mutex<Session>>> {
+        loop {
+            if cancel.is_cancelled() {
+                return None;
+            }
+
+            let sess = self.sessions.lock().await.get(id).cloned()?;
+            let control = self
+                .reconnects
+                .lock()
+                .await
+                .get(id)
+                .map(|entry| entry.control.clone());
+
+            let Some(control) = control else {
+                return Some(sess);
+            };
+            if control.is_stopped() {
+                return None;
+            }
+
+            let physical_open = {
+                let guard = sess.lock().await;
+                !guard.handle.is_closed()
+            };
+            if control.is_connected() && physical_open {
+                return Some(sess);
+            }
+
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                _ = control.changed.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            }
+        }
     }
 
     /// 取得当前可用的物理连接。自动重连中的逻辑会话会在这里等待且没有总时限；
@@ -214,6 +373,9 @@ impl SessionManager {
         control: Arc<ReconnectControl>,
         abort: AbortHandle,
     ) {
+        if let Some(meta) = self.meta.lock().unwrap().get_mut(&id) {
+            meta.reconnect = Some(control.clone());
+        }
         let old = self
             .reconnects
             .lock()
@@ -230,7 +392,20 @@ impl SessionManager {
             entry.control.stop();
             entry.abort.abort();
         }
-        self.sessions.lock().await.remove(id)
+        let removed = self.sessions.lock().await.remove(id);
+        self.meta.lock().unwrap().remove(id);
+        // 严格在释放 sessions / meta 锁之后、调用方 disconnect() 之前运行有界清理钩子。
+        if removed.is_some() {
+            let hook = self.remove_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    hook(id.to_string()),
+                )
+                .await;
+            }
+        }
+        removed
     }
 
     // ─── 隧道注册表 ───────────────────────────────────────────────────────────

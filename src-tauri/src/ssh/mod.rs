@@ -32,6 +32,8 @@ pub enum SshError {
     HostKeyMismatch,
     #[error("channel closed")]
     ChannelClosed,
+    #[error("channel open rejected: {0}")]
+    ChannelOpenFailed(String),
     #[error("session not found: {0}")]
     NotFound(String),
     #[error("sftp error: {0}")]
@@ -59,6 +61,7 @@ impl SshError {
             SshError::HostUnreachable(_) => "HostUnreachable",
             SshError::HostKeyMismatch => "HostKeyMismatch",
             SshError::ChannelClosed => "ChannelClosed",
+            SshError::ChannelOpenFailed(_) => "ChannelOpenFailed",
             SshError::NotFound(_) => "NotFound",
             SshError::Sftp(_) => "Sftp",
             SshError::Tunnel(_) => "Tunnel",

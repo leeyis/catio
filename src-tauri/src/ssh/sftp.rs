@@ -19,10 +19,21 @@ use russh::client::Msg;
 use russh::{Channel, ChannelMsg};
 use serde::Serialize;
 use tauri::Emitter;
+use tokio_util::sync::CancellationToken;
 
 use crate::events::EventSink;
 use crate::ssh::manager::SessionManager;
+use crate::ssh::sftp_transfer::{
+    classify_sftp_attrs, empty_attrs_with_mode, DownloadOutcome, SftpFileKind,
+};
 use crate::ssh::SshError;
+
+/// 上传结果：汇报写入字节数以及本次是否经临时文件完成了原子替换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadOutcome {
+    pub bytes_written: u64,
+    pub atomic: bool,
+}
 
 // ─── 数据类型 ────────────────────────────────────────────────────────────────
 
@@ -96,6 +107,78 @@ const PROGRESS_STEP: u64 = 256 * 1024;
 /// 单引号转义，安全用于 shell。
 fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub(crate) fn reject_nul(s: &str, label: &str) -> Result<(), SshError> {
+    if s.contains('\0') {
+        return Err(SshError::Io(format!("{label} must not contain NUL bytes")));
+    }
+    Ok(())
+}
+
+pub(crate) fn random_tmp_path(target: &str) -> String {
+    format!("{target}.catio.{:016x}.tmp", rand::random::<u64>())
+}
+
+fn random_local_part_path(local: &str) -> String {
+    format!("{local}.catio.{:016x}.part", rand::random::<u64>())
+}
+
+fn cancellation_from_flag(flag: Option<&AtomicBool>) -> (CancellationToken, Option<tokio::task::JoinHandle<()>>) {
+    let token = CancellationToken::new();
+    let Some(flag) = flag else {
+        return (token, None);
+    };
+    if flag.load(Ordering::Relaxed) {
+        token.cancel();
+        return (token, None);
+    }
+    // 将旧式 &AtomicBool 桥接到 CancellationToken：不能借用跨 spawn，故由调用方优先直接传 Arc。
+    (token, None)
+}
+
+fn bridge_cancel_arc(flag: &Arc<AtomicBool>) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    let token = CancellationToken::new();
+    let flag_clone = flag.clone();
+    let token_clone = token.clone();
+    let handle = tokio::spawn(async move {
+        while !flag_clone.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        token_clone.cancel();
+    });
+    (token, handle)
+}
+
+fn is_exec_unavailable_or_missing_ls(err: &SshError) -> bool {
+    match err {
+        SshError::ChannelOpenFailed(_) => true,
+        SshError::Sftp(msg) | SshError::Io(msg) => {
+            msg.contains("exited with code 127") || msg.contains("rejected exec request")
+        }
+        _ => false,
+    }
+}
+
+fn format_unix_perms(perms: u32) -> String {
+    let kind = match perms & 0o170000 {
+        0o040000 => 'd',
+        0o120000 => 'l',
+        0o020000 => 'c',
+        0o060000 => 'b',
+        0o010000 => 'p',
+        0o140000 => 's',
+        _ => '-',
+    };
+    let mut s = String::with_capacity(10);
+    s.push(kind);
+    for shift in [6, 3, 0] {
+        let bits = (perms >> shift) & 0o7;
+        s.push(if bits & 4 != 0 { 'r' } else { '-' });
+        s.push(if bits & 2 != 0 { 'w' } else { '-' });
+        s.push(if bits & 1 != 0 { 'x' } else { '-' });
+    }
+    s
 }
 
 /// 取路径最后一段作为文件名。
@@ -186,19 +269,90 @@ pub fn parse_ls_output(output: &str, base_path: &str) -> Vec<SftpItem> {
 
 // ─── exec 包装（短暂持锁取 handle，跑命令）──────────────────────────────────
 
-/// 列目录。`run_cmd` 仅在打开 channel 期间短暂持有会话锁。
+/// 列目录。先用 `ls -lA -- <path>` + `exec_checked`（保留属主/属组名且检查非零退出码，
+/// 不再对不存在/无权限目录静默返空数组）；仅在远端拒绝 exec 或无 `ls`（退出码 127）时
+/// 回退 SFTP `read_dir`。
 pub async fn list_directory(
     mgr: &SessionManager,
     session_id: &str,
     path: &str,
 ) -> Result<Vec<SftpItem>, SshError> {
+    reject_nul(path, "path")?;
     let esc = shell_escape(path);
     let cmd = format!(
-        "ls -lA --time-style=+%s {esc} 2>/dev/null || ls -lA {esc}",
+        "ls -lA --time-style=+%s -- {esc} 2>/dev/null || ls -lA -- {esc}",
         esc = esc
     );
-    let out = exec(mgr, session_id, &cmd).await?;
-    Ok(parse_ls_output(&out, path))
+    match exec_checked(mgr, session_id, &cmd).await {
+        Ok(out) => Ok(parse_ls_output(&out, path)),
+        Err(err) if is_exec_unavailable_or_missing_ls(&err) => {
+            list_directory_via_sftp(mgr, session_id, path).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn list_directory_via_sftp(
+    mgr: &SessionManager,
+    session_id: &str,
+    path: &str,
+) -> Result<Vec<SftpItem>, SshError> {
+    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
+    let entries = sftp
+        .read_dir(path)
+        .await
+        .map_err(|e| SshError::Sftp(e.to_string()))?;
+    let base = if path.ends_with('/') {
+        path.to_string()
+    } else {
+        format!("{path}/")
+    };
+    let mut items = Vec::new();
+    for entry in entries {
+        let name = entry.file_name();
+        if name == "." || name == ".." || name.is_empty() {
+            continue;
+        }
+        let attrs = entry.metadata();
+        let kind = match classify_sftp_attrs(&attrs) {
+            SftpFileKind::Dir => "dir",
+            SftpFileKind::Symlink => "link",
+            _ => "file",
+        };
+        let perms = attrs.permissions.map(format_unix_perms).unwrap_or_default();
+        let owner = attrs
+            .user
+            .clone()
+            .or_else(|| attrs.uid.map(|u| u.to_string()))
+            .unwrap_or_default();
+        let group = attrs
+            .group
+            .clone()
+            .or_else(|| attrs.gid.map(|g| g.to_string()))
+            .unwrap_or_default();
+        items.push(SftpItem {
+            path: format!("{base}{name}"),
+            name,
+            kind: kind.to_string(),
+            size: if kind == "dir" {
+                0
+            } else {
+                attrs.size.unwrap_or(0)
+            },
+            modified: attrs.mtime.map(|m| m as u64).unwrap_or(0),
+            permissions: perms,
+            owner,
+            group,
+        });
+    }
+    items.sort_by(|a, b| {
+        let a_dir = a.kind == "dir";
+        let b_dir = b.kind == "dir";
+        b_dir
+            .cmp(&a_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(items)
 }
 
 /// 解析为绝对路径（地址栏展示用）。`.` → 家目录。
@@ -207,6 +361,7 @@ pub async fn realpath(
     session_id: &str,
     path: &str,
 ) -> Result<String, SshError> {
+    reject_nul(path, "path")?;
     let esc = shell_escape(path);
     let cmd = format!(
         "cd -- {esc} 2>/dev/null && pwd || readlink -f -- {esc} 2>/dev/null || echo {esc}",
@@ -221,8 +376,7 @@ pub async fn realpath(
     })
 }
 
-/// 在会话上跑一条命令。锁只覆盖开 channel，exec/收流在锁外（run_on_session）——
-/// 大目录 `ls -lA`、大树 `rm -rf` 这类耗时命令不会堵住同会话的 term/tunnel。
+/// 在会话上跑一条不检退出码的探测命令。
 async fn exec(mgr: &SessionManager, session_id: &str, cmd: &str) -> Result<String, SshError> {
     exec_cancellable(mgr, session_id, cmd, None).await
 }
@@ -246,6 +400,28 @@ async fn exec_cancellable(
     crate::ssh::exec::run_on_session_cancellable(&sess, cmd, None, cancel).await
 }
 
+/// 严格校验退出码与 `Failure` 的 exec 封装：供所有变更/探测命令使用，杜绝静默假成功。
+pub(crate) async fn exec_checked(
+    mgr: &SessionManager,
+    session_id: &str,
+    cmd: &str,
+) -> Result<String, SshError> {
+    let res = crate::ssh::exec::run_checked_on_manager(mgr, session_id, cmd, None).await?;
+    Ok(res.stdout)
+}
+
+async fn exec_checked_with_cancel(
+    mgr: &SessionManager,
+    session_id: &str,
+    cmd: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, SshError> {
+    let (token, guard) = bridge_cancel_arc(cancel);
+    let res = crate::ssh::exec::run_checked_on_manager(mgr, session_id, cmd, Some(&token)).await;
+    guard.abort();
+    Ok(res?.stdout)
+}
+
 /// 短暂持锁打开一个 exec channel（流式传输用，随后释放锁，channel 独立运行）。
 async fn open_exec_channel_cancellable(
     mgr: &SessionManager,
@@ -253,6 +429,7 @@ async fn open_exec_channel_cancellable(
     cmd: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<Channel<Msg>, SshError> {
+    let _ = cancellation_from_flag(cancel);
     let sess = mgr
         .get_cancellable(session_id, cancel)
         .await
@@ -265,11 +442,7 @@ async fn open_exec_channel_cancellable(
         })?;
     let channel = {
         let guard = sess.lock().await;
-        guard
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(|e| SshError::Io(e.to_string()))?
+        crate::ssh::exec::open_session_channel_bounded(&guard.handle).await?
     };
     channel
         .exec(true, cmd.to_string())
@@ -357,11 +530,24 @@ where
 /// `on_progress(done)` 约定同 [`upload_stream`]：起始 0、每跨 `PROGRESS_STEP`、末尾各回调一次。
 /// 下载侧总字节数由远端流自然界定（读到 EOF 即止），无需传入 `total`。
 pub async fn download_stream<F>(
+    channel: Channel<Msg>,
+    local_path: &str,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<bool, SshError>
+where
+    F: FnMut(u64),
+{
+    let outcome = download_stream_with_outcome(channel, local_path, cancel, on_progress).await?;
+    Ok(outcome.cancelled)
+}
+
+pub async fn download_stream_with_outcome<F>(
     mut channel: Channel<Msg>,
     local_path: &str,
     cancel: Arc<AtomicBool>,
     mut on_progress: F,
-) -> Result<bool, SshError>
+) -> Result<DownloadOutcome, SshError>
 where
     F: FnMut(u64),
 {
@@ -377,94 +563,130 @@ where
     let mut written: u64 = 0;
     let mut last_emit: u64 = 0;
     let mut stderr = String::new();
+    let mut exit_code: Option<u32> = None;
     let mut got_eof = false;
     let mut got_exit = false;
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            let _ = tokio::fs::remove_file(local_path).await; // 删除不完整的本地文件
-            return Ok(true);
-        }
-        // 500ms 超时轮询，使取消即使在数据停滞时也能及时响应。
-        let msg = match tokio::time::timeout(std::time::Duration::from_millis(500), channel.wait())
+    let res: Result<bool, SshError> = async {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(true);
+            }
+            // 500ms 超时轮询，使取消即使在数据停滞时也能及时响应。
+            let msg = match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                channel.wait(),
+            )
             .await
-        {
-            Ok(m) => m,
-            Err(_) => continue, // 超时 → 回到循环顶部重新检查取消标志
-        };
-        match msg {
-            Some(ChannelMsg::Data { ref data }) => {
-                b64_buf.push_str(&String::from_utf8_lossy(data));
-                while let Some(nl) = b64_buf.find('\n') {
-                    let line: String = b64_buf[..nl]
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect();
-                    b64_buf = b64_buf[nl + 1..].to_string();
-                    if line.is_empty() {
-                        continue;
+            {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            match msg {
+                Some(ChannelMsg::Data { ref data }) => {
+                    b64_buf.push_str(&String::from_utf8_lossy(data));
+                    while let Some(nl) = b64_buf.find('\n') {
+                        let line: String = b64_buf[..nl]
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect();
+                        b64_buf = b64_buf[nl + 1..].to_string();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let decoded = base64::engine::general_purpose::STANDARD
+                            .decode(&line)
+                            .map_err(|e| SshError::Sftp(e.to_string()))?;
+                        file.write_all(&decoded)
+                            .await
+                            .map_err(|e| SshError::Io(e.to_string()))?;
+                        written += decoded.len() as u64;
                     }
-                    let decoded = base64::engine::general_purpose::STANDARD
-                        .decode(&line)
-                        .map_err(|e| SshError::Sftp(e.to_string()))?;
-                    file.write_all(&decoded)
-                        .await
-                        .map_err(|e| SshError::Io(e.to_string()))?;
-                    written += decoded.len() as u64;
+                    if written - last_emit >= PROGRESS_STEP {
+                        last_emit = written;
+                        on_progress(written);
+                    }
                 }
-                if written - last_emit >= PROGRESS_STEP {
-                    last_emit = written;
-                    on_progress(written);
+                Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                    stderr.push_str(&String::from_utf8_lossy(data));
                 }
+                Some(ChannelMsg::Failure) => {
+                    return Err(SshError::Sftp("remote server rejected download exec".into()));
+                }
+                Some(ChannelMsg::Eof) => {
+                    got_eof = true;
+                    if got_exit {
+                        break;
+                    }
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    exit_code = Some(exit_status);
+                    got_exit = true;
+                    if got_eof {
+                        break;
+                    }
+                }
+                Some(ChannelMsg::Close) | None => break,
+                _ => {}
             }
-            Some(ChannelMsg::ExtendedData { ref data, .. }) => {
-                stderr.push_str(&String::from_utf8_lossy(data));
-            }
-            Some(ChannelMsg::Eof) => {
-                got_eof = true;
-                if got_exit {
-                    break;
-                }
-            }
-            Some(ChannelMsg::ExitStatus { exit_status }) => {
-                got_exit = true;
-                if exit_status != 0 && !stderr.trim().is_empty() {
-                    return Err(SshError::Sftp(stderr.trim().to_string()));
-                }
-                if got_eof {
-                    break;
-                }
-            }
-            None => break,
-            _ => {}
         }
-    }
 
-    // 解码尾部残余。
-    let tail: String = b64_buf.chars().filter(|c| !c.is_whitespace()).collect();
-    if !tail.is_empty() {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&tail)
-            .map_err(|e| SshError::Sftp(e.to_string()))?;
-        file.write_all(&decoded)
+        if let Some(code) = exit_code {
+            if code != 0 {
+                let msg = stderr.trim();
+                return Err(SshError::Sftp(if msg.is_empty() {
+                    format!("remote download exited with code {code}")
+                } else {
+                    msg.to_string()
+                }));
+            }
+        }
+
+        // 解码尾部残余。
+        let tail: String = b64_buf.chars().filter(|c| !c.is_whitespace()).collect();
+        if !tail.is_empty() {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&tail)
+                .map_err(|e| SshError::Sftp(e.to_string()))?;
+            file.write_all(&decoded)
+                .await
+                .map_err(|e| SshError::Io(e.to_string()))?;
+            written += decoded.len() as u64;
+        }
+        file.flush()
             .await
             .map_err(|e| SshError::Io(e.to_string()))?;
-        written += decoded.len() as u64;
+        Ok(false)
     }
-    file.flush()
-        .await
-        .map_err(|e| SshError::Io(e.to_string()))?;
-    on_progress(written);
-    Ok(false)
+    .await;
+
+    drop(file);
+    match res {
+        Ok(true) => {
+            let _ = tokio::fs::remove_file(local_path).await;
+            Ok(DownloadOutcome {
+                cancelled: true,
+                bytes_written: 0,
+            })
+        }
+        Ok(false) => {
+            on_progress(written);
+            Ok(DownloadOutcome {
+                cancelled: false,
+                bytes_written: written,
+            })
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(local_path).await;
+            Err(e)
+        }
+    }
 }
 
 // ─── 命令层分发：先试 SFTP 子系统，失败回退 exec + base64 ───────────────────
 
-/// 上传分发：先 `open_sftp`，成功则按大小走分段/单流 SFTP（`upload_dispatch`），
-/// 进度经 `transfer-progress-{id}` 发出；`open_sftp` 失败（子系统不支持，如 ESXi ash）
-/// → 回退到现有 exec + base64 单流（`upload_stream`）。语义保持一致：
-/// `Ok(false)` 完成、`Ok(true)` 取消、`Err` 出错。
+/// 上传分发（带单次 `tmp_path` 跨重试复用 + 软链/只读父目录/SFTP-only 安全降级）：
+/// 返回 `Ok((cancelled, atomic))`。
 #[allow(clippy::too_many_arguments)]
 async fn upload_once(
     mgr: &SessionManager,
@@ -472,11 +694,12 @@ async fn upload_once(
     session_id: &str,
     local_path: &str,
     remote_path: &str,
+    tmp_path: &str,
     total_bytes: u64,
     filename: &str,
     transfer_id: &str,
     cancel: Arc<AtomicBool>,
-) -> Result<bool, SshError> {
+) -> Result<(bool, bool), SshError> {
     match crate::ssh::sftp_transfer::open_sftp_cancellable(
         mgr,
         session_id,
@@ -485,20 +708,203 @@ async fn upload_once(
     .await
     {
         Ok(sftp) => {
+            let sftp = Arc::new(sftp);
+            let (target_existed, is_symlink, orig_mode) =
+                match sftp.symlink_metadata(remote_path).await {
+                    Ok(attrs) => {
+                        let kind = classify_sftp_attrs(&attrs);
+                        if kind == SftpFileKind::Dir {
+                            return Err(SshError::Sftp(format!(
+                                "remote path is a directory: {remote_path}"
+                            )));
+                        }
+                        let mode = attrs.permissions.map(|p| p & 0o777);
+                        (true, kind == SftpFileKind::Symlink, mode)
+                    }
+                    Err(_) => (false, false, None),
+                };
+
+            // 软链不走 mv -f（否则会破坏软链本身），改为原地覆写且严禁失败删原文件。
+            if is_symlink {
+                let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
+                let cancelled = if total_bytes == 0 {
+                    use russh_sftp::protocol::OpenFlags;
+                    use tokio::io::AsyncWriteExt;
+                    let mut f = sftp
+                        .open_with_flags(
+                            remote_path,
+                            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                        )
+                        .await
+                        .map_err(|e| SshError::Sftp(e.to_string()))?;
+                    f.shutdown()
+                        .await
+                        .map_err(|e| SshError::Sftp(e.to_string()))?;
+                    on_progress(0);
+                    false
+                } else {
+                    crate::ssh::sftp_transfer::upload_dispatch_with_options(
+                        sftp,
+                        local_path,
+                        remote_path,
+                        total_bytes,
+                        cancel,
+                        false,
+                        on_progress,
+                    )
+                    .await?
+                };
+                return Ok((cancelled, false));
+            }
+
+            // 非软链：先向 tmp_path 写入，再尝试原子提交；若父目录不可写或 SFTP-only 覆写无 mv，
+            // 清理 tmp_path 后安全降级原地写（保证绝不删除已有目标文件）。
+            let tmp_write_res: Result<bool, SshError> = if total_bytes == 0 {
+                use russh_sftp::protocol::OpenFlags;
+                use tokio::io::AsyncWriteExt;
+                let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
+                match sftp
+                    .open_with_flags(
+                        tmp_path,
+                        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                    )
+                    .await
+                {
+                    Ok(mut f) => {
+                        f.shutdown()
+                            .await
+                            .map_err(|e| SshError::Sftp(e.to_string()))?;
+                        on_progress(0);
+                        Ok(false)
+                    }
+                    Err(e) => Err(SshError::Sftp(e.to_string())),
+                }
+            } else {
+                let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
+                crate::ssh::sftp_transfer::upload_dispatch_with_options(
+                    sftp.clone(),
+                    local_path,
+                    tmp_path,
+                    total_bytes,
+                    cancel.clone(),
+                    false, // 跨重试保留 tmp 槽位；由外层终态/不可重试路径清理
+                    on_progress,
+                )
+                .await
+            };
+
+            match tmp_write_res {
+                Ok(true) => {
+                    let _ = sftp.remove_file(tmp_path).await;
+                    return Ok((true, true));
+                }
+                Ok(false) => {
+                    if let Some(m) = orig_mode {
+                        // best-effort 还原原有权限（兼容禁 setstat 的 SFTP 服务端）。
+                        let _ = sftp.set_metadata(tmp_path, empty_attrs_with_mode(m)).await;
+                    }
+                    let commit_ok = if !target_existed {
+                        if sftp.rename(tmp_path, remote_path).await.is_ok() {
+                            true
+                        } else {
+                            let mv = format!(
+                                "mv -f -- {} {}",
+                                shell_escape(tmp_path),
+                                shell_escape(remote_path)
+                            );
+                            exec_checked_with_cancel(mgr, session_id, &mv, &cancel)
+                                .await
+                                .is_ok()
+                        }
+                    } else {
+                        let mv = format!(
+                            "mv -f -- {} {}",
+                            shell_escape(tmp_path),
+                            shell_escape(remote_path)
+                        );
+                        exec_checked_with_cancel(mgr, session_id, &mv, &cancel)
+                            .await
+                            .is_ok()
+                    };
+                    if commit_ok {
+                        return Ok((false, true));
+                    }
+                    // 提交原子替换失败（如 SFTP-only 覆写无 exec）：清理 tmp 后降级原地覆写。
+                    let _ = sftp.remove_file(tmp_path).await;
+                }
+                Err(err) if retryable_transfer_error(&err) => {
+                    return Err(err);
+                }
+                Err(_) => {
+                    // 例如父目录不可写但目标文件本身可写：尝试清理并降级原地覆写。
+                    let _ = sftp.remove_file(tmp_path).await;
+                }
+            }
+
+            // 降级原地覆写：remove_on_failure = !target_existed，严禁删除已有原文件。
             let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
-            crate::ssh::sftp_transfer::upload_dispatch(
-                Arc::new(sftp),
-                local_path,
-                remote_path,
-                total_bytes,
-                cancel,
-                on_progress,
-            )
-            .await
+            let cancelled = if total_bytes == 0 {
+                use russh_sftp::protocol::OpenFlags;
+                use tokio::io::AsyncWriteExt;
+                let mut f = sftp
+                    .open_with_flags(
+                        remote_path,
+                        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                    )
+                    .await
+                    .map_err(|e| SshError::Sftp(e.to_string()))?;
+                f.shutdown()
+                    .await
+                    .map_err(|e| SshError::Sftp(e.to_string()))?;
+                on_progress(0);
+                false
+            } else {
+                crate::ssh::sftp_transfer::upload_dispatch_with_options(
+                    sftp,
+                    local_path,
+                    remote_path,
+                    total_bytes,
+                    cancel,
+                    !target_existed,
+                    on_progress,
+                )
+                .await
+                .map_err(|e| {
+                    if target_existed {
+                        SshError::Sftp(format!(
+                            "{e} (non-atomic in-place fallback; original file was preserved from deletion but may be partially overwritten)"
+                        ))
+                    } else {
+                        e
+                    }
+                })?
+            };
+            Ok((cancelled, false))
         }
-        // 子系统不可用：回退到 exec + base64。
+        // 子系统不可用：回退到 exec + base64 写 tmp 再 mv -f 原子替换。
         Err(_) => {
-            let cmd = format!("base64 -d > {}", shell_escape(remote_path));
+            if total_bytes == 0 {
+                let cmd = format!(": > {}", shell_escape(tmp_path));
+                exec_checked_with_cancel(mgr, session_id, &cmd, &cancel).await?;
+                let mv = format!(
+                    "mv -f -- {} {}",
+                    shell_escape(tmp_path),
+                    shell_escape(remote_path)
+                );
+                if let Err(e) = exec_checked_with_cancel(mgr, session_id, &mv, &cancel).await {
+                    let _ = exec_checked(
+                        mgr,
+                        session_id,
+                        &format!("rm -f -- {}", shell_escape(tmp_path)),
+                    )
+                    .await;
+                    return Err(e);
+                }
+                let on_progress = progress_sink_emitter(sink, transfer_id, filename, 0);
+                on_progress(0);
+                return Ok((false, true));
+            }
+            let cmd = format!("base64 -d > {}", shell_escape(tmp_path));
             let channel = open_exec_channel_cancellable(
                 mgr,
                 session_id,
@@ -507,25 +913,107 @@ async fn upload_once(
             )
             .await?;
             let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
-            upload_stream(channel, local_path, total_bytes, cancel, on_progress).await
+            let cancelled =
+                upload_stream(channel, local_path, total_bytes, cancel.clone(), on_progress).await?;
+            if cancelled {
+                let _ = exec_checked(
+                    mgr,
+                    session_id,
+                    &format!("rm -f -- {}", shell_escape(tmp_path)),
+                )
+                .await;
+                return Ok((true, true));
+            }
+            let mv = format!(
+                "mv -f -- {} {}",
+                shell_escape(tmp_path),
+                shell_escape(remote_path)
+            );
+            if let Err(e) = exec_checked_with_cancel(mgr, session_id, &mv, &cancel).await {
+                let _ = exec_checked(
+                    mgr,
+                    session_id,
+                    &format!("rm -f -- {}", shell_escape(tmp_path)),
+                )
+                .await;
+                return Err(e);
+            }
+            Ok((false, true))
         }
     }
 }
 
-/// 下载分发：对称于 [`upload_dispatch_or_fallback`]。先 `open_sftp`，成功走
-/// `download_dispatch`，失败回退 exec + base64（`download_stream`）。
+/// 探测远端下载目标：优先 SFTP `metadata` 检验存在/非目录/非特殊文件（保留 `Option<u64>` 大小）；
+/// 无 SFTP 时用 POSIX `test -f <esc> && test -r <esc>` 严格校验存在可读（无 `--`）。
+async fn probe_remote_download_target(
+    mgr: &SessionManager,
+    session_id: &str,
+    remote_path: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<u64>, SshError> {
+    reject_nul(remote_path, "remotePath")?;
+    match crate::ssh::sftp_transfer::open_sftp_cancellable(
+        mgr,
+        session_id,
+        Some(cancel.as_ref()),
+    )
+    .await
+    {
+        Ok(sftp) => {
+            let attrs = sftp.metadata(remote_path).await.map_err(|e| {
+                SshError::Sftp(format!("cannot access remote path '{remote_path}': {e}"))
+            })?;
+            match classify_sftp_attrs(&attrs) {
+                SftpFileKind::Dir => {
+                    return Err(SshError::Sftp(format!(
+                        "remote path is a directory, not a file: {remote_path}"
+                    )));
+                }
+                SftpFileKind::Other => {
+                    return Err(SshError::Sftp(format!(
+                        "remote path is not a regular file: {remote_path}"
+                    )));
+                }
+                SftpFileKind::Regular | SftpFileKind::Symlink | SftpFileKind::Unknown => {}
+            }
+            Ok(attrs.size)
+        }
+        Err(SshError::NotFound(id)) => Err(SshError::NotFound(id)),
+        Err(SshError::Cancelled) => Err(SshError::Cancelled),
+        Err(_) => {
+            let esc = shell_escape(remote_path);
+            // POSIX `test -f <esc> && test -r <esc>`（不加 `--`：POSIX `test` 不支持 `--`）。
+            let check_cmd = format!("test -f {esc} && test -r {esc}");
+            exec_checked_with_cancel(mgr, session_id, &check_cmd, cancel)
+                .await
+                .map_err(|_| {
+                    SshError::Sftp(format!(
+                        "remote file does not exist or is not readable: {remote_path}"
+                    ))
+                })?;
+            let stat_cmd = format!("stat -c%s {esc} 2>/dev/null || stat -f%z {esc} 2>/dev/null");
+            let size_out = exec_cancellable(mgr, session_id, &stat_cmd, Some(cancel.as_ref()))
+                .await
+                .unwrap_or_default();
+            Ok(size_out.trim().parse::<u64>().ok())
+        }
+    }
+}
+
+/// 下载分发（支持 `size_hint: Option<u64>` 与 POSIX `base64 < <esc>` 全平台回退）。
 #[allow(clippy::too_many_arguments)]
 async fn download_once(
     mgr: &SessionManager,
     sink: &Arc<dyn EventSink>,
     session_id: &str,
     remote_path: &str,
-    local_path: &str,
-    total_bytes: u64,
+    local_part_path: &str,
+    size_hint: Option<u64>,
     filename: &str,
     transfer_id: &str,
     cancel: Arc<AtomicBool>,
-) -> Result<bool, SshError> {
+) -> Result<DownloadOutcome, SshError> {
+    let progress_total = size_hint.unwrap_or(0);
     match crate::ssh::sftp_transfer::open_sftp_cancellable(
         mgr,
         session_id,
@@ -534,19 +1022,20 @@ async fn download_once(
     .await
     {
         Ok(sftp) => {
-            let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
-            crate::ssh::sftp_transfer::download_dispatch(
+            let on_progress = progress_sink_emitter(sink, transfer_id, filename, progress_total);
+            crate::ssh::sftp_transfer::download_dispatch_with_outcome(
                 Arc::new(sftp),
                 remote_path,
-                local_path,
-                total_bytes,
+                local_part_path,
+                size_hint,
                 cancel,
                 on_progress,
             )
             .await
         }
         Err(_) => {
-            let cmd = format!("base64 {}", shell_escape(remote_path));
+            // 全平台 POSIX 重定向 `base64 < <esc>`：无选项注入且兼容 Linux/macOS/BusyBox。
+            let cmd = format!("base64 < {}", shell_escape(remote_path));
             let channel = open_exec_channel_cancellable(
                 mgr,
                 session_id,
@@ -554,8 +1043,8 @@ async fn download_once(
                 Some(cancel.as_ref()),
             )
             .await?;
-            let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
-            download_stream(channel, local_path, cancel, on_progress).await
+            let on_progress = progress_sink_emitter(sink, transfer_id, filename, progress_total);
+            download_stream_with_outcome(channel, local_part_path, cancel, on_progress).await
         }
     }
 }
@@ -612,8 +1101,8 @@ async fn mirror_cancel(source: Arc<AtomicBool>, target: Arc<AtomicBool>) {
     target.store(true, Ordering::Relaxed);
 }
 
-/// 一次物理传输失败时从头安全重试；没有总时长上限。SFTP 自身的单请求超时仅作为
-/// “本次物理通道已卡住”的检测器，不再成为整次文件传输的终止条件。
+/// 一次物理传输失败时复用同一 `tmp_path` 重试；没有总时长上限。
+/// 返回 `Ok((cancelled, atomic))`。
 #[allow(clippy::too_many_arguments)]
 async fn upload_dispatch_or_fallback(
     mgr: &SessionManager,
@@ -625,14 +1114,15 @@ async fn upload_dispatch_or_fallback(
     filename: &str,
     transfer_id: &str,
     cancel: Arc<AtomicBool>,
-) -> Result<bool, SshError> {
+) -> Result<(bool, bool), SshError> {
+    // 跨重试只生成一次临时文件名，断线重连后覆写同一临时文件，杜绝 GB 级孤儿 .tmp 残留。
+    let tmp_path = random_tmp_path(remote_path);
     let mut attempt = 0u32;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(true);
+            cleanup_remote_tmp(mgr, session_id, &tmp_path).await;
+            return Ok((true, true));
         }
-        // 分段引擎会用 cancel 停掉兄弟 task；每次尝试单独使用一个标志，避免一次
-        // transport error 永久污染用户的取消标志，从而阻断后续重试。
         let attempt_cancel = Arc::new(AtomicBool::new(false));
         let mirror = tokio::spawn(mirror_cancel(cancel.clone(), attempt_cancel.clone()));
         let result = upload_once(
@@ -641,6 +1131,7 @@ async fn upload_dispatch_or_fallback(
             session_id,
             local_path,
             remote_path,
+            &tmp_path,
             total_bytes,
             filename,
             transfer_id,
@@ -650,15 +1141,17 @@ async fn upload_dispatch_or_fallback(
         mirror.abort();
 
         if cancel.load(Ordering::Relaxed) {
-            return Ok(true);
+            cleanup_remote_tmp(mgr, session_id, &tmp_path).await;
+            return Ok((true, true));
         }
         match result {
-            Ok(false) => return Ok(false),
-            Ok(true) => {}
+            Ok((false, atomic)) => return Ok((false, atomic)),
+            Ok((true, _)) => {}
             Err(error) => {
                 let retry = retryable_transfer_error(&error)
                     || mgr.is_reconnecting_or_closed(session_id).await;
                 if !retry {
+                    cleanup_remote_tmp(mgr, session_id, &tmp_path).await;
                     return Err(error);
                 }
             }
@@ -667,8 +1160,15 @@ async fn upload_dispatch_or_fallback(
         let delay = transfer_retry_backoff(attempt);
         attempt = attempt.saturating_add(1);
         if retry_delay_or_cancel(delay, cancel.as_ref()).await {
-            return Ok(true);
+            cleanup_remote_tmp(mgr, session_id, &tmp_path).await;
+            return Ok((true, true));
         }
+    }
+}
+
+async fn cleanup_remote_tmp(mgr: &SessionManager, session_id: &str, tmp_path: &str) {
+    if let Ok(sftp) = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await {
+        let _ = sftp.remove_file(tmp_path).await;
     }
 }
 
@@ -679,15 +1179,20 @@ async fn download_dispatch_or_fallback(
     session_id: &str,
     remote_path: &str,
     local_path: &str,
-    total_bytes: u64,
+    size_hint: Option<u64>,
     filename: &str,
     transfer_id: &str,
     cancel: Arc<AtomicBool>,
-) -> Result<bool, SshError> {
+) -> Result<DownloadOutcome, SshError> {
+    let part_path = random_local_part_path(local_path);
     let mut attempt = 0u32;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(true);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Ok(DownloadOutcome {
+                cancelled: true,
+                bytes_written: 0,
+            });
         }
         let attempt_cancel = Arc::new(AtomicBool::new(false));
         let mirror = tokio::spawn(mirror_cancel(cancel.clone(), attempt_cancel.clone()));
@@ -696,8 +1201,8 @@ async fn download_dispatch_or_fallback(
             sink,
             session_id,
             remote_path,
-            local_path,
-            total_bytes,
+            &part_path,
+            size_hint,
             filename,
             transfer_id,
             attempt_cancel,
@@ -706,12 +1211,24 @@ async fn download_dispatch_or_fallback(
         mirror.abort();
 
         if cancel.load(Ordering::Relaxed) {
-            return Ok(true);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Ok(DownloadOutcome {
+                cancelled: true,
+                bytes_written: 0,
+            });
         }
         match result {
-            Ok(false) => return Ok(false),
-            Ok(true) => {}
+            Ok(outcome) if !outcome.cancelled => {
+                // 本地先落同目录 .part，全部写完后原子重命名提交，失败绝不破坏已有本地文件。
+                if let Err(e) = tokio::fs::rename(&part_path, local_path).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(SshError::Io(e.to_string()));
+                }
+                return Ok(outcome);
+            }
+            Ok(_) => {}
             Err(error) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
                 let retry = retryable_transfer_error(&error)
                     || mgr.is_reconnecting_or_closed(session_id).await;
                 if !retry {
@@ -723,7 +1240,11 @@ async fn download_dispatch_or_fallback(
         let delay = transfer_retry_backoff(attempt);
         attempt = attempt.saturating_add(1);
         if retry_delay_or_cancel(delay, cancel.as_ref()).await {
-            return Ok(true);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Ok(DownloadOutcome {
+                cancelled: true,
+                bytes_written: 0,
+            });
         }
     }
 }
@@ -783,20 +1304,40 @@ pub async fn upload_blocking_cancellable(
     sink: &Arc<dyn EventSink>,
     cancel: Arc<AtomicBool>,
 ) -> Result<u64, SshError> {
+    Ok(upload_blocking_with_outcome(mgr, session_id, local_path, remote_path, sink, cancel)
+        .await?
+        .bytes_written)
+}
+
+pub async fn upload_blocking_with_outcome(
+    mgr: &SessionManager,
+    session_id: &str,
+    local_path: &str,
+    remote_path: &str,
+    sink: &Arc<dyn EventSink>,
+    cancel: Arc<AtomicBool>,
+) -> Result<UploadOutcome, SshError> {
+    reject_nul(local_path, "localPath")?;
+    reject_nul(remote_path, "remotePath")?;
+    if remote_path.trim().is_empty() || remote_path.ends_with('/') {
+        return Err(SshError::Sftp(format!(
+            "remotePath must be a file path, not a directory: '{remote_path}'"
+        )));
+    }
     let transfer_id = next_transfer_id();
     mgr.register_transfer(transfer_id.clone(), cancel.clone()).await;
     let result = async {
-        let total_bytes = tokio::fs::metadata(local_path)
+        let meta = tokio::fs::metadata(local_path)
             .await
-            .map_err(|e| SshError::Io(e.to_string()))?
-            .len();
-        if total_bytes == 0 {
-            let cmd = format!(": > {}", shell_escape(remote_path));
-            exec_cancellable(mgr, session_id, &cmd, Some(cancel.as_ref())).await?;
-            return Ok(0);
+            .map_err(|e| SshError::Io(e.to_string()))?;
+        if meta.is_dir() {
+            return Err(SshError::Io(format!(
+                "localPath is a directory, not a file: '{local_path}'"
+            )));
         }
+        let total_bytes = meta.len();
         let filename = basename(local_path);
-        let cancelled = upload_dispatch_or_fallback(
+        let (cancelled, atomic) = upload_dispatch_or_fallback(
             mgr,
             sink,
             session_id,
@@ -811,7 +1352,10 @@ pub async fn upload_blocking_cancellable(
         if cancelled {
             return Err(SshError::Cancelled);
         }
-        Ok(total_bytes)
+        Ok(UploadOutcome {
+            bytes_written: total_bytes,
+            atomic,
+        })
     }
     .await;
     mgr.unregister_transfer(&transfer_id).await;
@@ -838,38 +1382,30 @@ pub async fn download_blocking_cancellable(
     sink: &Arc<dyn EventSink>,
     cancel: Arc<AtomicBool>,
 ) -> Result<u64, SshError> {
+    reject_nul(remote_path, "remotePath")?;
+    reject_nul(local_path, "localPath")?;
     let transfer_id = next_transfer_id();
     mgr.register_transfer(transfer_id.clone(), cancel.clone()).await;
     let result = async {
-        let stat_cmd = format!(
-            "stat -c%s {p} 2>/dev/null || stat -f%z {p} 2>/dev/null",
-            p = shell_escape(remote_path)
-        );
-        let size_out = exec_cancellable(mgr, session_id, &stat_cmd, Some(cancel.as_ref())).await?;
-        let total_bytes: u64 = size_out.trim().parse().unwrap_or(0);
-        if total_bytes == 0 {
-            tokio::fs::write(local_path, b"")
-                .await
-                .map_err(|e| SshError::Io(e.to_string()))?;
-            return Ok(0);
-        }
+        let size_hint =
+            probe_remote_download_target(mgr, session_id, remote_path, &cancel).await?;
         let filename = basename(remote_path);
-        let cancelled = download_dispatch_or_fallback(
+        let outcome = download_dispatch_or_fallback(
             mgr,
             sink,
             session_id,
             remote_path,
             local_path,
-            total_bytes,
+            size_hint,
             &filename,
             &transfer_id,
             cancel.clone(),
         )
         .await?;
-        if cancelled {
+        if outcome.cancelled {
             return Err(SshError::Cancelled);
         }
-        Ok(total_bytes)
+        Ok(outcome.bytes_written)
     }
     .await;
     mgr.unregister_transfer(&transfer_id).await;
@@ -957,14 +1493,6 @@ pub async fn sftp_upload<R: tauri::Runtime>(
 
     let id = next_transfer_id();
 
-    // 空文件：truncate 即可。
-    if total_bytes == 0 {
-        let cmd = format!(": > {}", shell_escape(&remote_path));
-        exec(&mgr, &session_id, &cmd).await?;
-        let _ = app.emit(&format!("transfer-complete-{}", id), ());
-        return Ok(id);
-    }
-
     spawn_sftp_upload(
         app,
         Arc::clone(mgr.inner()),
@@ -1007,7 +1535,8 @@ async fn spawn_sftp_upload<R: tauri::Runtime>(
             &id,
             cancel,
         )
-        .await;
+        .await
+        .map(|(cancelled, _atomic)| cancelled);
         mgr.unregister_transfer(&id).await;
         dispatch_outcome(&app, &id, result);
     });
@@ -1022,26 +1551,13 @@ pub async fn sftp_download<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     mgr: tauri::State<'_, std::sync::Arc<SessionManager>>,
 ) -> Result<String, SshError> {
+    reject_nul(&remote_path, "remotePath")?;
+    reject_nul(&local_path, "localPath")?;
     let filename = basename(&remote_path);
-
-    // 先取大小（用于进度百分比）。
-    let stat_cmd = format!(
-        "stat -c%s {p} 2>/dev/null || stat -f%z {p} 2>/dev/null",
-        p = shell_escape(&remote_path)
-    );
-    let size_out = exec(&mgr, &session_id, &stat_cmd).await?;
-    let total_bytes: u64 = size_out.trim().parse().unwrap_or(0);
-
     let id = next_transfer_id();
-
-    // 空文件：直接写空。
-    if total_bytes == 0 {
-        tokio::fs::write(&local_path, b"")
-            .await
-            .map_err(|e| SshError::Io(e.to_string()))?;
-        let _ = app.emit(&format!("transfer-complete-{}", id), ());
-        return Ok(id);
-    }
+    let probe_cancel = Arc::new(AtomicBool::new(false));
+    let size_hint =
+        probe_remote_download_target(&mgr, &session_id, &remote_path, &probe_cancel).await?;
 
     spawn_sftp_download(
         app,
@@ -1050,7 +1566,7 @@ pub async fn sftp_download<R: tauri::Runtime>(
         session_id,
         remote_path,
         local_path,
-        total_bytes,
+        size_hint,
         filename,
     )
     .await;
@@ -1065,7 +1581,7 @@ async fn spawn_sftp_download<R: tauri::Runtime>(
     session_id: String,
     remote_path: String,
     local_path: String,
-    total_bytes: u64,
+    size_hint: Option<u64>,
     filename: String,
 ) {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1080,12 +1596,13 @@ async fn spawn_sftp_download<R: tauri::Runtime>(
             &session_id,
             &remote_path,
             &local_path,
-            total_bytes,
+            size_hint,
             &filename,
             &id,
             cancel,
         )
-        .await;
+        .await
+        .map(|o| o.cancelled);
         mgr.unregister_transfer(&id).await;
         dispatch_outcome(&app, &id, result);
     });
@@ -1131,9 +1648,10 @@ pub async fn sftp_mkdir_core(
     session_id: &str,
     path: &str,
 ) -> Result<(), SshError> {
+    reject_nul(path, "path")?;
     // `--` stops a path beginning with `-` from being parsed as an option (shell_escape blocks
     // shell injection but not option injection).
-    exec(
+    exec_checked(
         mgr,
         session_id,
         &format!("mkdir -p -- {}", shell_escape(path)),
@@ -1188,7 +1706,9 @@ pub async fn sftp_rename_core(
     from: &str,
     to: &str,
 ) -> Result<(), SshError> {
-    exec(
+    reject_nul(from, "from")?;
+    reject_nul(to, "to")?;
+    exec_checked(
         mgr,
         session_id,
         &format!("mv -- {} {}", shell_escape(from), shell_escape(to)),
@@ -1214,10 +1734,11 @@ pub async fn sftp_delete_core(
     session_id: &str,
     path: &str,
 ) -> Result<(), SshError> {
+    reject_nul(path, "path")?;
     if is_dangerous_delete_path(path) {
         return Err(SshError::Io(format!("拒绝删除危险路径: {path}")));
     }
-    exec(
+    exec_checked(
         mgr,
         session_id,
         &format!("rm -rf -- {}", shell_escape(path)),
@@ -1241,7 +1762,8 @@ pub async fn sftp_touch_core(
     session_id: &str,
     path: &str,
 ) -> Result<(), SshError> {
-    exec(mgr, session_id, &format!("touch -- {}", shell_escape(path))).await?;
+    reject_nul(path, "path")?;
+    exec_checked(mgr, session_id, &format!("touch -- {}", shell_escape(path))).await?;
     Ok(())
 }
 
@@ -1353,60 +1875,155 @@ pub async fn sftp_write_file_core(
     base_modified: Option<i64>,
     mode: Option<u32>,
 ) -> Result<i64, SshError> {
+    sftp_write_file_strict(mgr, &session_id, &path, &content, base_modified, None, mode).await
+}
+
+/// 带完整安全护栏的原子远端写（供 UI 与 MCP `write_remote_file`/`edit_remote_file` 共用）：
+/// - 拒 `\0`、尾部 `/`、目录与特殊文件；软链先 `canonicalize` 解析真实目标（保活软链，拒悬空软链）；
+/// - 传入 `base_modified` 但目标不存在时严格返回 `SshError::Conflict`；支持附加 `base_size` 联合防秒级 mtime 碰撞；
+/// - 临时文件随机命名，一步以 `0600` 创建并写入，再按显式 `mode` 或继承原权限 `0o777` 还原权限后 `exec_checked("mv -f -- ...")` 原子替换。
+pub async fn sftp_write_file_strict(
+    mgr: &SessionManager,
+    session_id: &str,
+    path: &str,
+    content: &str,
+    base_modified: Option<i64>,
+    base_size: Option<u64>,
+    mode: Option<u32>,
+) -> Result<i64, SshError> {
     use russh_sftp::protocol::OpenFlags;
     use tokio::io::AsyncWriteExt;
 
-    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, &session_id).await?;
+    reject_nul(path, "path")?;
+    if path.trim().is_empty() || path.ends_with('/') {
+        return Err(SshError::Sftp(format!(
+            "path must be a file path, not a directory: '{path}'"
+        )));
+    }
 
-    // 1. 冲突检测。
-    if let Some(base) = base_modified {
-        if let Ok(attrs) = sftp.metadata(path.as_str()).await {
-            if let Some(cur) = attrs.mtime.map(|m| m as i64) {
-                if cur != base {
-                    return Err(SshError::Conflict);
+    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
+
+    // 1. 探测目标类型、软链解析、冲突校验与原权限继承。
+    let mut target_path = path.to_string();
+    let mut inherited_mode: Option<u32> = None;
+    match sftp.symlink_metadata(path).await {
+        Ok(attrs) => {
+            let kind = classify_sftp_attrs(&attrs);
+            match kind {
+                SftpFileKind::Dir => {
+                    return Err(SshError::Sftp(format!("remote path is a directory: {path}")));
                 }
+                SftpFileKind::Other => {
+                    return Err(SshError::Sftp(format!(
+                        "remote path is a special file and cannot be overwritten: {path}"
+                    )));
+                }
+                SftpFileKind::Symlink => {
+                    // 解析软链真实目标（拒悬空软链），在真实目标同目录做原子替换，不销毁软链本身。
+                    target_path = sftp.canonicalize(path).await.map_err(|e| {
+                        SshError::Sftp(format!("cannot resolve symlink '{path}': {e}"))
+                    })?;
+                    let real_attrs = sftp.metadata(target_path.as_str()).await.map_err(|e| {
+                        SshError::Sftp(format!("dangling or unreadable symlink target '{path}': {e}"))
+                    })?;
+                    if matches!(
+                        classify_sftp_attrs(&real_attrs),
+                        SftpFileKind::Dir | SftpFileKind::Other
+                    ) {
+                        return Err(SshError::Sftp(format!(
+                            "symlink target is not a regular file: {path}"
+                        )));
+                    }
+                    if let Some(base) = base_modified {
+                        if real_attrs.mtime.map(|m| m as i64) != Some(base) {
+                            return Err(SshError::Conflict);
+                        }
+                    }
+                    if let Some(sz) = base_size {
+                        if real_attrs.size != Some(sz) {
+                            return Err(SshError::Conflict);
+                        }
+                    }
+                    inherited_mode = real_attrs.permissions.map(|p| p & 0o777);
+                }
+                SftpFileKind::Regular | SftpFileKind::Unknown => {
+                    if let Some(base) = base_modified {
+                        if attrs.mtime.map(|m| m as i64) != Some(base) {
+                            return Err(SshError::Conflict);
+                        }
+                    }
+                    if let Some(sz) = base_size {
+                        if attrs.size != Some(sz) {
+                            return Err(SshError::Conflict);
+                        }
+                    }
+                    inherited_mode = attrs.permissions.map(|p| p & 0o777);
+                }
+            }
+        }
+        Err(_) => {
+            // 传入 expectedMtime 但目标文件已被删除 → 严格报冲突而非静默新建。
+            if base_modified.is_some() || base_size.is_some() {
+                return Err(SshError::Conflict);
             }
         }
     }
 
-    // 2. 写临时文件（SFTP 子系统）。
-    let tmp = format!("{}.catio.tmp", path);
-    {
+    // 2. 一步以 0600 创建并写入随机临时文件（防止敏感文件在落盘瞬间世界可读）。
+    let tmp = random_tmp_path(&target_path);
+    let write_res: Result<(), SshError> = async {
         let mut f = sftp
-            .open_with_flags(
+            .open_with_flags_and_attributes(
                 tmp.as_str(),
-                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                empty_attrs_with_mode(0o600),
             )
             .await
             .map_err(|e| SshError::Sftp(e.to_string()))?;
+        let _ = f.set_metadata(empty_attrs_with_mode(0o600)).await;
         f.write_all(content.as_bytes())
             .await
             .map_err(|e| SshError::Sftp(e.to_string()))?;
         f.shutdown()
             .await
             .map_err(|e| SshError::Sftp(e.to_string()))?;
+        Ok(())
     }
-
-    // 3. 还原原权限位。
-    if let Some(m) = mode {
-        let _ = exec(
-            mgr,
-            &session_id,
-            &format!("chmod {:o} -- {}", m & 0o7777, shell_escape(&tmp)),
-        )
-        .await;
-    }
-
-    // 4. 原子替换目标；失败则清理临时文件并上报。
-    let mv = format!("mv -f -- {} {}", shell_escape(&tmp), shell_escape(&path));
-    if let Err(e) = exec(mgr, &session_id, &mv).await {
+    .await;
+    if let Err(e) = write_res {
         let _ = sftp.remove_file(tmp.as_str()).await;
         return Err(e);
     }
 
+    // 3. 设目标权限位（显式 mode 优先，否则继承原文件 mode & 0o777）。
+    let effective_mode = mode.map(|m| m & 0o777).or(inherited_mode);
+    if let Some(m) = effective_mode {
+        if sftp.set_metadata(tmp.as_str(), empty_attrs_with_mode(m)).await.is_err() {
+            let _ = exec_checked(
+                mgr,
+                session_id,
+                &format!("chmod {:o} -- {}", m, shell_escape(&tmp)),
+            )
+            .await;
+        }
+    }
+
+    // 4. 原子替换目标（strict exec_checked：mv 失败绝不假成功）；失败必清理临时文件。
+    let mv = format!("mv -f -- {} {}", shell_escape(&tmp), shell_escape(&target_path));
+    if let Err(e) = exec_checked(mgr, session_id, &mv).await {
+        // 目标尚不存在时允许回退纯 SFTP rename（兼容 SFTP-only 新建文件）。
+        if inherited_mode.is_none() && sftp.rename(tmp.as_str(), target_path.as_str()).await.is_ok()
+        {
+            // ok
+        } else {
+            let _ = sftp.remove_file(tmp.as_str()).await;
+            return Err(e);
+        }
+    }
+
     // 5. 返回新 mtime。
     let attrs = sftp
-        .metadata(path.as_str())
+        .metadata(target_path.as_str())
         .await
         .map_err(|e| SshError::Sftp(e.to_string()))?;
     Ok(attrs.mtime.map(|m| m as i64).unwrap_or(0))
@@ -1469,7 +2086,7 @@ pub async fn write_remote_bytes(
         return Err(SshError::Io("文件超出上传上限(512 MiB)".into()));
     }
     let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
-    let tmp = format!("{path}.catio.upload.tmp");
+    let tmp = random_tmp_path(path);
     {
         let mut f = sftp
             .open_with_flags(
@@ -1487,7 +2104,7 @@ pub async fn write_remote_bytes(
             .map_err(|e| SshError::Sftp(e.to_string()))?;
     }
     let mv = format!("mv -f -- {} {}", shell_escape(&tmp), shell_escape(path));
-    if let Err(e) = exec(mgr, session_id, &mv).await {
+    if let Err(e) = exec_checked(mgr, session_id, &mv).await {
         let _ = sftp.remove_file(tmp.as_str()).await;
         return Err(e);
     }
@@ -1512,7 +2129,7 @@ where
     use russh_sftp::protocol::OpenFlags;
     use tokio::io::AsyncWriteExt;
     let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
-    let tmp = format!("{path}.catio.upload.tmp");
+    let tmp = random_tmp_path(path);
     // Stream into the temp file inside an inner scope so the file handle `f` is dropped (closed)
     // before any cleanup remove_file — several SFTP servers refuse to delete a still-open file, and
     // this way EVERY error path (write / stream / shutdown / cap-exceeded) cleans up uniformly.
@@ -1551,7 +2168,7 @@ where
         }
     };
     let mv = format!("mv -f -- {} {}", shell_escape(&tmp), shell_escape(path));
-    if let Err(e) = exec(mgr, session_id, &mv).await {
+    if let Err(e) = exec_checked(mgr, session_id, &mv).await {
         let _ = sftp.remove_file(tmp.as_str()).await;
         return Err(e);
     }
@@ -1724,7 +2341,7 @@ mod tests {
             "missing-sess".into(),
             "/etc/ssl/server.key".into(),
             dl_dest.to_string_lossy().into_owned(),
-            1024,
+            Some(1024),
             "server.key".into(),
         )
         .await;
