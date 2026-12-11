@@ -269,17 +269,53 @@ pub fn origin_allowed(origin: Option<&str>) -> bool {
         return true;
     }
     let rest = match o.split_once("://") {
-        Some(("http", r)) | Some(("https", r)) => r,
+        Some((scheme, r))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            r
+        }
         // 含 file://、null、以及任何非 http(s) 源。
         _ => return false,
     };
-    // 去掉端口后比对主机；IPv6 字面量形如 [::1]:8765。
-    let host = match rest.rsplit_once(':') {
-        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => h,
-        _ => rest,
+    // 严格校验 Origin 仅含 authority（无 path/userinfo/query/fragment/空白），阻断
+    // `http://127.0.0.1@evil.com` 或 `http://localhost/foo` 形式。
+    if rest.is_empty()
+        || rest.bytes().any(|b| matches!(b, b'/' | b'@' | b'?' | b'#' | b'\\') || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+
+    if rest == "::1" {
+        return true;
+    }
+    if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((bracketed_host, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return bracketed_host == "::1";
+    }
+
+    let host = if let Some((h, port)) = rest.rsplit_once(':') {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        rest
     };
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
-        || host.starts_with("127.")
+
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// 请求体是 JSON-RPC *通知*（无 `id`）吗？通知按 spec 回 `202 Accepted` 且无 body。
@@ -357,11 +393,27 @@ mod tests {
         // 这是本函数存在的理由：用户浏览器里的恶意页面不得驱动本机 MCP。
         assert!(!origin_allowed(Some("http://evil.example.com")));
         assert!(!origin_allowed(Some("https://evil.example.com:443")));
-        // 前缀欺骗：主机名以 localhost 开头但并非 localhost。
+        // 前缀欺骗：主机名以 localhost 或 127. 开头但并非 loopback。
         assert!(!origin_allowed(Some("http://localhost.evil.com")));
+        assert!(!origin_allowed(Some("http://127.evil.com")));
+        assert!(!origin_allowed(Some("http://127.0.0.1.evil.com")));
+        // userinfo / path / 非法端口绕过。
+        assert!(!origin_allowed(Some("http://127.0.0.1@evil.com")));
+        assert!(!origin_allowed(Some("http://127.0.0.1/path")));
+        assert!(!origin_allowed(Some("http://127.0.0.1:99999")));
+        assert!(!origin_allowed(Some("http://[::1]:99999")));
+        assert!(!origin_allowed(Some("http://[::1]:")));
+        assert!(!origin_allowed(Some("http://::1:8765")));
+        assert!(!origin_allowed(Some("http://127.0.0.1:8765 extra")));
         // 不透明源。
         assert!(!origin_allowed(Some("null")));
         assert!(!origin_allowed(Some("file://")));
+    }
+
+    #[test]
+    fn loopback_origin_case_insensitive_host_and_scheme() {
+        assert!(origin_allowed(Some("HTTP://LOCALHOST:8765")));
+        assert!(origin_allowed(Some("https://[::1]")));
     }
 
     // ── JSON-RPC 形态 ─────────────────────────────────────────────────────

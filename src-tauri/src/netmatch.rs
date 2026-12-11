@@ -42,17 +42,100 @@ impl WhitelistRule {
     }
 }
 
-/// 127.0.0.1 and ::1 are always allowed; otherwise the IPv4 must match a rule.
-/// Non-loopback IPv6 has no rules => denied. Unparseable client_ip => denied.
+/// 127.0.0.1 and ::1 are always allowed; IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are
+/// unwrapped to IPv4 and checked against loopback + IPv4 rules. Non-loopback native IPv6 has no
+/// rules => denied. Unparseable client_ip => denied.
 pub fn ip_allowed(client_ip: &str, rules: &[WhitelistRule]) -> bool {
     match client_ip.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => {
-            if v4.is_loopback() {
-                return true; // 127.0.0.0/8
+        Ok(IpAddr::V4(v4)) => v4.is_loopback() || rules.iter().any(|r| r.matches(v4)),
+        Ok(IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || rules.iter().any(|r| r.matches(v4))
+            } else {
+                v6.is_loopback()
             }
-            rules.iter().any(|r| r.matches(v4))
         }
-        Ok(IpAddr::V6(v6)) => v6.is_loopback(), // ::1 only
         Err(_) => false,
+    }
+}
+
+/// Strictly parse a comma-separated IPv4/CIDR allowlist. Any non-empty invalid entry causes an
+/// error (fail-closed) rather than being silently dropped into an empty allow-all list.
+pub fn parse_allowlist_strict(raw: &str) -> Result<Vec<WhitelistRule>, String> {
+    let mut rules = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match WhitelistRule::parse(item) {
+            Some(rule) => rules.push(rule),
+            None => {
+                return Err(format!(
+                    "invalid IP/CIDR entry in CATIO_MCP_IP_ALLOWLIST: '{item}'"
+                ));
+            }
+        }
+    }
+    Ok(rules)
+}
+
+/// Whether a direct TCP peer IP is a trusted local/private reverse proxy (so `X-Forwarded-For`
+/// may be consulted when `CATIO_TRUST_PROXY=1`). IPv4-mapped IPv6 is unwrapped first.
+pub fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_trusted_proxy_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                is_trusted_proxy_v4(v4)
+            } else {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                    || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+            }
+        }
+    }
+}
+
+fn is_trusted_proxy_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_allowed_unwraps_ipv4_mapped_ipv6() {
+        let rules = vec![WhitelistRule::parse("10.0.0.0/8").unwrap()];
+        assert!(ip_allowed("::ffff:127.0.0.1", &[]));
+        assert!(ip_allowed("::ffff:10.2.3.4", &rules));
+        assert!(!ip_allowed("::ffff:203.0.113.9", &rules));
+        assert!(ip_allowed("::1", &[]));
+        assert!(!ip_allowed("2001:db8::1", &rules));
+    }
+
+    #[test]
+    fn parse_allowlist_strict_fails_closed_on_invalid_entries() {
+        assert!(parse_allowlist_strict("").unwrap().is_empty());
+        assert_eq!(parse_allowlist_strict("10.0.0.0/8, 192.168.1.5").unwrap().len(), 2);
+        let err = parse_allowlist_strict("10.0.0.0/8, not-an-ip").err().unwrap();
+        assert!(err.contains("not-an-ip"), "{err}");
+        assert!(parse_allowlist_strict("10.0.0.0/33").is_err());
+    }
+
+    #[test]
+    fn trusted_proxy_peer_accepts_loopback_private_and_mapped_rejects_public() {
+        assert!(is_trusted_proxy_peer("127.0.0.1".parse().unwrap()));
+        assert!(is_trusted_proxy_peer("10.0.0.2".parse().unwrap()));
+        assert!(is_trusted_proxy_peer("172.16.0.1".parse().unwrap()));
+        assert!(is_trusted_proxy_peer("192.168.1.1".parse().unwrap()));
+        assert!(is_trusted_proxy_peer("::1".parse().unwrap()));
+        assert!(is_trusted_proxy_peer("::ffff:10.1.2.3".parse().unwrap()));
+        assert!(is_trusted_proxy_peer("fd00::1".parse().unwrap()));
+        assert!(!is_trusted_proxy_peer("203.0.113.5".parse().unwrap()));
+        assert!(!is_trusted_proxy_peer("::ffff:203.0.113.5".parse().unwrap()));
+        assert!(!is_trusted_proxy_peer("2001:db8::1".parse().unwrap()));
     }
 }

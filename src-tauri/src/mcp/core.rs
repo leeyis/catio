@@ -11,23 +11,46 @@
 //! Desktop's visible set = the frontend-synced registry (single user); server's = the
 //! calling user's OWNED resources.
 
-use std::sync::atomic::AtomicBool;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::db::{DatabaseType, DbError};
 use crate::db::driver::Driver;
 use crate::db::manager::ConnManager;
 use crate::db::table_import::{ImportColumnMapping, ImportSqlBatch, ParsedImportFile};
 use crate::events::EventSink;
-use crate::ssh::manager::SessionManager;
+use crate::ssh::exec::{
+    build_shell_command, run_structured_on_manager, ExecOptions, ExecTermStatus,
+    DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES, MIN_MAX_OUTPUT_BYTES, STDIN_MAX_BYTES,
+};
+use crate::ssh::manager::{SessionHealth, SessionManager};
 
 const INSERT_ROWS_MAX_ROWS: usize = 50_000;
 const INSERT_ROWS_MAX_BATCH_SIZE: usize = 5_000;
 
 // ---- identity / visible-set abstraction ----
+
+/// Calling principal identity for job ownership and tenant isolation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum McpOwner {
+    Desktop,
+    User(i64),
+}
+
+/// Whether MCP tools are permitted to access local host filesystem paths (`upload_file` / `download_file`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFsPolicy {
+    /// Desktop mode: allow local filesystem paths (single-user desktop).
+    Unrestricted,
+    /// Server mode: completely disable MCP access to the server host filesystem.
+    Disabled,
+}
 
 /// A DB connection visible to the calling identity.
 pub struct ConnEntry {
@@ -54,30 +77,52 @@ pub trait McpTargets: Send + Sync {
     /// name|sessionId -> sessionId. key=None|""|"default" -> sole visible host, else
     /// Err("no active SSH host connections") / Err("multiple hosts active; specify connectionName").
     fn resolve_host(&self, key: Option<&str>) -> Result<String, String>;
+
+    fn owner(&self) -> McpOwner {
+        McpOwner::Desktop
+    }
+
+    fn local_fs_policy(&self) -> LocalFsPolicy {
+        LocalFsPolicy::Unrestricted
+    }
+
+    fn host_visible(&self, session_id: &str) -> bool {
+        self.list_hosts().iter().any(|h| h.session_id == session_id)
+    }
 }
 
 // ---- tool catalog ----
 
-/// The tool catalog advertised over `tools/list`. Identical for both heads.
+/// The full tool catalog (Desktop defaults: includes `upload_file`/`download_file`).
 pub fn tools_list() -> Value {
-    json!([
-        {
+    tools_list_for(LocalFsPolicy::Unrestricted)
+}
+
+/// The tool catalog advertised over `tools/list`, filtered by [`LocalFsPolicy`].
+/// Server mode passes [`LocalFsPolicy::Disabled`] so local-path host tools are neither
+/// advertised nor callable.
+pub fn tools_list_for(policy: LocalFsPolicy) -> Value {
+    let mut tools = vec![
+        json!({
             "name": "list_connections",
             "description": "List only the database connections currently active in Catio (name, engine, id). For SSH hosts, call list_hosts instead.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "list_schemas",
             "description": "List databases/schemas available on a connected database. Use the `connection` arg (call list_connections first to get a valid name/id).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": { "connection": { "type": "string", "description": "Connection name or id" } },
                 "required": ["connection"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_tables",
             "description": "List tables and views in a connected database. Use the `connection` arg (call list_connections first); optionally pass a `schema` (defaults to the first).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -86,10 +131,11 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["connection"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_ddl",
             "description": "Get the DDL / structure of a table or view (columns, types, keys, indexes, foreign keys; or the view source). Use the `connection` arg (call list_connections first). SQL engines only; not supported on MongoDB / Redis / Elasticsearch.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -99,10 +145,11 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["connection", "table"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "query_sql",
             "description": "Execute a read query (SELECT/SHOW/…) and return rows. Use the `connection` arg (call list_connections first). `maxRows` defaults to 200. SQL engines only; not supported on MongoDB / Redis / Elasticsearch.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -112,10 +159,11 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["connection", "sql"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "insert_sql",
             "description": "Execute an INSERT statement. Returns rows affected. Use the `connection` arg (call list_connections first). SQL engines only; not supported on MongoDB / Redis / Elasticsearch.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -124,10 +172,11 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["connection", "sql"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "insert_rows",
             "description": "Bulk insert structured rows into one table. Catio generates dialect-correct multi-value INSERT statements and executes them in batches. Use this instead of many single-row insert_sql calls. SQL engines only; not supported on MongoDB / Redis / Elasticsearch.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -151,10 +200,11 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["connection", "table", "columns", "rows"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "update_sql",
             "description": "Execute an UPDATE statement. Returns rows affected. Use the `connection` arg (call list_connections first). SQL engines only; not supported on MongoDB / Redis / Elasticsearch.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -163,10 +213,11 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["connection", "sql"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "delete_sql",
             "description": "Execute a DELETE statement. Returns rows affected. Use the `connection` arg (call list_connections first). SQL engines only; not supported on MongoDB / Redis / Elasticsearch.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -175,29 +226,42 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["connection", "sql"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_hosts",
-            "description": "List the SSH host connections currently active in Catio (name, host, session id). Call again before a host operation to see connections opened or closed since the previous call.",
+            "description": "List the SSH host connections currently active in Catio (name, host, session id, status, activeJobs). Call again before a host operation to see connections opened or closed since the previous call.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "execute_command",
-            "description": "Execute a command on a connected SSH host and return the output. Use the `connectionName` arg (call list_hosts first; defaults to the only active host).",
+            "description": "Execute a command on a connected SSH host and return structured JSON output (status, exitCode, stdout, stderr, durationMs). Use the `connectionName` arg (call list_hosts first; defaults to the only active host).",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "cmdString": { "type": "string", "description": "Command to execute" },
-                    "directory": { "type": "string", "description": "Working directory for command execution" },
+                    "directory": { "type": "string", "description": "Working directory for command execution (optional; supports ~ expansion on POSIX)" },
                     "connectionName": { "type": "string", "description": "SSH connection name (optional; defaults to the only active host)" },
-                    "timeout": { "type": "number", "description": "Positive command timeout in milliseconds (optional; no timeout by default)" }
+                    "timeout": { "type": "number", "description": "Positive command timeout in milliseconds (optional; no timeout by default)" },
+                    "stdin": { "type": "string", "description": "Optional UTF-8 input piped to command stdin (max 1 MiB)" },
+                    "env": {
+                        "type": "object",
+                        "description": "Optional POSIX environment variables (max 64 entries, 64 KiB total)",
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "maxBytes": { "type": "number", "description": "Maximum bytes retained per stream (default 65536, range 512..=262144)" }
                 },
                 "required": ["cmdString"]
             }
-        },
-        {
+        }),
+    ];
+
+    if policy == LocalFsPolicy::Unrestricted {
+        tools.push(json!({
             "name": "upload_file",
-            "description": "Upload a local file to a connected SSH host. Use the `connectionName` arg (call list_hosts first).",
+            "description": "Upload a local file to a connected SSH host (atomic temp+rename when supported). Use the `connectionName` arg (call list_hosts first).",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -207,10 +271,11 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["localPath", "remotePath"]
             }
-        },
-        {
+        }));
+        tools.push(json!({
             "name": "download_file",
-            "description": "Download a file from a connected SSH host. Use the `connectionName` arg (call list_hosts first).",
+            "description": "Download a file from a connected SSH host safely to a local path. Use the `connectionName` arg (call list_hosts first).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -220,8 +285,10 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["remotePath", "localPath"]
             }
-        }
-    ])
+        }));
+    }
+
+    Value::Array(tools)
 }
 
 /// Run one tool by name. Parameterized over the visible set ([`McpTargets`]), the live
@@ -260,7 +327,7 @@ pub async fn call_tool_cancellable(
         "update_sql" => tool_write_sql(targets, conns, args, "UPDATE").await,
         "delete_sql" => tool_write_sql(targets, conns, args, "DELETE").await,
         // ---- host ----
-        "list_hosts" => Ok(tool_list_hosts(targets)),
+        "list_hosts" => Ok(tool_list_hosts(targets, sessions)),
         "execute_command" => tool_execute_command(targets, sessions, args, cancel).await,
         "upload_file" => tool_upload_file(targets, sessions, progress, args, cancel).await,
         "download_file" => tool_download_file(targets, sessions, progress, args, cancel).await,
@@ -577,70 +644,292 @@ async fn tool_insert_rows(targets: &dyn McpTargets, conns: &ConnManager, args: &
 
 // ---- host tools ----
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
-// Renders from targets.list_hosts() (the caller's visible set). No SSH call.
-fn tool_list_hosts(targets: &dyn McpTargets) -> String {
-    let arr: Vec<Value> = targets
+/// 命令执行统一结构化 JSON 信封（定型 struct 保证 `status` 恒居首位，避免无 `preserve_order`
+/// 时 serde_json 字母排序把 `stdout` 排在前面）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommandExecEnvelope {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_required: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_signal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub killed_confirmed: Option<bool>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stdout: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stderr: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub stdout_truncated: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub stderr_truncated: bool,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostListItem {
+    name: String,
+    host: String,
+    session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+    status: &'static str,
+    active_jobs: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadToolResult {
+    remote_path: String,
+    bytes: u64,
+    atomic: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadToolResult {
+    remote_path: String,
+    local_path: String,
+    bytes: u64,
+}
+
+/// Renders from targets.list_hosts() enriched with lock-free O(1) health snapshots.
+/// Never calls `sessions.get()` and never locks `Mutex<Session>`.
+fn tool_list_hosts(targets: &dyn McpTargets, sessions: &SessionManager) -> String {
+    let arr: Vec<HostListItem> = targets
         .list_hosts()
-        .iter()
-        .map(|h| json!({ "name": h.name, "host": h.host, "sessionId": h.session_id }))
+        .into_iter()
+        .map(|h| {
+            let snap = sessions.session_snapshot(&h.session_id);
+            let (user, status) = match snap {
+                Some(s) => {
+                    let st = match s.health {
+                        SessionHealth::Connected => "connected",
+                        SessionHealth::Reconnecting => "reconnecting",
+                        SessionHealth::Disconnected => "disconnected",
+                    };
+                    let u = if s.user.is_empty() { None } else { Some(s.user) };
+                    (u, st)
+                }
+                None => (None, "disconnected"),
+            };
+            HostListItem {
+                name: h.name,
+                host: h.host,
+                session_id: h.session_id,
+                user,
+                status,
+                active_jobs: 0,
+            }
+        })
         .collect();
     serde_json::to_string_pretty(&json!({ "hosts": arr })).unwrap_or_default()
 }
 
-// → ssh::exec::run_on_session; optional `directory` runs as `cd <dir> && <cmd>`;
-//   `timeout` omitted means unlimited; host picked via `connectionName` (defaults to sole active host).
+pub(crate) fn parse_env_arg(args: &Value) -> Result<Option<BTreeMap<String, String>>, String> {
+    let Some(val) = args.get("env") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "'env' must be an object mapping strings to strings".to_string())?;
+    let mut map = BTreeMap::new();
+    for (k, v) in obj {
+        let s = v
+            .as_str()
+            .ok_or_else(|| format!("'env.{k}' must be a string"))?;
+        map.insert(k.clone(), s.to_string());
+    }
+    Ok(Some(map))
+}
+
+pub(crate) fn parse_max_bytes_arg(args: &Value) -> Result<usize, String> {
+    let Some(val) = args.get("maxBytes") else {
+        return Ok(DEFAULT_MAX_OUTPUT_BYTES);
+    };
+    if val.is_null() {
+        return Ok(DEFAULT_MAX_OUTPUT_BYTES);
+    }
+    let n = val
+        .as_u64()
+        .ok_or_else(|| "'maxBytes' must be a positive integer".to_string())?;
+    let n = usize::try_from(n).map_err(|_| "'maxBytes' is out of range".to_string())?;
+    if !(MIN_MAX_OUTPUT_BYTES..=HARD_MAX_OUTPUT_BYTES).contains(&n) {
+        return Err(format!(
+            "'maxBytes' must be between {MIN_MAX_OUTPUT_BYTES} and {HARD_MAX_OUTPUT_BYTES}"
+        ));
+    }
+    Ok(n)
+}
+
+pub(crate) fn parse_stdin_arg(args: &Value) -> Result<Option<Vec<u8>>, String> {
+    let Some(val) = args.get("stdin") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let s = val
+        .as_str()
+        .ok_or_else(|| "'stdin' must be a string".to_string())?;
+    if s.len() > STDIN_MAX_BYTES {
+        return Err(format!("'stdin' exceeds maximum {STDIN_MAX_BYTES} bytes"));
+    }
+    Ok(Some(s.as_bytes().to_vec()))
+}
+
+// → ssh::exec::run_structured_on_manager; safe `directory`/`env` wrapping; structured JSON envelope.
 async fn tool_execute_command(
     targets: &dyn McpTargets,
     sessions: &SessionManager,
     args: &Value,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, String> {
-    let cmd = args.get("cmdString").and_then(Value::as_str).ok_or("missing 'cmdString'")?;
+    let cmd = args
+        .get("cmdString")
+        .and_then(Value::as_str)
+        .ok_or("missing 'cmdString'")?;
     let conn = args.get("connectionName").and_then(Value::as_str);
     let directory = args.get("directory").and_then(Value::as_str);
     let timeout_ms = args.get("timeout").and_then(Value::as_u64).filter(|ms| *ms > 0);
+    let env = parse_env_arg(args)?;
+    let stdin = parse_stdin_arg(args)?;
+    let max_bytes = parse_max_bytes_arg(args)?;
+
+    let full = build_shell_command(cmd, directory, env.as_ref())?;
     let sid = targets.resolve_host(conn)?;
-    let sess = sessions
-        .get_cancellable(&sid, cancel.as_deref())
-        .await
-        .ok_or_else(|| {
-            if cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-                "operation cancelled".to_string()
-            } else {
-                format!("session not found: {sid}")
+
+    let cancel_token = CancellationToken::new();
+    let bridge_guard = cancel.map(|flag| {
+        let tok = cancel_token.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        tokio::spawn(async move {
+            while !done_bg.load(Ordering::Relaxed) {
+                if flag.load(Ordering::Relaxed) {
+                    tok.cancel();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        })?;
-    let full = match directory {
-        Some(d) if !d.is_empty() => format!("cd {} && {}", shell_quote(d), cmd),
-        _ => cmd.to_string(),
-    };
-    // run_on_session：会话锁只覆盖 channel_open_session，命令执行/收流在锁外——
-    // 长命令（sleep 420）不再把同会话的 term/sftp/tunnel/其它 exec 堵在锁上。
-    match crate::ssh::exec::run_on_session_cancellable(
-        &sess,
+        });
+        done
+    });
+
+    let started = std::time::Instant::now();
+    let res = run_structured_on_manager(
+        sessions,
+        &sid,
         &full,
-        timeout_ms.map(Duration::from_millis),
-        cancel.as_deref(),
+        ExecOptions {
+            stdin,
+            timeout: timeout_ms.map(Duration::from_millis),
+            max_bytes,
+            on_progress: None,
+        },
+        &cancel_token,
     )
-    .await
-    {
-        Ok(out) => Ok(out),
-        // 超时：把超时前的 stdout 一并回给 agent（附一行说明），比只给 "timed out" 有用。
-        Err(crate::ssh::SshError::TimedOut { partial }) => Err(if partial.is_empty() {
-            format!("command timed out after {}ms (no output before timeout)", timeout_ms.unwrap_or_default())
-        } else {
-            format!("command timed out after {}ms; partial output before timeout:\n{partial}", timeout_ms.unwrap_or_default())
-        }),
-        Err(crate::ssh::SshError::Cancelled) => Err("operation cancelled".into()),
+    .await;
+
+    if let Some(done) = bridge_guard {
+        done.store(true, Ordering::Relaxed);
+    }
+
+    match res {
+        Ok(r) => {
+            let status_str = match r.status {
+                ExecTermStatus::Completed => "completed",
+                ExecTermStatus::TimedOut => "timed_out",
+                ExecTermStatus::Cancelled => "cancelled",
+                ExecTermStatus::ExecFailed => "exec_failed",
+                ExecTermStatus::ConnectionLost => "connection_lost",
+            };
+            let hint = match (r.status, r.killed_confirmed) {
+                (ExecTermStatus::TimedOut | ExecTermStatus::Cancelled, Some(false)) => Some(
+                    "Remote sshd did not confirm process exit; remote process may still be running."
+                        .into(),
+                ),
+                _ => None,
+            };
+            let envelope = CommandExecEnvelope {
+                status: status_str,
+                job_id: None,
+                action_required: None,
+                exit_code: r.exit_code,
+                exit_signal: r.exit_signal,
+                killed_confirmed: r.killed_confirmed,
+                stdout: r.stdout,
+                stderr: r.stderr,
+                stdout_truncated: r.stdout_truncated,
+                stderr_truncated: r.stderr_truncated,
+                duration_ms: r.duration_ms,
+                error: r.error,
+                hint,
+            };
+            let json_text = serde_json::to_string(&envelope).unwrap_or_default();
+            match r.status {
+                ExecTermStatus::Completed => Ok(json_text),
+                _ => Err(json_text),
+            }
+        }
+        Err(crate::ssh::SshError::TimedOut { partial }) => {
+            let envelope = CommandExecEnvelope {
+                status: "timed_out",
+                job_id: None,
+                action_required: None,
+                exit_code: None,
+                exit_signal: None,
+                killed_confirmed: Some(false),
+                stdout: partial,
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                error: Some("timed out before command channel opened (host may be reconnecting)".into()),
+                hint: None,
+            };
+            Err(serde_json::to_string(&envelope).unwrap_or_default())
+        }
+        Err(crate::ssh::SshError::Cancelled) => {
+            let envelope = CommandExecEnvelope {
+                status: "cancelled",
+                job_id: None,
+                action_required: None,
+                exit_code: None,
+                exit_signal: None,
+                killed_confirmed: Some(true),
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                error: None,
+                hint: None,
+            };
+            Err(serde_json::to_string(&envelope).unwrap_or_default())
+        }
         Err(e) => Err(e.to_string()),
     }
 }
 
-// → ssh::sftp::upload_blocking. Host picked via `connectionName` (defaults to sole active host).
+// → ssh::sftp::upload_blocking_with_outcome. Disabled in Server mode (`LocalFsPolicy::Disabled`).
 async fn tool_upload_file(
     targets: &dyn McpTargets,
     sessions: &SessionManager,
@@ -648,11 +937,23 @@ async fn tool_upload_file(
     args: &Value,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, String> {
-    let local = args.get("localPath").and_then(Value::as_str).ok_or("missing 'localPath'")?;
-    let remote = args.get("remotePath").and_then(Value::as_str).ok_or("missing 'remotePath'")?;
+    if targets.local_fs_policy() == LocalFsPolicy::Disabled {
+        return Err(
+            "upload_file is disabled in server mode for host filesystem isolation; use write_remote_file/edit_remote_file or the web SFTP UI instead."
+                .into(),
+        );
+    }
+    let local = args
+        .get("localPath")
+        .and_then(Value::as_str)
+        .ok_or("missing 'localPath'")?;
+    let remote = args
+        .get("remotePath")
+        .and_then(Value::as_str)
+        .ok_or("missing 'remotePath'")?;
     let conn = args.get("connectionName").and_then(Value::as_str);
     let sid = targets.resolve_host(conn)?;
-    let n = crate::ssh::sftp::upload_blocking_cancellable(
+    let out = crate::ssh::sftp::upload_blocking_with_outcome(
         sessions,
         &sid,
         local,
@@ -660,12 +961,17 @@ async fn tool_upload_file(
         progress,
         cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
     )
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(format!("Uploaded {n} bytes to {remote}"))
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string(&UploadToolResult {
+        remote_path: remote.to_string(),
+        bytes: out.bytes_written,
+        atomic: out.atomic,
+    })
+    .unwrap_or_default())
 }
 
-// → ssh::sftp::download_blocking. Host picked via `connectionName` (defaults to sole active host).
+// → ssh::sftp::download_blocking_cancellable. Disabled in Server mode (`LocalFsPolicy::Disabled`).
 async fn tool_download_file(
     targets: &dyn McpTargets,
     sessions: &SessionManager,
@@ -673,8 +979,20 @@ async fn tool_download_file(
     args: &Value,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, String> {
-    let remote = args.get("remotePath").and_then(Value::as_str).ok_or("missing 'remotePath'")?;
-    let local = args.get("localPath").and_then(Value::as_str).ok_or("missing 'localPath'")?;
+    if targets.local_fs_policy() == LocalFsPolicy::Disabled {
+        return Err(
+            "download_file is disabled in server mode for host filesystem isolation; use read_remote_file or the web SFTP UI instead."
+                .into(),
+        );
+    }
+    let remote = args
+        .get("remotePath")
+        .and_then(Value::as_str)
+        .ok_or("missing 'remotePath'")?;
+    let local = args
+        .get("localPath")
+        .and_then(Value::as_str)
+        .ok_or("missing 'localPath'")?;
     let conn = args.get("connectionName").and_then(Value::as_str);
     let sid = targets.resolve_host(conn)?;
     let n = crate::ssh::sftp::download_blocking_cancellable(
@@ -685,9 +1003,14 @@ async fn tool_download_file(
         progress,
         cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
     )
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(format!("Downloaded {n} bytes to {local}"))
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string(&DownloadToolResult {
+        remote_path: remote.to_string(),
+        local_path: local.to_string(),
+        bytes: n,
+    })
+    .unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -792,5 +1115,126 @@ mod tests {
             batches[1].sql,
             r#"INSERT INTO "public"."daily prices" ("trade_day", "close""price") VALUES ('2026-07-03', 'O''Brien');"#
         );
+    }
+
+    #[test]
+    fn tools_list_for_disabled_policy_hides_local_fs_tools_and_includes_annotations() {
+        let desktop = tools_list_for(LocalFsPolicy::Unrestricted);
+        let server = tools_list_for(LocalFsPolicy::Disabled);
+        fn names(v: &Value) -> Vec<&str> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .collect()
+        }
+        let d_names = names(&desktop);
+        let s_names = names(&server);
+        assert!(d_names.contains(&"upload_file"));
+        assert!(d_names.contains(&"download_file"));
+        assert!(!s_names.contains(&"upload_file"));
+        assert!(!s_names.contains(&"download_file"));
+
+        for tool in desktop.as_array().unwrap() {
+            assert!(
+                tool.get("annotations").and_then(Value::as_object).is_some(),
+                "tool {:?} missing MCP annotations",
+                tool.get("name")
+            );
+        }
+    }
+
+    #[test]
+    fn command_exec_envelope_places_status_first_and_omits_defaults() {
+        let env = CommandExecEnvelope {
+            status: "completed",
+            job_id: None,
+            action_required: None,
+            exit_code: Some(0),
+            exit_signal: None,
+            killed_confirmed: None,
+            stdout: "hello\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 15,
+            error: None,
+            hint: None,
+        };
+        let s = serde_json::to_string(&env).unwrap();
+        assert!(s.starts_with(r#"{"status":"completed""#), "got: {s}");
+        assert!(!s.contains("stderr"));
+        assert!(!s.contains("stdoutTruncated"));
+    }
+
+    #[test]
+    fn parses_and_validates_execute_command_optional_args() {
+        assert_eq!(parse_max_bytes_arg(&json!({})).unwrap(), DEFAULT_MAX_OUTPUT_BYTES);
+        assert!(parse_max_bytes_arg(&json!({ "maxBytes": 100 })).is_err());
+        assert!(parse_max_bytes_arg(&json!({ "maxBytes": 999_999 })).is_err());
+        assert_eq!(parse_max_bytes_arg(&json!({ "maxBytes": 4096 })).unwrap(), 4096);
+
+        assert!(parse_env_arg(&json!({ "env": { "A": 123 } })).is_err());
+        assert_eq!(
+            parse_env_arg(&json!({ "env": { "FOO": "bar" } }))
+                .unwrap()
+                .unwrap()
+                .get("FOO")
+                .map(String::as_str),
+            Some("bar")
+        );
+
+        let oversized = "x".repeat(STDIN_MAX_BYTES + 1);
+        assert!(parse_stdin_arg(&json!({ "stdin": oversized })).is_err());
+    }
+
+    struct DisabledPolicyTargets;
+    impl McpTargets for DisabledPolicyTargets {
+        fn list_connections(&self) -> Vec<ConnEntry> { vec![] }
+        fn resolve_db(&self, _key: &str) -> Option<String> { None }
+        fn list_hosts(&self) -> Vec<HostEntry> { vec![] }
+        fn resolve_host(&self, _key: Option<&str>) -> Result<String, String> {
+            Ok("ssh-1".into())
+        }
+        fn local_fs_policy(&self) -> LocalFsPolicy {
+            LocalFsPolicy::Disabled
+        }
+    }
+
+    struct DummySink;
+    impl EventSink for DummySink {
+        fn emit(&self, _topic: &str, _payload: Value) {}
+    }
+
+    #[tokio::test]
+    async fn disabled_local_fs_policy_rejects_upload_and_download() {
+        let targets = DisabledPolicyTargets;
+        let conns = ConnManager::default();
+        let sessions = SessionManager::default();
+        let sink: Arc<dyn EventSink> = Arc::new(DummySink);
+
+        let up_err = call_tool(
+            &targets,
+            &conns,
+            &sessions,
+            &sink,
+            "upload_file",
+            &json!({ "localPath": "/etc/passwd", "remotePath": "/tmp/x" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(up_err.contains("disabled"), "{up_err}");
+
+        let dn_err = call_tool(
+            &targets,
+            &conns,
+            &sessions,
+            &sink,
+            "download_file",
+            &json!({ "remotePath": "/etc/hostname", "localPath": "/tmp/x" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(dn_err.contains("disabled"), "{dn_err}");
     }
 }

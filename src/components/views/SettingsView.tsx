@@ -1028,10 +1028,36 @@ export function McpLogPanel({ subscribe, showUser }: { subscribe: (cb: (e: McpLo
 
   const linkBtnStyle: React.CSSProperties = { background: 'none', border: 'none', padding: 0, color: 'var(--accent-primary)', fontSize: 10.5, fontWeight: 600, cursor: 'pointer' }
 
+  // Decode structured command tool JSON envelopes for display without mutating `row.output`,
+  // keeping ANSI colors intact and preserving `mergeMcpLogReplay` dedup keys.
+  function formatCommandLogOutput(tool: string | undefined, raw: string): { summary?: string; body: string } {
+    if (!tool || !['execute_command', 'poll_command', 'cancel_command'].includes(tool) || !raw.startsWith('{')) {
+      return { body: raw }
+    }
+    try {
+      const obj = JSON.parse(raw) as Record<string, unknown>
+      if (!obj || typeof obj !== 'object' || typeof obj.status !== 'string') return { body: raw }
+      const parts: string[] = [obj.status]
+      if (typeof obj.exitCode === 'number') parts.push(`exit=${obj.exitCode}`)
+      else if (typeof obj.exitSignal === 'string') parts.push(`signal=${obj.exitSignal}`)
+      if (typeof obj.jobId === 'string') parts.push(obj.jobId)
+      if (typeof obj.durationMs === 'number') parts.push(`${obj.durationMs}ms`)
+      else if (typeof obj.elapsedMs === 'number') parts.push(`${obj.elapsedMs}ms`)
+      const streams: string[] = []
+      if (typeof obj.stdout === 'string' && obj.stdout.length > 0) streams.push(obj.stdout)
+      if (typeof obj.stderr === 'string' && obj.stderr.length > 0) streams.push(`[stderr]\n${obj.stderr}`)
+      if (typeof obj.error === 'string' && obj.error.length > 0) streams.push(obj.error)
+      if (typeof obj.hint === 'string' && obj.hint.length > 0) streams.push(obj.hint)
+      return { summary: `[${parts.join(' · ')}]`, body: streams.join('\n') || raw }
+    } catch {
+      return { body: raw }
+    }
+  }
+
   // One truncatable args/output block with click-to-expand. Output is rendered through the ANSI
   // parser so tool colors survive (and unrenderable control sequences get stripped rather than
   // showing up as garbage). Fullscreen raises the truncation cap — there's room for it.
-  function logField(rowId: number, name: 'args' | 'output', label: string, value: string, isError?: boolean) {
+  function logField(rowId: number, name: 'args' | 'output', label: string, value: string, isError?: boolean, summary?: string) {
     const key = `${rowId}:${name}`
     const open = expanded.has(key)
     const cap = full ? FIELD_TRUNC_FULL : FIELD_TRUNC
@@ -1041,6 +1067,7 @@ export function McpLogPanel({ subscribe, showUser }: { subscribe: (cb: (e: McpLo
       <div className="col gap4" style={{ marginTop: 6 }}>
         <div className="row gap6" style={{ alignItems: 'center' }}>
           <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{label}</span>
+          {summary && <code className="mono" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>{summary}</code>}
           {long && <button onClick={() => toggleExpand(key)} style={linkBtnStyle}>{open ? t('settings.mcpLogCollapse') : t('settings.mcpLogExpand')}</button>}
         </div>
         <code
@@ -1183,7 +1210,10 @@ export function McpLogPanel({ subscribe, showUser }: { subscribe: (cb: (e: McpLo
                   </div>
                 )}
                 {argsStr && logField(row._id, 'args', t('settings.mcpLogArgs'), argsStr)}
-                {row.output !== undefined && logField(row._id, 'output', row.isError ? t('settings.mcpLogError') : t('settings.mcpLogOutput'), row.output, row.isError)}
+                {row.output !== undefined && (() => {
+                  const formatted = formatCommandLogOutput(row.tool, row.output)
+                  return logField(row._id, 'output', row.isError ? t('settings.mcpLogError') : t('settings.mcpLogOutput'), formatted.body, row.isError, formatted.summary)
+                })()}
               </div>
             )
           })

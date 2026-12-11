@@ -26,18 +26,20 @@
 
 pub mod core;
 pub mod http;
+pub mod redact;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -45,6 +47,12 @@ const PREFERRED_PORT: u16 = 8765;
 const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
 const LOG_RETENTION_DAYS: i64 = 7;
 const LIVE_LOG_HISTORY_LIMIT: usize = 200;
+const MAX_CONCURRENT_CONNS: usize = 64;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CHUNKED_WIRE_BYTES: usize = 17 * 1024 * 1024;
+const MAX_CHUNK_HEADER_LINE_BYTES: usize = 4 * 1024;
+const MAX_CHUNK_TRAILER_BYTES: usize = 16 * 1024;
 
 // ---- IP whitelist (network-layer gate, additive to the token) ----
 // The matcher itself lives in `crate::netmatch` so the server-mode MCP head shares ONE impl;
@@ -187,20 +195,154 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// chunked body 的上限，防不回终止分块的客户端把内存吃满。
+/// body 解码后字节上限（16 MiB），防超大请求把内存吃满。
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// chunked body 是否已收到终止分块（`0\r\n\r\n`，容忍带 trailer 的 `0\r\n`）。
-fn ends_chunked_body(buf: &[u8]) -> bool {
-    find_subsequence(buf, b"\r\n0\r\n").is_some() || buf.starts_with(b"0\r\n")
+/// 恒定时间 Token 比对：先对双方做 SHA-256 映射到等长 32 字节，再用无分支异或折叠比较，
+/// 既无 `ring::deprecated_constant_time` 弃用警告，也消除长度与前缀时序侧信道。
+fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
+    let a = ring::digest::digest(&ring::digest::SHA256, provided.as_bytes());
+    let b = ring::digest::digest(&ring::digest::SHA256, expected.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in a.as_ref().iter().zip(b.as_ref().iter()) {
+        diff |= std::hint::black_box(*x ^ *y);
+    }
+    std::hint::black_box(diff) == 0 && provided.len() == expected.len()
 }
 
-/// 解 `Transfer-Encoding: chunked`。容错优先：任何畸形处即停并返回已解出的部分，
-/// 让上层的 JSON 解析给出 400，而不是在这里 panic。
+#[derive(Debug, PartialEq, Eq)]
+enum ChunkedReadError {
+    TooLarge,
+    Malformed,
+}
+
+/// 按帧流式解析 HTTP `Transfer-Encoding: chunked`（严格逐块按 `<hex-size>\r\n` 精确读满
+/// `size` 字节，杜绝正文中含 `\r\n0\r\n` 被提前截断），同时限制解码体积（16 MiB）、
+/// 原始线缆体积（17 MiB）、单分块头行（4 KiB）与 trailer（16 KiB）。
+async fn read_chunked_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    initial: Vec<u8>,
+) -> Result<Vec<u8>, ChunkedReadError> {
+    let mut raw = initial;
+    let mut pos = 0usize;
+    let mut wire_seen = raw.len();
+    if wire_seen > MAX_CHUNKED_WIRE_BYTES {
+        return Err(ChunkedReadError::TooLarge);
+    }
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 4096];
+
+    async fn read_more<S: AsyncRead + Unpin>(
+        stream: &mut S,
+        raw: &mut Vec<u8>,
+        pos: &mut usize,
+        wire_seen: &mut usize,
+        tmp: &mut [u8; 4096],
+    ) -> Result<usize, ChunkedReadError> {
+        // 消费过半后压缩缓冲，防止未消费窗口无限前移。
+        if *pos > 8192 && *pos * 2 >= raw.len() {
+            raw.drain(..*pos);
+            *pos = 0;
+        }
+        let n = stream
+            .read(tmp)
+            .await
+            .map_err(|_| ChunkedReadError::Malformed)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        *wire_seen = wire_seen.saturating_add(n);
+        if *wire_seen > MAX_CHUNKED_WIRE_BYTES {
+            return Err(ChunkedReadError::TooLarge);
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        Ok(n)
+    }
+
+    loop {
+        // 1. 读一条 `<hex-size>[;ext]\r\n` 行（上限 4 KiB）。
+        let line_len = loop {
+            if let Some(nl) = find_subsequence(&raw[pos..], b"\r\n") {
+                if nl > MAX_CHUNK_HEADER_LINE_BYTES {
+                    return Err(ChunkedReadError::TooLarge);
+                }
+                break nl;
+            }
+            if raw.len().saturating_sub(pos) > MAX_CHUNK_HEADER_LINE_BYTES {
+                return Err(ChunkedReadError::TooLarge);
+            }
+            if read_more(stream, &mut raw, &mut pos, &mut wire_seen, &mut tmp).await? == 0 {
+                return Err(ChunkedReadError::Malformed);
+            }
+        };
+
+        let line = &raw[pos..pos + line_len];
+        let hex_bytes = line.split(|&b| b == b';').next().unwrap_or(line);
+        let hex_str = std::str::from_utf8(hex_bytes)
+            .map_err(|_| ChunkedReadError::Malformed)?
+            .trim();
+        if hex_str.is_empty() || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ChunkedReadError::Malformed);
+        }
+        let chunk_size =
+            usize::from_str_radix(hex_str, 16).map_err(|_| ChunkedReadError::TooLarge)?;
+        pos += line_len + 2;
+
+        // 2. 终止分块：消耗可选 trailer 直到空行 `\r\n`（总长上限 16 KiB）。
+        if chunk_size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let nl = loop {
+                    if let Some(nl) = find_subsequence(&raw[pos..], b"\r\n") {
+                        break nl;
+                    }
+                    if trailer_bytes + raw.len().saturating_sub(pos) > MAX_CHUNK_TRAILER_BYTES {
+                        return Err(ChunkedReadError::TooLarge);
+                    }
+                    if read_more(stream, &mut raw, &mut pos, &mut wire_seen, &mut tmp).await? == 0
+                    {
+                        // 允许部分简单客户端省略最后一个空行以外的 EOF，但如果连 `\r\n` 都没有视为残缺。
+                        return Err(ChunkedReadError::Malformed);
+                    }
+                };
+                trailer_bytes = trailer_bytes.saturating_add(nl + 2);
+                if trailer_bytes > MAX_CHUNK_TRAILER_BYTES {
+                    return Err(ChunkedReadError::TooLarge);
+                }
+                pos += nl + 2;
+                if nl == 0 {
+                    return Ok(out);
+                }
+            }
+        }
+
+        if out.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
+            return Err(ChunkedReadError::TooLarge);
+        }
+
+        // 3. 精确读满 `chunk_size` 字节数据 + 紧随的 `\r\n`。
+        let need_total = chunk_size
+            .checked_add(2)
+            .ok_or(ChunkedReadError::TooLarge)?;
+        while raw.len().saturating_sub(pos) < need_total {
+            if read_more(stream, &mut raw, &mut pos, &mut wire_seen, &mut tmp).await? == 0 {
+                return Err(ChunkedReadError::Malformed);
+            }
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_size]);
+        pos += chunk_size;
+        if &raw[pos..pos + 2] != b"\r\n" {
+            return Err(ChunkedReadError::Malformed);
+        }
+        pos += 2;
+    }
+}
+
+/// 仅供测试解析服务端响应分块或历史单测使用；容错解析已完整缓冲的分块流。
+#[cfg(test)]
 fn decode_chunked(buf: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(buf.len());
     let mut i = 0usize;
-    // 分块头：十六进制长度，可带 `;ext`，以 CRLF 结束。
     while let Some(nl) = find_subsequence(&buf[i..], b"\r\n") {
         let line = &buf[i..i + nl];
         let hex = line.split(|&b| b == b';').next().unwrap_or(line);
@@ -208,16 +350,15 @@ fn decode_chunked(buf: &[u8]) -> Vec<u8> {
         let Ok(len) = usize::from_str_radix(&hex, 16) else { break };
         i += nl + 2;
         if len == 0 {
-            break; // 终止分块（后面可能有 trailer，不关心）。
+            break;
         }
         let end = i.saturating_add(len);
         if end > buf.len() {
-            out.extend_from_slice(&buf[i..]); // 被截断：带回已有部分。
+            out.extend_from_slice(&buf[i..]);
             break;
         }
         out.extend_from_slice(&buf[i..end]);
         i = end;
-        // 分块数据后跟 CRLF。
         if buf[i..].starts_with(b"\r\n") {
             i += 2;
         }
@@ -232,16 +373,54 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
+/// 若客户端带非空合法 loopback `Origin`，返回可供精确回显的 CORS Origin；否则返回 `None`。
+fn allowed_cors_origin(origin: Option<&str>) -> Option<&str> {
+    let o = origin?.trim();
+    if o.is_empty() {
+        return None;
+    }
+    if http::origin_allowed(Some(o)) {
+        Some(o)
+    } else {
+        None
+    }
+}
+
 // ---- accept loop ----
 
-async fn serve<R: tauri::Runtime>(listener: TcpListener, ctx: ServerCtx<R>, mut shutdown: watch::Receiver<bool>) {
+async fn serve<R: tauri::Runtime>(
+    listener: TcpListener,
+    ctx: ServerCtx<R>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             accept = listener.accept() => match accept {
-                Ok((stream, peer)) => {
-                    let c = ctx.clone();
-                    tokio::spawn(handle_conn(stream, c, peer.ip().to_string()));
+                Ok((mut stream, peer)) => {
+                    match sem.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            let c = ctx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                handle_conn(stream, c, peer.ip().to_string()).await;
+                            });
+                        }
+                        Err(_) => {
+                            tokio::spawn(async move {
+                                let _ = write_simple(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    "text/plain",
+                                    "too many concurrent connections",
+                                    None,
+                                )
+                                .await;
+                            });
+                        }
+                    }
                 }
                 Err(_) => break,
             },
@@ -253,20 +432,28 @@ async fn handle_conn<R: tauri::Runtime>(mut stream: TcpStream, ctx: ServerCtx<R>
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
-    let header_end = loop {
-        match stream.read(&mut tmp).await {
-            Ok(0) => return,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
-                    break pos;
+    // 1. 有界读取请求头（10s 超时、64 KiB 上限）——绝不先读 body。
+    let header_end = match tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+        loop {
+            match stream.read(&mut tmp).await {
+                Ok(0) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+                        return Some(pos);
+                    }
+                    if buf.len() > 64 * 1024 {
+                        return None;
+                    }
                 }
-                if buf.len() > 64 * 1024 {
-                    return;
-                }
+                Err(_) => return None,
             }
-            Err(_) => return,
         }
+    })
+    .await
+    {
+        Ok(Some(pos)) => pos,
+        _ => return,
     };
 
     let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
@@ -280,99 +467,235 @@ async fn handle_conn<R: tauri::Runtime>(mut stream: TcpStream, ctx: ServerCtx<R>
         None => (target.clone(), String::new()),
     };
 
-    let mut content_length = 0usize;
-    // Origin/Accept 供 Streamable HTTP 的 `POST /mcp` 用：Origin 做 DNS rebinding
-    // 防护（spec MUST），Accept 决定能否用单个 JSON 对象回应。
+    let mut content_length: Option<usize> = None;
+    let mut framing_error = false;
     let mut origin: Option<String> = None;
     let mut accept: Option<String> = None;
-    // chunked：Node/undici 等在流式发送 body 时不带 Content-Length，此时必须按分块解码，
-    // 否则拿到的是带长度前缀的原始分块、JSON 解析必失败。
     let mut chunked = false;
+    let mut has_te = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim();
+            let v = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                if content_length.is_some() {
+                    // 拒绝重复 Content-Length（防请求走私）
+                    framing_error = true;
+                } else {
+                    match v.parse::<usize>() {
+                        Ok(n) => content_length = Some(n),
+                        Err(_) => framing_error = true,
+                    }
+                }
             } else if k.eq_ignore_ascii_case("origin") {
-                origin = Some(v.trim().to_string());
+                origin = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("accept") {
-                accept = Some(v.trim().to_string());
+                accept = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = v.to_ascii_lowercase().contains("chunked");
+                has_te = true;
+                if v.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else {
+                    framing_error = true;
+                }
             }
         }
     }
+    if has_te && content_length.is_some() {
+        // RFC 9112：同时存在 Transfer-Encoding 与 Content-Length 必须拒绝。
+        framing_error = true;
+    }
 
-    let mut body = buf[header_end + 4..].to_vec();
-    if chunked {
-        // 读到终止分块（`0\r\n\r\n`）为止，再解码。
-        while !ends_chunked_body(&body) {
-            match stream.read(&mut tmp).await {
-                Ok(0) => break,
-                Ok(n) => body.extend_from_slice(&tmp[..n]),
-                Err(_) => break,
-            }
-            if body.len() > MAX_BODY_BYTES {
-                let _ = write_simple(&mut stream, 413, "Payload Too Large", "text/plain", "body too large").await;
+    let cors_origin = allowed_cors_origin(origin.as_deref());
+
+    // 2. 先路由与鉴权，全部通过后才读取请求体（根治无认证 OOM DoS）。
+    match (method.as_str(), path.as_str()) {
+        ("OPTIONS", _) => {
+            if !http::origin_allowed(origin.as_deref()) {
+                let _ = write_simple(&mut stream, 403, "Forbidden", "text/plain", "origin not allowed", None).await;
                 return;
             }
+            let _ = write_simple(&mut stream, 204, "No Content", "", "", cors_origin).await;
+            return;
         }
-        body = decode_chunked(&body);
-    } else {
-        while body.len() < content_length {
-            match stream.read(&mut tmp).await {
-                Ok(0) => break,
-                Ok(n) => body.extend_from_slice(&tmp[..n]),
-                Err(_) => break,
-            }
+        ("GET", "/health") => {
+            // /health 不附通配 CORS（仅对合法 loopback Origin 回显）
+            let _ = write_simple(&mut stream, 200, "OK", "application/json", "{\"ok\":true}", cors_origin).await;
+            return;
         }
-    }
-
-    // Token gate (everything except health/preflight).
-    let token_ok = query_param(&query, "token").as_deref() == Some(ctx.token.as_str());
-
-    // IP whitelist gate (network-layer, additive to the token). Loopback (127.0.0.1/::1)
-    // is always allowed; non-loopback must match a rule, else 403 + denied log/emit.
-    // OPTIONS/health stay open (CORS preflight + liveness); everything else is gated.
-    let authed_route = matches!((method.as_str(), path.as_str()), ("POST", "/mcp"));
-    if authed_route {
-        let allowed = {
-            let rules = ctx.whitelist.lock().unwrap();
-            ip_allowed(&client_ip, &rules)
-        };
-        if !allowed {
-            log_event("denied", &client_ip, &json!({ "path": path }));
-            emit_log(&ctx, "denied", &client_ip, json!({ "path": path }));
-            let _ = write_simple(&mut stream, 403, "Forbidden", "text/plain", "forbidden").await;
+        ("GET", "/mcp") | ("DELETE", "/mcp") => {
+            let _ = write_simple(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                "text/plain",
+                "method not allowed",
+                cors_origin,
+            )
+            .await;
+            return;
+        }
+        ("POST", "/mcp") => {}
+        _ => {
+            let _ = write_simple(&mut stream, 404, "Not Found", "text/plain", "not found", None).await;
             return;
         }
     }
 
-    match (method.as_str(), path.as_str()) {
-        ("OPTIONS", _) => {
-            let _ = write_simple(&mut stream, 204, "No Content", "", "").await;
+    // 3. POST /mcp 鉴权链：IP 白名单 → 常量时间 Token → Origin → Accept → Framing 预检。
+    let ip_ok = {
+        let rules = ctx.whitelist.lock().unwrap();
+        ip_allowed(&client_ip, &rules)
+    };
+    if !ip_ok {
+        let detail = json!({ "path": path });
+        record_mcp_log(&ctx, "denied", &client_ip, &detail, detail.clone());
+        let _ = write_simple(&mut stream, 403, "Forbidden", "text/plain", "forbidden", None).await;
+        return;
+    }
+
+    let token_ok = query_param(&query, "token")
+        .as_deref()
+        .is_some_and(|provided| constant_time_token_eq(provided, &ctx.token));
+    if !token_ok {
+        let detail = json!({ "path": path });
+        record_mcp_log(&ctx, "denied", &client_ip, &detail, detail.clone());
+        let _ = write_simple(&mut stream, 401, "Unauthorized", "text/plain", "invalid token", None).await;
+        return;
+    }
+
+    if !http::origin_allowed(origin.as_deref()) {
+        let detail = json!({ "path": "/mcp", "origin": origin.as_deref().unwrap_or("") });
+        record_mcp_log(&ctx, "denied", &client_ip, &detail, detail.clone());
+        let body = http::error_body(http::CODE_PARSE_ERROR, "origin not allowed").to_string();
+        let _ = write_json(&mut stream, 403, "Forbidden", &body, None).await;
+        return;
+    }
+
+    if !http::accepts_json(accept.as_deref()) {
+        let body = http::error_body(http::CODE_PARSE_ERROR, "client must accept application/json").to_string();
+        let _ = write_json(&mut stream, 406, "Not Acceptable", &body, cors_origin).await;
+        return;
+    }
+
+    if framing_error {
+        let body = http::error_body(http::CODE_PARSE_ERROR, "invalid request framing").to_string();
+        let _ = write_json(&mut stream, 400, "Bad Request", &body, cors_origin).await;
+        return;
+    }
+
+    if let Some(cl) = content_length {
+        if cl > MAX_BODY_BYTES {
+            let _ = write_simple(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "text/plain",
+                "body too large",
+                cors_origin,
+            )
+            .await;
+            return;
         }
-        ("GET", "/health") => {
-            let _ = write_simple(&mut stream, 200, "OK", "application/json", "{\"ok\":true}").await;
-        }
-        // Streamable HTTP：唯一的 MCP endpoint，响应直接是 JSON。
-        ("POST", "/mcp") => {
-            if !token_ok {
-                log_event("denied", &client_ip, &json!({ "path": path }));
-                emit_log(&ctx, "denied", &client_ip, json!({ "path": path }));
-                let _ = write_simple(&mut stream, 401, "Unauthorized", "text/plain", "invalid token").await;
+    }
+
+    // 4. 鉴权全部通过后，在 30s 有界超时内读取请求体。
+    let initial = buf[header_end + 4..].to_vec();
+    let body = if chunked {
+        match tokio::time::timeout(BODY_READ_TIMEOUT, read_chunked_body(&mut stream, initial)).await {
+            Ok(Ok(decoded)) => decoded,
+            Ok(Err(ChunkedReadError::TooLarge)) => {
+                let _ = write_simple(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    "text/plain",
+                    "body too large",
+                    cors_origin,
+                )
+                .await;
                 return;
             }
-            handle_streamable(&mut stream, &ctx, origin.as_deref(), accept.as_deref(), &body, &client_ip).await
+            Ok(Err(ChunkedReadError::Malformed)) => {
+                let body = http::error_body(http::CODE_PARSE_ERROR, "malformed chunked body").to_string();
+                let _ = write_json(&mut stream, 400, "Bad Request", &body, cors_origin).await;
+                return;
+            }
+            Err(_) => {
+                let _ = write_simple(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    "text/plain",
+                    "body read timed out",
+                    cors_origin,
+                )
+                .await;
+                return;
+            }
         }
-        // GET/DELETE /mcp：本实现只支持 POST（无 server→client 主动请求，也无协议级
-        // session）。spec 对这两者明确要求 405，客户端据此不再尝试开流。
-        ("GET", "/mcp") | ("DELETE", "/mcp") => {
-            let _ = write_simple(&mut stream, 405, "Method Not Allowed", "text/plain", "method not allowed").await;
+    } else {
+        let target_len = content_length.unwrap_or(0);
+        let mut body = initial;
+        if body.len() > target_len {
+            body.truncate(target_len);
         }
-        _ => {
-            let _ = write_simple(&mut stream, 404, "Not Found", "text/plain", "not found").await;
+        let read_res = tokio::time::timeout(BODY_READ_TIMEOUT, async {
+            while body.len() < target_len {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => return Err(false),
+                    Ok(n) => {
+                        let remaining = target_len - body.len();
+                        let take = n.min(remaining);
+                        body.extend_from_slice(&tmp[..take]);
+                    }
+                    Err(_) => return Err(false),
+                }
+            }
+            Ok(())
+        })
+        .await;
+        match read_res {
+            Ok(Ok(())) => body,
+            Ok(Err(_)) => {
+                let body = http::error_body(http::CODE_PARSE_ERROR, "incomplete request body").to_string();
+                let _ = write_json(&mut stream, 400, "Bad Request", &body, cors_origin).await;
+                return;
+            }
+            Err(_) => {
+                let _ = write_simple(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    "text/plain",
+                    "body read timed out",
+                    cors_origin,
+                )
+                .await;
+                return;
+            }
         }
+    };
+
+    handle_streamable(
+        &mut stream,
+        &ctx,
+        cors_origin,
+        accept.as_deref(),
+        &body,
+        &client_ip,
+    )
+    .await;
+}
+
+fn push_cors_headers(resp: &mut String, cors_origin: Option<&str>) {
+    if let Some(o) = cors_origin {
+        resp.push_str(&format!(
+            "Access-Control-Allow-Origin: {o}\r\n\
+             Vary: Origin\r\n\
+             Access-Control-Allow-Headers: Content-Type, Accept, MCP-Protocol-Version\r\n\
+             Access-Control-Allow-Methods: POST, OPTIONS\r\n"
+        ));
     }
 }
 
@@ -382,15 +705,11 @@ async fn write_simple(
     reason: &str,
     ctype: &str,
     body: &str,
+    cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
-    let mut resp = format!(
-        "HTTP/1.1 {code} {reason}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: *\r\n\
-         Access-Control-Allow-Methods: *\r\n\
-         Content-Length: {}\r\n",
-        body.len()
-    );
+    let mut resp = format!("HTTP/1.1 {code} {reason}\r\n");
+    push_cors_headers(&mut resp, cors_origin);
+    resp.push_str(&format!("Content-Length: {}\r\n", body.len()));
     if !ctype.is_empty() {
         resp.push_str(&format!("Content-Type: {ctype}\r\n"));
     }
@@ -403,39 +722,19 @@ async fn write_simple(
 /// `POST /mcp`：短请求回单个 JSON；长耗时 `tools/call`（且客户端接受 `text/event-stream`）
 /// 在超过 [`http::SSE_UPGRADE_DELAY`] 后自动升级为 chunked SSE 流，推送保活心跳与
 /// `notifications/progress`，最终以 `event: message` 帧交付 JSON-RPC 响应。
-///
-/// 顺序：Origin（DNS rebinding，spec MUST）→ Accept → 解析 → dispatch / 流式响应。
-/// 通知（无 `id`）按 spec 回 `202 Accepted` 且无 body。
 async fn handle_streamable<R: tauri::Runtime>(
     stream: &mut TcpStream,
     ctx: &ServerCtx<R>,
-    origin: Option<&str>,
+    cors_origin: Option<&str>,
     accept: Option<&str>,
     body: &[u8],
     client_ip: &str,
 ) {
-    // Origin 校验先于一切：桌面端绑 127.0.0.1，若放行任意 Origin，用户浏览器里的
-    // 恶意页面即可用 DNS rebinding 驱动本机的真实数据库/SSH 会话。
-    if !http::origin_allowed(origin) {
-        let detail = json!({ "path": "/mcp", "origin": origin.unwrap_or("") });
-        log_event("denied", client_ip, &detail);
-        emit_log(ctx, "denied", client_ip, detail);
-        let body = http::error_body(http::CODE_PARSE_ERROR, "origin not allowed").to_string();
-        let _ = write_json(stream, 403, "Forbidden", &body).await;
-        return;
-    }
-    if !http::accepts_json(accept) {
-        // 短请求仍走 JSON 响应，spec 要求客户端 Accept 包含 application/json。
-        let body = http::error_body(http::CODE_PARSE_ERROR, "client must accept application/json").to_string();
-        let _ = write_json(stream, 406, "Not Acceptable", &body).await;
-        return;
-    }
-
     let req: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
             let body = http::error_body(http::CODE_PARSE_ERROR, &format!("invalid json: {e}")).to_string();
-            let _ = write_json(stream, 400, "Bad Request", &body).await;
+            let _ = write_json(stream, 400, "Bad Request", &body, cors_origin).await;
             return;
         }
     };
@@ -447,6 +746,7 @@ async fn handle_streamable<R: tauri::Runtime>(
         stream,
         &req,
         accept,
+        cors_origin,
         ctx.stream_cfg,
         || {
             if let Some(id) = req_id.as_ref() {
@@ -460,16 +760,11 @@ async fn handle_streamable<R: tauri::Runtime>(
 }
 
 /// 驱动单次 `POST /mcp` 的响应写出（JSON 快路径 vs 延迟升级 SSE 长连接路径）。
-///
-/// 同时处理真断连检测与半关闭（`SHUT_WR`）误判防护：
-/// - 在 SSE 模式下，收到对端读端 EOF（`Ok(0)`）并不立刻取消——可能是客户端发完 POST 后半关闭写端、
-///   但仍开着读端等响应。服务端立即发送一次保活探测块并在 [`http::StreamConfig::disconnect_probe_delay`]
-///   后再写一次：真关闭的客户端会回 RST 令后续写返回 `Err` 从而触发协作取消；半关闭客户端则正常接收
-///   全部心跳与最终结果。
 async fn stream_streamable_response<C, Fut>(
     stream: &mut TcpStream,
     req: &Value,
     accept: Option<&str>,
+    cors_origin: Option<&str>,
     cfg: http::StreamConfig,
     on_cancel: C,
     progress_detail: Arc<StdMutex<Option<String>>>,
@@ -483,24 +778,29 @@ async fn stream_streamable_response<C, Fut>(
     let can_sse = http::is_tools_call(req) && http::accepts_sse(accept);
 
     if !can_sse {
-        let response = tokio::select! {
-            biased;
-            // 先 poll dispatch 一次，让 tools/call 在检查 socket 前完成 inflight 注册。
-            response = &mut dispatch_future => response,
-            read = stream.read(&mut disconnect_probe) => {
-                match read {
-                    Ok(0) | Err(_) => {
-                        on_cancel();
-                        // 客户端已经离开，无需再返回响应；但必须等协作取消把 SSH channel
-                        // 和传输半成品真正收好。这里也不设置总时限，避免再次制造孤儿任务。
-                        let _ = dispatch_future.await;
-                        return;
+        let mut read_eof = false;
+        let response = loop {
+            tokio::select! {
+                biased;
+                // 先 poll dispatch 一次，让 tools/call 在检查 socket 前完成 inflight 注册。
+                response = &mut dispatch_future => break response,
+                read = stream.read(&mut disconnect_probe), if !read_eof => {
+                    match read {
+                        Err(_) => {
+                            on_cancel();
+                            let _ = dispatch_future.await;
+                            return;
+                        }
+                        Ok(0) => {
+                            // 停止继续读防空转（兼容 SHUT_WR 半关闭客户端）。
+                            read_eof = true;
+                        }
+                        Ok(_) => {}
                     }
-                    Ok(_) => dispatch_future.await,
                 }
             }
         };
-        write_final_non_sse(stream, response).await;
+        write_final_non_sse(stream, response, cors_origin).await;
         return;
     }
 
@@ -539,13 +839,13 @@ async fn stream_streamable_response<C, Fut>(
     };
 
     if let Some(response) = early_response {
-        write_final_non_sse(stream, response).await;
+        write_final_non_sse(stream, response, cors_origin).await;
         return;
     }
 
     // 阶段 2：长调用升级为 chunked `text/event-stream`，立即刷出响应头与首帧心跳/进度，
     // 让客户端 HTTP headersTimeout / bodyTimeout 与 MCP progress 超时计时器立即刷新。
-    if write_sse_headers(stream).await.is_err() {
+    if write_sse_headers(stream, cors_origin).await.is_err() {
         on_cancel();
         let _ = dispatch_future.await;
         return;
@@ -644,15 +944,19 @@ async fn stream_streamable_response<C, Fut>(
     }
 }
 
-async fn write_final_non_sse(stream: &mut TcpStream, response: Option<Value>) {
+async fn write_final_non_sse(
+    stream: &mut TcpStream,
+    response: Option<Value>,
+    cors_origin: Option<&str>,
+) {
     match response {
         Some(resp) => {
             let body = serde_json::to_string(&resp).unwrap_or_default();
-            let _ = write_json(stream, 200, "OK", &body).await;
+            let _ = write_json(stream, 200, "OK", &body, cors_origin).await;
         }
         // 通知：spec 要求 202 且无 body。
         None => {
-            let _ = write_simple(stream, 202, "Accepted", "", "").await;
+            let _ = write_simple(stream, 202, "Accepted", "", "", cors_origin).await;
         }
     }
 }
@@ -663,20 +967,24 @@ async fn write_json(
     code: u16,
     reason: &str,
     body: &str,
+    cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
-    write_simple(stream, code, reason, "application/json", body).await
+    write_simple(stream, code, reason, "application/json", body, cors_origin).await
 }
 
-async fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
-    let headers = "HTTP/1.1 200 OK\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: *\r\n\
-         Access-Control-Allow-Methods: *\r\n\
-         Content-Type: text/event-stream\r\n\
+async fn write_sse_headers(
+    stream: &mut TcpStream,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let mut headers = String::from("HTTP/1.1 200 OK\r\n");
+    push_cors_headers(&mut headers, cors_origin);
+    headers.push_str(
+        "Content-Type: text/event-stream\r\n\
          Cache-Control: no-cache\r\n\
          X-Accel-Buffering: no\r\n\
          Transfer-Encoding: chunked\r\n\
-         Connection: close\r\n\r\n";
+         Connection: close\r\n\r\n",
+    );
     stream.write_all(headers.as_bytes()).await?;
     stream.flush().await
 }
@@ -734,8 +1042,8 @@ async fn dispatch<R: tauri::Runtime>(
         }
         "ping" => id.map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
         "tools/list" => {
-            log_event("tools/list", client_ip, &json!({}));
-            emit_log(ctx, "tools/list", client_ip, json!({}));
+            let empty = json!({});
+            record_mcp_log(ctx, "tools/list", client_ip, &empty, empty.clone());
             id.map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": core::tools_list() } }))
         }
         "tools/call" => {
@@ -747,9 +1055,16 @@ async fn dispatch<R: tauri::Runtime>(
             }
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            log_event("tools/call", client_ip, &json!({ "tool": name, "arguments": args }));
+            let sanitized_args = redact::sanitize_tool_args(&name, &args);
             // Event payload uses `args` (per contract); the file log keeps `arguments`.
-            emit_log(ctx, "tools/call", client_ip, json!({ "tool": name, "args": args }));
+            // Both share ONE sanitized payload and ONE timestamp so frontend replay dedup matches.
+            record_mcp_log(
+                ctx,
+                "tools/call",
+                client_ip,
+                &json!({ "tool": name, "arguments": sanitized_args }),
+                json!({ "tool": name, "args": sanitized_args }),
+            );
             let result = call_tool(ctx, &name, &args, cancel.clone(), progress_detail).await;
             if let Some(key) = inflight_key.as_ref() {
                 let mut inflight = ctx.inflight.lock().unwrap();
@@ -764,8 +1079,9 @@ async fn dispatch<R: tauri::Runtime>(
                 Ok(t) => (t, false),
                 Err(t) => (t, true),
             };
-            log_event("tools/result", client_ip, &json!({ "tool": name, "isError": is_error, "output": text }));
-            emit_log(ctx, "tools/result", client_ip, json!({ "tool": name, "isError": is_error, "output": text }));
+            let sanitized_out = redact::sanitize_tool_output(&name, &text);
+            let res_detail = json!({ "tool": name, "isError": is_error, "output": sanitized_out });
+            record_mcp_log(ctx, "tools/result", client_ip, &res_detail, res_detail.clone());
             Some(json!({
                 "jsonrpc": "2.0", "id": id,
                 "result": { "content": [{ "type": "text", "text": text }], "isError": is_error }
@@ -884,11 +1200,24 @@ fn load_persisted_token() -> Option<String> {
     })
 }
 
+/// Restrict sensitive files (token & audit logs) to owner-only read/write on Unix.
+fn set_owner_only_perms(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Persist the token to disk (best-effort; failure is silent).
 fn save_token(token: &str) {
     let path = token_file();
     let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let _ = std::fs::write(&path, token);
+    if std::fs::write(&path, token).is_ok() {
+        set_owner_only_perms(&path);
+    }
 }
 
 /// (year, month, day) from days since the Unix epoch (Howard Hinnant's algorithm).
@@ -971,25 +1300,32 @@ impl McpLogEntry {
     }
 }
 
-/// Emit one structured live-log entry while at least one desktop listener owns a subscription.
-/// File logging remains separate and unconditional (done by log_event), which also backs replay.
-fn emit_log<R: tauri::Runtime>(ctx: &ServerCtx<R>, kind: &str, ip: &str, detail: Value) {
+/// Record one MCP audit event simultaneously to file log and live UI event using ONE timestamp
+/// and ONE sanitized payload so `mergeMcpLogReplay` deduplication keys stay identical.
+fn record_mcp_log<R: tauri::Runtime>(
+    ctx: &ServerCtx<R>,
+    kind: &str,
+    client_ip: &str,
+    file_detail: &Value,
+    live_detail: Value,
+) {
+    let now = now_epoch();
+    let ts = fmt_datetime(now);
+    log_event_at(now, &ts, kind, client_ip, file_detail);
     if ctx.live_log_subscribers.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let entry = McpLogEntry::from_detail(fmt_datetime(now_epoch()), kind, ip, &detail);
+    let entry = McpLogEntry::from_detail(ts, kind, client_ip, &live_detail);
     let _ = ctx.app.emit("mcp://log", entry);
 }
 
-fn log_event(kind: &str, client_ip: &str, detail: &Value) {
-    let now = now_epoch();
+fn log_event_at(now: i64, ts: &str, kind: &str, client_ip: &str, detail: &Value) {
     let date = fmt_date(now);
     let dir = log_dir();
     let _ = std::fs::create_dir_all(&dir);
     let file = dir.join(format!("mcp-{date}.log"));
     let line = format!(
-        "{} [{kind}] ip={client_ip} {}\n",
-        fmt_datetime(now),
+        "{ts} [{kind}] ip={client_ip} {}\n",
         serde_json::to_string(detail).unwrap_or_default()
     );
 
@@ -1041,6 +1377,7 @@ fn append_capped(path: &std::path::Path, line: &[u8]) {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = f.write_all(line);
+            set_owner_only_perms(path);
         }
         return;
     }
@@ -1058,7 +1395,9 @@ fn append_capped(path: &std::path::Path, line: &[u8]) {
     let mut out = Vec::with_capacity(existing.len() - start + line.len());
     out.extend_from_slice(&existing[start..]);
     out.extend_from_slice(line);
-    let _ = std::fs::write(path, &out);
+    if std::fs::write(path, &out).is_ok() {
+        set_owner_only_perms(path);
+    }
 }
 
 fn prune_old(dir: &std::path::Path, now: i64) {
@@ -1280,7 +1619,11 @@ mod tests {
                 response["result"]["content"][0]["text"].as_str().unwrap()
             ).unwrap();
             assert_eq!(hosts, json!({ "hosts": [{
-                "sessionId": "ssh-test", "name": "test-server", "host": "example.test"
+                "sessionId": "ssh-test",
+                "name": "test-server",
+                "host": "example.test",
+                "status": "disconnected",
+                "activeJobs": 0
             }] }));
             assert!(ctx.inflight.lock().unwrap().is_empty());
         }
@@ -1450,13 +1793,68 @@ mod tests {
         assert_ne!(gen_token(), gen_token());
     }
 
+    #[tokio::test]
+    async fn frame_based_chunked_reader_handles_embedded_zero_crlf_and_bounds() {
+        // 1) 正文自身包含 `\r\n0\r\n`：旧子串搜索会提前截断，按帧解析必须完整无损读出！
+        let payload = b"line1\r\n0\r\nline2-after-fake-terminator";
+        let wire = format!("{:x}\r\n", payload.len());
+        let mut full = Vec::new();
+        full.extend_from_slice(wire.as_bytes());
+        full.extend_from_slice(payload);
+        full.extend_from_slice(b"\r\n0\r\nX-Trailer: ok\r\n\r\n");
+
+        // 切半：前半放 initial，后半经流送达
+        let (init, rest) = full.split_at(10);
+        let mut cursor = std::io::Cursor::new(rest.to_vec());
+        let decoded = read_chunked_body(&mut cursor, init.to_vec())
+            .await
+            .expect("chunked payload with embedded 0\\r\\n must decode cleanly");
+        assert_eq!(decoded, payload);
+
+        // 2) 空 body 终止块
+        let mut empty_cur = std::io::Cursor::new(Vec::<u8>::new());
+        let empty = read_chunked_body(&mut empty_cur, b"0\r\n\r\n".to_vec())
+            .await
+            .expect("empty chunked body");
+        assert!(empty.is_empty());
+
+        // 3) 截断未收完必须报 Malformed（绝不静默截断交给 JSON 解析器）
+        let mut partial_cur = std::io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(
+            read_chunked_body(&mut partial_cur, b"5\r\nhel".to_vec()).await,
+            Err(ChunkedReadError::Malformed)
+        );
+
+        // 4) 超 16 MiB 声称长度直接报 TooLarge（无需真正读入内存）
+        let mut huge_cur = std::io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(
+            read_chunked_body(&mut huge_cur, b"1000001\r\n".to_vec()).await,
+            Err(ChunkedReadError::TooLarge)
+        );
+    }
+
     #[test]
-    fn detects_the_terminating_chunk() {
-        assert!(ends_chunked_body(b"5\r\nhello\r\n0\r\n\r\n"));
-        assert!(ends_chunked_body(b"0\r\n\r\n"), "空 body 的终止分块在首位");
-        // 还没收完就不能当作结束，否则会把半个 body 交给解析器。
-        assert!(!ends_chunked_body(b"5\r\nhel"));
-        assert!(!ends_chunked_body(b"5\r\nhello\r\n"));
+    fn strict_cors_echoes_loopback_origin_only_and_never_wildcard() {
+        assert_eq!(allowed_cors_origin(None), None);
+        assert_eq!(allowed_cors_origin(Some("http://127.evil.com")), None);
+        assert_eq!(
+            allowed_cors_origin(Some("http://localhost:5173")),
+            Some("http://localhost:5173")
+        );
+        let mut headers = String::new();
+        push_cors_headers(&mut headers, None);
+        assert!(headers.is_empty(), "no Origin => no wildcard CORS headers");
+        push_cors_headers(&mut headers, Some("http://localhost:5173"));
+        assert!(headers.contains("Access-Control-Allow-Origin: http://localhost:5173\r\n"));
+        assert!(headers.contains("Vary: Origin\r\n"));
+        assert!(!headers.contains("*"));
+    }
+
+    #[test]
+    fn constant_time_token_comparison_matches_exact_only() {
+        assert!(constant_time_token_eq("abc123", "abc123"));
+        assert!(!constant_time_token_eq("abc124", "abc123"));
+        assert!(!constant_time_token_eq("abc12", "abc123"));
     }
 
     // ── Streamable HTTP 延迟 SSE 升级、保活与断连区分 ─────────────────────
@@ -1491,6 +1889,7 @@ mod tests {
                 &mut server,
                 &req,
                 Some("application/json, text/event-stream"),
+                None,
                 cfg,
                 || {},
                 progress_detail,
@@ -1535,6 +1934,7 @@ mod tests {
                 &mut server,
                 &req,
                 Some("application/json, text/event-stream"),
+                None,
                 cfg,
                 || {},
                 progress_detail,
@@ -1614,6 +2014,7 @@ mod tests {
                 &mut server,
                 &req,
                 Some("application/json"),
+                None,
                 cfg,
                 || {},
                 progress_detail,
@@ -1658,6 +2059,7 @@ mod tests {
                 &mut server,
                 &req,
                 Some("application/json, text/event-stream"),
+                None,
                 cfg,
                 move || {
                     cancel_flag.store(true, Ordering::Relaxed);
@@ -1703,6 +2105,7 @@ mod tests {
                 &mut server,
                 &req,
                 Some("application/json, text/event-stream"),
+                None,
                 cfg,
                 move || {
                     cancel_setter.store(true, Ordering::Relaxed);

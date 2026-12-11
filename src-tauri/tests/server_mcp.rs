@@ -367,3 +367,109 @@ async fn streamable_accepts_cancelled_notification_with_202() {
     assert_eq!(res.status().as_u16(), 202);
     assert!(res.text().await.unwrap().is_empty());
 }
+
+// ─── M1-B 安全加固专项集成测试 ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn server_mode_hides_and_rejects_local_fs_upload_and_download() {
+    let (base, _addr) = start().await;
+    let token = admin_token(&base).await;
+
+    let (st, list_body) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+    }))
+    .await;
+    assert_eq!(st, 200);
+    let tools = list_body["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools.iter().all(|t| t["name"] != "upload_file" && t["name"] != "download_file"),
+        "Server 模式不得暴露本地文件系统工具 upload_file/download_file: {tools:?}"
+    );
+
+    for tool in ["upload_file", "download_file"] {
+        let (st, reply) = post_mcp(&base, &token, json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": tool,
+                "arguments": { "localPath": "/etc/passwd", "remotePath": "/tmp/x" }
+            }
+        }))
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(reply["result"]["isError"], true, "{tool} 必须被强制拒绝: {reply}");
+        let msg = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(msg.contains("disabled"), "{tool} 拒绝文案应明确: {msg}");
+    }
+}
+
+#[test]
+fn invalid_allowlist_fails_closed_at_startup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _g = ENV_LOCK.lock().unwrap();
+    std::env::set_var("CATIO_MCP_IP_ALLOWLIST", "10.0.0.0/8, not-a-cidr");
+    let res = AppState::new(tmp.path().to_path_buf(), tmp.path().join("data"));
+    std::env::remove_var("CATIO_MCP_IP_ALLOWLIST");
+    let err = res.err().expect("非法 CATIO_MCP_IP_ALLOWLIST 必须 fail-closed 拒绝启动");
+    assert!(err.contains("not-a-cidr"), "{err}");
+}
+
+#[tokio::test]
+async fn xff_uses_rightmost_hop_and_blocks_spoofed_leftmost() {
+    let (base, _addr) = start_with_allowlist("10.0.0.0/8").await;
+    let token = admin_token(&base).await;
+
+    // 攻击者在最左端伪造白名单 IP `10.1.2.3`，反代在末尾追加真实公网源 `203.0.113.9` → 必须 403！
+    assert_eq!(
+        mcp_status(&base, &token, "10.1.2.3, 203.0.113.9").await,
+        403,
+        "伪造 XFF 最左端不得绕过白名单"
+    );
+    // 反代在末尾追加白名单内真实源 `10.1.2.3` → 放行 200。
+    assert_eq!(
+        mcp_status(&base, &token, "203.0.113.9, 10.1.2.3").await,
+        200,
+        "最右端命空白名单应放行"
+    );
+}
+
+#[tokio::test]
+async fn origin_127_evil_and_oversized_body_are_rejected() {
+    let (base, _addr) = start().await;
+    let token = admin_token(&base).await;
+
+    // `127.evil.com` 曾因 `starts_with("127.")` 被误放行，现必须 403。
+    let res = reqwest::Client::new()
+        .post(format!("{base}/mcp?token={token}"))
+        .header("Origin", "http://127.evil.com")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+
+    // 声称超大 Content-Length（>16 MiB）且无有效 token：先鉴权 401，无需传输 body。
+    let (base_raw, addr) = start().await;
+    let token2 = admin_token(&base_raw).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let bad_req = format!(
+        "POST /mcp?token=badtoken HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: 104857600\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(bad_req.as_bytes()).await.unwrap();
+    let mut resp_buf = [0u8; 512];
+    let n = stream.read(&mut resp_buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+    assert!(resp_str.starts_with("HTTP/1.1 401"), "坏 token 大体应直接 401:\n{resp_str}");
+
+    // 合法 token + 声称 >16 MiB：预检直接 413。
+    let mut stream2 = TcpStream::connect(addr).await.unwrap();
+    let big_req = format!(
+        "POST /mcp?token={token2} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: 16777217\r\nConnection: close\r\n\r\n"
+    );
+    stream2.write_all(big_req.as_bytes()).await.unwrap();
+    let mut resp_buf2 = [0u8; 512];
+    let n2 = stream2.read(&mut resp_buf2).await.unwrap();
+    let resp_str2 = String::from_utf8_lossy(&resp_buf2[..n2]);
+    assert!(resp_str2.starts_with("HTTP/1.1 413"), "超 16 MiB 必须 413:\n{resp_str2}");
+}

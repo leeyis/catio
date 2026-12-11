@@ -36,7 +36,9 @@ use crate::auth::{new_session_token, AuthDb, User};
 use crate::db::commands::{self, ConnectResult};
 use crate::events::EventSink;
 use crate::server_ws::WsHub;
-use crate::ssh::conn::{connect_checked, test_connection, ConnectArgs as SshConnectArgs};
+use crate::ssh::conn::{
+    connect_checked_with_health, test_connection, ConnectArgs as SshConnectArgs,
+};
 use crate::ssh::manager::{Session as SshSession, SessionManager};
 use crate::ssh::term::{term_close_core, term_open_core, term_resize_core, term_write_core};
 use crate::vncconn::{vnc_close_core, vnc_connect_core, vnc_key_core, vnc_pointer_core, VncManager};
@@ -153,6 +155,10 @@ impl AppState {
     pub fn new(static_dir: PathBuf, data_dir: PathBuf) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&data_dir);
         let auth = AuthDb::open(&data_dir.join("catio.db"))?;
+        let mcp_ip_allowlist = match std::env::var("CATIO_MCP_IP_ALLOWLIST") {
+            Ok(raw) => crate::netmatch::parse_allowlist_strict(&raw)?,
+            Err(_) => Vec::new(),
+        };
         Ok(AppState {
             optical: crate::optical::OpticalState::from_installation(data_dir.join("optical.hash")),
             installation: crate::installation::InstallationSettings::from_installation(),
@@ -180,14 +186,7 @@ impl AppState {
             tunnel_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
             conn_meta: Arc::new(std::sync::Mutex::new(HashMap::new())),
             ssh_meta: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            mcp_ip_allowlist: Arc::new(
-                std::env::var("CATIO_MCP_IP_ALLOWLIST").ok().unwrap_or_default()
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .filter_map(crate::netmatch::WhitelistRule::parse)
-                    .collect(),
-            ),
+            mcp_ip_allowlist: Arc::new(mcp_ip_allowlist),
             mcp_trust_proxy: std::env::var("CATIO_TRUST_PROXY")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
@@ -225,7 +224,8 @@ pub fn build_router(state: AppState) -> Router {
             "/mcp",
             post(crate::server_mcp::mcp_streamable_handler)
                 .get(crate::server_mcp::mcp_streamable_not_allowed)
-                .delete(crate::server_mcp::mcp_streamable_not_allowed),
+                .delete(crate::server_mcp::mcp_streamable_not_allowed)
+                .layer(DefaultBodyLimit::disable()),
         )
         .fallback(spa)
         .with_state(state)
@@ -1140,17 +1140,21 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let a: SshConnectArgs = from_arg(&args, "args")?;
             let dir = user_data_dir(st, actor); // per-user known_hosts
             let _ = std::fs::create_dir_all(&dir);
-            let (handle, fingerprint, forwarded, jump, host_key_trusted) =
-                connect_checked(&a, Some(dir.as_path())).await.map_err(estr)?;
+            let (handle, fingerprint, forwarded, jump, host_key_trusted, disconnected) =
+                connect_checked_with_health(&a, Some(dir.as_path())).await.map_err(estr)?;
             let session_id = WEB_SSH_IDS.next();
-            st.ssh.insert(session_id.clone(), SshSession {
-                handle,
-                host: a.host.clone(),
-                user: a.user.clone(),
-                terms: std::collections::HashMap::new(),
-                forwarded,
-                _jump: jump,
-            }).await;
+            st.ssh.insert_with_health(
+                session_id.clone(),
+                SshSession {
+                    handle,
+                    host: a.host.clone(),
+                    user: a.user.clone(),
+                    terms: std::collections::HashMap::new(),
+                    forwarded,
+                    _jump: jump,
+                },
+                disconnected,
+            ).await;
             st.ssh_owners.lock().unwrap().insert(session_id.clone(), actor.id); // record owner
             // MCP meta: display name is the top-level sibling of `args`; host from the ConnectArgs.
             let name = args.get("name").and_then(Value::as_str).unwrap_or("");

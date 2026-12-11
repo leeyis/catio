@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::{
     body::{Body, Bytes},
@@ -31,11 +32,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::events::EventSink;
-use crate::mcp::core::{self, ConnEntry, HostEntry, McpTargets};
+use crate::mcp::core::{self, ConnEntry, HostEntry, LocalFsPolicy, McpOwner, McpTargets};
 use crate::mcp::http as mcp_http;
-use crate::netmatch::ip_allowed;
+use crate::mcp::redact;
+use crate::netmatch::{ip_allowed, is_trusted_proxy_peer};
 use crate::server::AppState;
 use crate::server_ws::WsHub;
+
+const MCP_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MCP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---- server visible set: STRICTLY the calling user's OWNED resources ----
 
@@ -112,6 +117,18 @@ impl McpTargets for ServerTargets<'_> {
                 }
             }
         }
+    }
+
+    fn owner(&self) -> McpOwner {
+        McpOwner::User(self.user_id)
+    }
+
+    fn local_fs_policy(&self) -> LocalFsPolicy {
+        LocalFsPolicy::Disabled
+    }
+
+    fn host_visible(&self, session_id: &str) -> bool {
+        self.ssh_owners.lock().unwrap().get(session_id) == Some(&self.user_id)
     }
 }
 
@@ -239,20 +256,27 @@ fn emit_mcp_log(st: &AppState, user_id: i64, username: &str, kind: &str, ip: &st
 
 // ---- IP allowlist gate (network-layer, additive to the token) ----
 
-/// Resolve the client IP for the `/mcp` routes (gate + log `ip` field). When `CATIO_TRUST_PROXY`
-/// is set AND `X-Forwarded-For` is present, trust its leftmost entry (reverse-proxy deployments);
-/// otherwise use the raw peer IP from `ConnectInfo`. `None` when neither is available — the gate
-/// then fails closed.
+/// Resolve the client IP for the `/mcp` routes (gate + log `ip` field).
+/// When `CATIO_TRUST_PROXY=1`, trusts the RIGHTMOST non-empty `X-Forwarded-For` entry (the hop
+/// appended by our trusted reverse proxy, stopping leftmost client spoofing), and when
+/// `ConnectInfo` is available only honours XFF if the direct peer is loopback/private.
 fn client_ip(st: &AppState, peer: Option<&ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> Option<String> {
-    if st.mcp_trust_proxy {
-        if let Some(first) = headers
+    let can_trust_xff = st.mcp_trust_proxy
+        && match peer {
+            Some(ci) => is_trusted_proxy_peer(ci.0.ip()),
+            None => true,
+        };
+    if can_trust_xff {
+        if let Some(rightmost) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|xff| xff.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(|xff| {
+                xff.rsplit(',')
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+            })
         {
-            return Some(first.to_string());
+            return Some(rightmost.to_string());
         }
     }
     peer.map(|ci| ci.0.ip().to_string())
@@ -280,13 +304,14 @@ pub struct McpQuery {
 
 /// `POST /mcp?token=` — Streamable HTTP。一次 POST → 一个 JSON 响应，无长连接。
 ///
-/// 闸门顺序：token → IP allowlist → Origin（DNS rebinding，spec MUST）→ Accept。
+/// 闸门顺序（先鉴权、后缓冲 body，防止无认证 OOM DoS）：
+/// token → IP allowlist → Origin（DNS rebinding，spec MUST）→ Accept → Content-Length 预检 → 有界读体（16 MiB / 30s）。
 pub async fn mcp_streamable_handler(
     State(st): State<AppState>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(q): Query<McpQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let (user_id, username) = match st.auth.mcp_token_resolve(&q.token) {
         Ok(Some((uid, true, name))) => (uid, name),
@@ -322,7 +347,52 @@ pub async fn mcp_streamable_handler(
             .into_response();
     }
 
-    let req: Value = match serde_json::from_slice(&body) {
+    if let Some(cl_raw) = hdr("content-length") {
+        match cl_raw.trim().parse::<usize>() {
+            Ok(cl) if cl > MCP_MAX_BODY_BYTES => {
+                return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(crate::mcp::http::error_body(
+                        crate::mcp::http::CODE_PARSE_ERROR,
+                        "invalid content-length",
+                    )),
+                )
+                    .into_response();
+            }
+            Ok(_) => {}
+        }
+    }
+
+    let body_bytes = match tokio::time::timeout(
+        MCP_BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, MCP_MAX_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("length limit") {
+                return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(crate::mcp::http::error_body(
+                    crate::mcp::http::CODE_PARSE_ERROR,
+                    &format!("failed to read request body: {msg}"),
+                )),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (StatusCode::REQUEST_TIMEOUT, "body read timed out").into_response();
+        }
+    };
+
+    let req: Value = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -447,7 +517,15 @@ async fn handle_tools_call(
                 key: inflight_key,
                 cancel: cancel.clone(),
             };
-            emit_mcp_log(&st, user_id, &username, "tools/call", &ip, json!({ "tool": name, "args": args }));
+            let sanitized_args = redact::sanitize_tool_args(&name, &args);
+            emit_mcp_log(
+                &st,
+                user_id,
+                &username,
+                "tools/call",
+                &ip,
+                json!({ "tool": name, "args": sanitized_args }),
+            );
             let targets = ServerTargets {
                 user_id,
                 conn_owners: &st.conn_owners,
@@ -479,13 +557,14 @@ async fn handle_tools_call(
                 Ok(t) => (t, false),
                 Err(t) => (t, true),
             };
+            let sanitized_out = redact::sanitize_tool_output(&name, &text);
             emit_mcp_log(
                 &st,
                 user_id,
                 &username,
                 "tools/result",
                 &ip,
-                json!({ "tool": name, "isError": is_error, "output": text }),
+                json!({ "tool": name, "isError": is_error, "output": sanitized_out }),
             );
             let reply = json!({
                 "jsonrpc": "2.0", "id": id,
@@ -652,7 +731,12 @@ async fn dispatch_non_tool(st: &AppState, user_id: i64, username: &str, ip: &str
         "ping" => id.map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
         "tools/list" => {
             emit_mcp_log(st, user_id, username, "tools/list", ip, json!({}));
-            id.map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": core::tools_list() } }))
+            id.map(|id| {
+                json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "tools": core::tools_list_for(LocalFsPolicy::Disabled) }
+                })
+            })
         }
         _ => id.map(|id| {
             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {method}") } })

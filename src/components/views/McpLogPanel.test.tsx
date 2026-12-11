@@ -107,4 +107,24 @@ describe('McpLogPanel', () => {
     h.push(entry({ tool: 'execute_command', isError: true, output: 'command timed out after 30000ms' }))
     expect(await screen.findByText(/command timed out/)).toBeTruthy()
   })
+
+  it('decodes structured command JSON output and preserves ANSI colors', async () => {
+    const h = harness()
+    render(<McpLogPanel subscribe={h.subscribe} />)
+    h.push(entry({
+      tool: 'execute_command',
+      output: JSON.stringify({
+        status: 'completed',
+        exitCode: 0,
+        stdout: '\x1b[32mDEPLOY OK\x1b[0m\n',
+        stderr: 'minor warn',
+        durationMs: 88,
+      }),
+    }))
+    expect(await screen.findByText('[completed · exit=0 · 88ms]')).toBeTruthy()
+    const ok = await screen.findByText('DEPLOY OK')
+    expect(ok.className).toBe('ansi-green')
+    expect(document.body.textContent).toContain('minor warn')
+    expect(document.body.textContent).not.toContain('\x1b')
+  })
 })
