@@ -381,9 +381,19 @@ pub async fn monitor_start_core(
             let snap = sample_locked(&sess, &host, interval).await;
             let snap = match snap {
                 Ok(m) => m,
-                // 瞬态通道拒绝（如并发 MCP 作业短暂触顶 sshd MaxSessions）：退避跳过本轮，
-                // 绝不永久杀死前端监控任务；会话真正断开等致命错误仍正常退出。
-                Err(SshError::ChannelOpenFailed(_)) => {
+                // 瞬态通道拒绝或短暂超时（如并发 MCP 作业短暂触顶 sshd MaxSessions 或链路抖动）：
+                // 仅在底层连接仍存活时退避跳过本轮，绝不永久杀死前端监控任务；物理断连仍正常退出。
+                Err(SshError::ChannelOpenFailed(_)) | Err(SshError::TimedOut { .. }) => {
+                    if sess.lock().await.handle.is_closed() {
+                        break;
+                    }
+                    tokio::time::sleep(interval).await;
+                    continue;
+                }
+                Err(SshError::Io(ref msg)) if msg.to_ascii_lowercase().contains("timed out") => {
+                    if sess.lock().await.handle.is_closed() {
+                        break;
+                    }
                     tokio::time::sleep(interval).await;
                     continue;
                 }

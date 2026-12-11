@@ -31,6 +31,17 @@ pub struct DetachedMeta {
     pub pid: i64,
     pub pgid: i64,
     pub process_group_isolated: bool,
+    /// 实际运行 `$USER_SHELL "$DIR/run.sh"` 的子进程 PID（用于 `nohup` 非隔离模式精准发信号与判活）。
+    pub child_pid: i64,
+    /// Watchdog 子 shell PID（无超时时为 0；取消前先发 `USR1` 拆除防留孤儿误杀复用 PGID）。
+    pub watchdog_pid: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachedCancelOutcome {
+    Confirmed,
+    StillAlive,
+    DirMismatch,
 }
 
 /// 严格校验远端 Detached 目录路径：
@@ -73,6 +84,13 @@ pub fn build_detached_launcher_script(timeout_secs: Option<u64>) -> String {
         r#"umask 077
 BASE="${{TMPDIR:-/tmp}}"
 while [ "${{#BASE}}" -gt 1 ] && [ "${{BASE%/}}" != "$BASE" ]; do BASE="${{BASE%/}}"; done
+case "$BASE" in
+  /*) ;;
+  *) BASE="/tmp" ;;
+esac
+case "$BASE" in
+  */..|*/../*) BASE="/tmp" ;;
+esac
 if [ -z "$BASE" ] || [ -L "$BASE" ] || [ ! -d "$BASE" ] || [ ! -w "$BASE" ]; then
   BASE="/tmp"
 fi
@@ -93,7 +111,7 @@ fi
 if [ -z "$DIR" ]; then
   i=0
   while [ "$i" -lt 32 ]; do
-    cand="$BASE/catio-job.$$$(printf '%04d' "$i")"
+    cand="$BASE/catio-job.$$$(printf '%05d' "$i")"
     if mkdir -m 700 -- "$cand" 2>/dev/null; then
       DIR="$cand"
       break
@@ -119,7 +137,7 @@ cat >> "$DIR/run.sh" || exit 1
 chmod 600 "$DIR/run.sh" 2>/dev/null || true
 
 USER_SHELL="/bin/sh"
-if [ -n "${{SHELL:-}}" ] && [ -x "$SHELL" ]; then
+if [ -n "${{SHELL:-}}" ] && [ -f "$SHELL" ] && [ -x "$SHELL" ]; then
   SH_BASE=$(basename -- "$SHELL" 2>/dev/null || true)
   case "$SH_BASE" in
     bash|zsh|ksh|ash|dash|sh) USER_SHELL="$SHELL" ;;
@@ -132,6 +150,9 @@ USER_SHELL="$2"
 TIMEOUT_SECS="$3"
 ISOLATED="$4"
 trap '\''rm -f -- "$DIR/run.sh"'\'' EXIT
+# 非空 trap handler 使 RUNNER 不会在 SIGTERM 时早于用户子进程死亡而误报 killedConfirmed，
+# 同时 execve 按 POSIX 自动将用户子进程的 SIGTERM 恢复为 SIG_DFL。
+trap '\'':'\'' TERM
 PID=$$
 PGID="$PID"
 if [ "$ISOLATED" = "0" ]; then
@@ -141,33 +162,50 @@ if [ "$ISOLATED" = "0" ]; then
     *) PGID="$RAW_PG" ;;
   esac
 fi
-printf "%s %s %s\n" "$PID" "$PGID" "$ISOLATED" > "$DIR/pgid.tmp" && mv -f -- "$DIR/pgid.tmp" "$DIR/pgid"
 
-WD_PID=""
+"$USER_SHELL" "$DIR/run.sh" </dev/null >>"$DIR/stdout.log" 2>>"$DIR/stderr.log" &
+CHILD_PID=$!
+
+WD_PID=0
 if [ "$TIMEOUT_SECS" -gt 0 ] 2>/dev/null; then
   (
     trap "" TERM
+    WD_CANCELLED=0
+    sp=""
+    trap '\''WD_CANCELLED=1; [ -n "$sp" ] && kill "$sp" 2>/dev/null; exit 0'\'' USR1
     sleep "$TIMEOUT_SECS" &
     sp=$!
-    trap '\''kill "$sp" 2>/dev/null; exit 0'\'' USR1
+    if [ "$WD_CANCELLED" = "1" ]; then
+      kill "$sp" 2>/dev/null || true
+      exit 0
+    fi
     wait "$sp" 2>/dev/null || exit 0
+    [ "$WD_CANCELLED" = "1" ] && exit 0
     printf "1\n" > "$DIR/timed_out.tmp" && mv -f -- "$DIR/timed_out.tmp" "$DIR/timed_out"
     if [ "$ISOLATED" = "1" ] && [ "$PGID" -ge 2 ] 2>/dev/null; then
       kill -TERM "-$PGID" 2>/dev/null || true
       sleep 2
       kill -KILL "-$PGID" 2>/dev/null || true
-    elif [ "$PID" -ge 2 ] 2>/dev/null; then
-      kill -TERM "$PID" 2>/dev/null || true
+    elif [ "$CHILD_PID" -ge 2 ] 2>/dev/null; then
+      kill -TERM "$CHILD_PID" 2>/dev/null || true
       sleep 2
-      kill -KILL "$PID" 2>/dev/null || true
+      kill -KILL "$CHILD_PID" 2>/dev/null || true
     fi
   ) </dev/null >/dev/null 2>&1 &
   WD_PID=$!
 fi
 
-"$USER_SHELL" "$DIR/run.sh" </dev/null >>"$DIR/stdout.log" 2>>"$DIR/stderr.log"
-EC=$?
-if [ -n "$WD_PID" ]; then
+printf "%s %s %s %s %s\n" "$PID" "$PGID" "$ISOLATED" "$CHILD_PID" "$WD_PID" > "$DIR/pgid.tmp" && mv -f -- "$DIR/pgid.tmp" "$DIR/pgid"
+
+EC=0
+while :; do
+  wait "$CHILD_PID"
+  EC=$?
+  if ! kill -0 "$CHILD_PID" 2>/dev/null; then
+    break
+  fi
+done
+if [ "$WD_PID" -ge 2 ] 2>/dev/null; then
   kill -USR1 "$WD_PID" 2>/dev/null || true
 fi
 printf "%s\n" "$EC" > "$DIR/exit.code.tmp" && mv -f -- "$DIR/exit.code.tmp" "$DIR/exit.code"
@@ -178,10 +216,10 @@ SPAWN_PID=""
 if command -v setsid >/dev/null 2>&1; then
   setsid /bin/sh -c "$RUNNER_CODE" catio-runner "$DIR" "$USER_SHELL" "{to_secs}" "1" </dev/null >/dev/null 2>&1 &
   SPAWN_PID=$!
-elif command -v python3 >/dev/null 2>&1; then
+elif command -v python3 >/dev/null 2>&1 && python3 -c 'import os' >/dev/null 2>&1; then
   python3 -c 'import os,sys; os.setsid(); os.execv("/bin/sh", ["/bin/sh", "-c", sys.argv[1], "catio-runner", sys.argv[2], sys.argv[3], sys.argv[4], "1"])' "$RUNNER_CODE" "$DIR" "$USER_SHELL" "{to_secs}" </dev/null >/dev/null 2>&1 &
   SPAWN_PID=$!
-elif command -v perl >/dev/null 2>&1; then
+elif command -v perl >/dev/null 2>&1 && perl -MPOSIX -e 'exit 0' >/dev/null 2>&1; then
   perl -MPOSIX -e 'POSIX::setsid(); exec("/bin/sh", "-c", $ARGV[0], "catio-runner", $ARGV[1], $ARGV[2], $ARGV[3], "1")' "$RUNNER_CODE" "$DIR" "$USER_SHELL" "{to_secs}" </dev/null >/dev/null 2>&1 &
   SPAWN_PID=$!
 else
@@ -189,21 +227,25 @@ else
   SPAWN_PID=$!
 fi
 
-# 25ms 步长同步等待最多 2s 直到 pgid 或 exit.code 落地，防止 launcher 退出误删 run.sh。
-USE_FRAC=1
-sleep 0.025 2>/dev/null || USE_FRAC=0
-WAIT_I=0
-MAX_I=80
-if [ "$USE_FRAC" = "0" ]; then MAX_I=3; fi
+# 同步等待最多 2s 直到 pgid 或 exit.code 落地（先查文件再睡，省去快命令 25ms 盲等）。
 READY=0
-while [ "$WAIT_I" -lt "$MAX_I" ]; do
-  if [ -f "$DIR/pgid" ] || [ -f "$DIR/exit.code" ]; then
-    READY=1
-    break
-  fi
-  if [ "$USE_FRAC" = "1" ]; then sleep 0.025; else sleep 1; fi
-  WAIT_I=$((WAIT_I + 1))
-done
+if [ -f "$DIR/pgid" ] || [ -f "$DIR/exit.code" ]; then
+  READY=1
+else
+  USE_FRAC=1
+  sleep 0.025 2>/dev/null || USE_FRAC=0
+  WAIT_I=0
+  MAX_I=80
+  if [ "$USE_FRAC" = "0" ]; then MAX_I=3; fi
+  while [ "$WAIT_I" -lt "$MAX_I" ]; do
+    if [ -f "$DIR/pgid" ] || [ -f "$DIR/exit.code" ]; then
+      READY=1
+      break
+    fi
+    if [ "$USE_FRAC" = "1" ]; then sleep 0.025; else sleep 1; fi
+    WAIT_I=$((WAIT_I + 1))
+  done
+fi
 
 if [ "$READY" != "1" ]; then
   if [ -n "$SPAWN_PID" ]; then kill "$SPAWN_PID" 2>/dev/null || true; fi
@@ -213,14 +255,14 @@ fi
 
 trap - EXIT
 printf "CATIO_DIR=%s\n" "$DIR"
-META_LINE=$(cat "$DIR/pgid" 2>/dev/null || printf "%s %s 0" "${{SPAWN_PID:-0}}" "${{SPAWN_PID:-0}}")
+META_LINE=$(cat "$DIR/pgid" 2>/dev/null || printf "%s %s 0 %s 0" "${{SPAWN_PID:-0}}" "${{SPAWN_PID:-0}}" "${{SPAWN_PID:-0}}")
 printf "CATIO_META=%s\n" "$META_LINE"
 exit 0
 "#
     )
 }
 
-/// 解析 launcher 输出的 `CATIO_DIR=` 与 `CATIO_META=<pid> <pgid> <isolated>`。
+/// 解析 launcher 输出的 `CATIO_DIR=` 与 `CATIO_META=<pid> <pgid> <isolated> [child_pid] [wd_pid]`。
 pub fn parse_detached_launch_output(stdout: &str) -> Result<DetachedMeta, String> {
     let mut remote_dir: Option<String> = None;
     let mut meta_line: Option<String> = None;
@@ -242,6 +284,8 @@ pub fn parse_detached_launch_output(stdout: &str) -> Result<DetachedMeta, String
     let mut pid = 0i64;
     let mut pgid = 0i64;
     let mut isolated = false;
+    let mut child_pid = 0i64;
+    let mut watchdog_pid = 0i64;
     if let Some(m) = meta_line {
         let parts: Vec<&str> = m.split_whitespace().collect();
         if let Some(p) = parts.first().and_then(|s| s.parse::<i64>().ok()) {
@@ -253,28 +297,45 @@ pub fn parse_detached_launch_output(stdout: &str) -> Result<DetachedMeta, String
         if let Some(iso) = parts.get(2) {
             isolated = *iso == "1";
         }
+        if let Some(cp) = parts.get(3).and_then(|s| s.parse::<i64>().ok()) {
+            child_pid = cp;
+        }
+        if let Some(wp) = parts.get(4).and_then(|s| s.parse::<i64>().ok()) {
+            watchdog_pid = wp;
+        }
+    }
+    if child_pid < 2 {
+        child_pid = pid;
     }
     Ok(DetachedMeta {
         remote_dir: dir,
         pid,
         pgid,
         process_group_isolated: isolated,
+        child_pid,
+        watchdog_pid,
     })
 }
 
 /// 构造单次严格顺序探测脚本：
-/// ① 采样 `alive` (`kill -0 $PID`) → ② 读 `exit.code` 与 `timed_out`（若缺 exit.code 且 alive==0 立刻复查）
-/// → ③ 读两日志文件大小与可选的 `dd bs=4096 | base64` 增量内容。
+/// ① 验证 `$DIR` 与 `$DIR/pgid` 身份匹配（防跨主机重连错目录）→ ② 采样 `alive`（隔离模式检全组 `-$PGID`，
+/// `nohup` 模式检用户子进程 `$CHILD_PID`）→ ③ 读 `exit.code` 与 `timed_out`（缺 exit.code 且 alive==0 立刻复查）
+/// → ④ 读两日志文件大小与可选的 `dd bs=4096 | base64` 增量内容，结尾必带 `---CATIO_END---` 哨兵。
 pub fn build_detached_probe_script(
-    remote_dir: &str,
-    pid: i64,
+    meta: &DetachedMeta,
     dd_ranges: Option<(u64, usize, u64, usize)>,
 ) -> String {
-    let qdir = shell_quote_posix(remote_dir);
-    let pid_check = if pid >= 2 {
-        format!("if kill -0 {pid} 2>/dev/null; then ALIVE=1; else ALIVE=0; fi")
+    let qdir = shell_quote_posix(&meta.remote_dir);
+    let iso_str = if meta.process_group_isolated { "1" } else { "0" };
+    let alive_check = if meta.process_group_isolated && meta.pgid >= 2 {
+        format!("if kill -0 -{} 2>/dev/null; then ALIVE=1; else ALIVE=0; fi", meta.pgid)
     } else {
-        "ALIVE=0".to_string()
+        let target_pid = if meta.child_pid >= 2 { meta.child_pid } else { meta.pid };
+        if target_pid >= 2 {
+            format!("if kill -0 {target_pid} 2>/dev/null; then ALIVE=1; else ALIVE=0; fi")
+        } else {
+            "ALIVE=0".to_string()
+        }
     };
 
     let dd_section = if let Some((out_off, out_lim, err_off, err_lim)) = dd_ranges {
@@ -307,9 +368,18 @@ pub fn build_detached_probe_script(
         r#"DIR={qdir}
 if [ ! -d "$DIR" ]; then
   echo "MISSING=1"
+  echo "---CATIO_END---"
   exit 0
 fi
-{pid_check}
+if [ -f "$DIR/pgid" ]; then
+  read -r F_PID F_PGID F_ISO _ < "$DIR/pgid" 2>/dev/null || true
+  if [ "$F_PID" != "{pid}" ] || [ "$F_PGID" != "{pgid}" ] || [ "$F_ISO" != "{iso_str}" ]; then
+    echo "MISSING=1"
+    echo "---CATIO_END---"
+    exit 0
+  fi
+fi
+{alive_check}
 HAS_EXIT=0
 EXIT_VAL=""
 TIMED_OUT=0
@@ -329,7 +399,9 @@ OUT_SZ=$(wc -c < "$DIR/stdout.log" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
 ERR_SZ=$(wc -c < "$DIR/stderr.log" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
 printf "ALIVE=%s\nHAS_EXIT=%s\nEXIT_VAL=%s\nTIMED_OUT=%s\nOUT_SZ=%s\nERR_SZ=%s\n" \
   "$ALIVE" "$HAS_EXIT" "$EXIT_VAL" "$TIMED_OUT" "${{OUT_SZ:-0}}" "${{ERR_SZ:-0}}"
-{dd_section}"#
+{dd_section}"#,
+        pid = meta.pid,
+        pgid = meta.pgid,
     )
 }
 
@@ -345,31 +417,33 @@ pub struct DetachedProbeResult {
     pub stderr_bytes: Option<Vec<u8>>,
 }
 
-fn decode_dd_base64_slice(b64_lines: &str, head_skip: usize, limit: usize) -> Vec<u8> {
+fn decode_dd_base64_slice(b64_lines: &str, head_skip: usize, limit: usize) -> Result<Vec<u8>, String> {
     if limit == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let cleaned: Vec<u8> = b64_lines
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
     if cleaned.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&cleaned) else {
-        return Vec::new();
-    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .map_err(|e| format!("detached dd base64 payload corrupted: {e}"))?;
     let sliced = decoded.get(head_skip..).unwrap_or(&[]);
     let take = sliced.len().min(limit);
-    sliced[..take].to_vec()
+    Ok(sliced[..take].to_vec())
 }
 
-/// 解析探测输出并应用 Final v2.2 §3.4.5 严格判态规则（含 watchdog SIGKILL 写 timed_out 后杀 RUNNER 路径）。
+/// 解析探测输出并应用 Final v2.2 §3.4.5 严格判态规则（强校验哨兵与字段完整性，防止截断输出误判 `KILLED_OR_LOST`）。
 pub fn parse_detached_probe_output(
     raw: &str,
     dd_slice_params: Option<(usize, usize, usize, usize)>,
 ) -> Result<DetachedProbeResult, String> {
     let mut missing = false;
+    let mut saw_alive = false;
+    let mut saw_end = false;
     let mut alive = false;
     let mut has_exit = false;
     let mut exit_val = String::new();
@@ -398,6 +472,7 @@ pub fn parse_detached_probe_output(
             continue;
         }
         if trimmed == "---CATIO_END---" {
+            saw_end = true;
             break;
         }
         match sec {
@@ -405,6 +480,7 @@ pub fn parse_detached_probe_output(
                 if let Some(v) = trimmed.strip_prefix("MISSING=") {
                     missing = v == "1";
                 } else if let Some(v) = trimmed.strip_prefix("ALIVE=") {
+                    saw_alive = true;
                     alive = v == "1";
                 } else if let Some(v) = trimmed.strip_prefix("HAS_EXIT=") {
                     has_exit = v == "1";
@@ -423,17 +499,25 @@ pub fn parse_detached_probe_output(
         }
     }
 
+    if !saw_end && !missing {
+        return Err("detached probe output incomplete or missing end sentinel".into());
+    }
+
     if missing {
         return Ok(DetachedProbeResult {
             status: JobStatus::Completed,
             exit_code: None,
             exit_signal: Some("DIR_MISSING".into()),
-            error: Some("remote detached job directory disappeared (host rebooted or /tmp cleaned)".into()),
+            error: Some("remote detached job directory disappeared or did not match job identity (host rebooted, /tmp cleaned, or wrong host)".into()),
             stdout_size: 0,
             stderr_size: 0,
             stdout_bytes: None,
             stderr_bytes: None,
         });
+    }
+
+    if !saw_alive {
+        return Err("detached probe output missing ALIVE status".into());
     }
 
     let (status, exit_code, exit_signal, error) = if has_exit {
@@ -470,8 +554,8 @@ pub fn parse_detached_probe_output(
         dd_slice_params
     {
         (
-            Some(decode_dd_base64_slice(&out_b64, out_head_skip, out_lim)),
-            Some(decode_dd_base64_slice(&err_b64, err_head_skip, err_lim)),
+            Some(decode_dd_base64_slice(&out_b64, out_head_skip, out_lim)?),
+            Some(decode_dd_base64_slice(&err_b64, err_head_skip, err_lim)?),
         )
     } else {
         (None, None)
@@ -489,7 +573,11 @@ pub fn parse_detached_probe_output(
     })
 }
 
-/// 将读取的原始字节按 UTF-8 边界对齐（未终态且尚未到达文件尾时尾部逆向回退 ≤3 字节）。
+/// 将读取的原始字节按 UTF-8 边界对齐：
+/// - 终态且已到文件尾：按 lossy 全量交付；
+/// - 未终态且当前只有 `< 4` 字节的尾部不完整多字节序列（`safe == 0 && reached_end && raw.len() < 4`）：
+///   暂不吐 `\u{FFFD}`、不推进 `next_offset`，等后续字节到达后再解码；
+/// - 其余情况若 `safe == 0`（如起始就是非法字节且已 `>= 4` 字节）正常推进避免活锁。
 pub fn align_detached_bytes(raw: &[u8], offset: u64, total_size: u64, is_terminal: bool) -> (String, u64, bool) {
     if raw.is_empty() {
         return (String::new(), offset, offset < total_size);
@@ -499,7 +587,15 @@ pub fn align_detached_bytes(raw: &[u8], offset: u64, total_size: u64, is_termina
         raw.len()
     } else {
         let safe = utf8_safe_prefix_len(raw);
-        if safe == 0 { raw.len() } else { safe }
+        if safe == 0 {
+            if reached_end && raw.len() < 4 {
+                // 等待多字节 UTF-8 字符的剩余字节到达，绝不提前吐 U+FFFD。
+                return (String::new(), offset, false);
+            }
+            raw.len()
+        } else {
+            safe
+        }
     };
     let next = offset.saturating_add(aligned as u64);
     (
@@ -509,7 +605,7 @@ pub fn align_detached_bytes(raw: &[u8], offset: u64, total_size: u64, is_termina
     )
 }
 
-/// SFTP 优先增量读：`seek(offset) + read(limit)`（带 15s 单次超时与取消）。
+/// SFTP 优先增量读：`seek(offset) + read(limit)`（透传 `CancellationToken`，带 15s 单次读超时）。
 pub async fn sftp_read_range_bounded(
     mgr: &SessionManager,
     session_id: &str,
@@ -521,14 +617,26 @@ pub async fn sftp_read_range_bounded(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
-    let mut f = sftp
-        .open_with_flags(remote_path, russh_sftp::protocol::OpenFlags::READ)
-        .await
-        .map_err(|e| SshError::Sftp(e.to_string()))?;
-    f.seek(SeekFrom::Start(offset))
-        .await
-        .map_err(|e| SshError::Sftp(e.to_string()))?;
+    let sftp = crate::ssh::sftp_transfer::open_sftp_with_cancel(mgr, session_id, cancel).await?;
+    let mut f = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(SshError::Cancelled),
+        res = tokio::time::timeout(
+            SFTP_READ_TIMEOUT,
+            sftp.open_with_flags(remote_path, russh_sftp::protocol::OpenFlags::READ),
+        ) => {
+            res.map_err(|_| SshError::Io("sftp open timed out".into()))?
+               .map_err(|e| SshError::Sftp(e.to_string()))?
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(SshError::Cancelled),
+        res = tokio::time::timeout(SFTP_READ_TIMEOUT, f.seek(SeekFrom::Start(offset))) => {
+            res.map_err(|_| SshError::Io("sftp seek timed out".into()))?
+               .map_err(|e| SshError::Sftp(e.to_string()))?;
+        }
+    };
     let mut out = Vec::with_capacity(limit.min(64 * 1024));
     let mut buf = vec![0u8; 32 * 1024];
     while out.len() < limit {
@@ -550,9 +658,12 @@ pub async fn sftp_read_range_bounded(
 }
 
 /// 构造 Detached 安全取消脚本：
-/// - 严格在 Rust 侧校验 `pid >= 2`（以及隔离模式下 `pgid >= 2`），杜绝 `kill -TERM -1` 核平用户进程！
-/// - **不带 `--`** 执行 `kill -<SIG> -$PGID`（POSIX 规范中 `kill -TERM -- -PGID` 在部分 shell 异常）；
-/// - 最多观察 2s，若仍存活且 `force && signal != Kill` 再升级 `KILL` 观察 2s，最后 `kill -0` 回报 `KILLED_CONFIRMED`。
+/// - 严格在 Rust 侧校验 `pid >= 2` / `pgid >= 2` / `child_pid >= 2`，杜绝 `kill -TERM -1`；
+/// - 远端先硬核验 `[ -d "$DIR" ] && [ -f "$DIR/pgid" ]` 且前三字段精确匹配，防主机重启/PID 复用/错主机盲杀！
+/// - 先用 `kill -USR1 $WD_PID` 拆除 Watchdog（防留孤儿在超时后误杀复用 PGID）；
+/// - 隔离模式对全进程组 `-$PGID` 发信号并以 `kill -0 -$PGID` 判全组存活（绝不因外层 RUNNER 先死假阳性）；
+/// - `nohup` 非隔离模式精准对 `CHILD_PID` 发信号与判活（绝不漏杀用户子进程）；
+/// - 按小数 `sleep` 能力动态缩放轮询次数，确保无论 Linux/macOS/BusyBox 2s 后必升级 `SIGKILL`。
 pub fn build_detached_cancel_script(
     meta: &DetachedMeta,
     signal: CancelSignal,
@@ -561,24 +672,26 @@ pub fn build_detached_cancel_script(
     if !is_valid_detached_dir(&meta.remote_dir) {
         return Err(format!("invalid detached directory: '{}'", meta.remote_dir));
     }
-    let target = if meta.process_group_isolated {
+    let (target, check_target) = if meta.process_group_isolated {
         if meta.pgid < 2 {
             return Err(format!(
                 "refusing to signal unsafe pgid {} (must be >= 2)",
                 meta.pgid
             ));
         }
-        format!("-{}", meta.pgid)
+        let g = format!("-{}", meta.pgid);
+        (g.clone(), g)
     } else {
-        if meta.pid < 2 {
+        let target_pid = if meta.child_pid >= 2 { meta.child_pid } else { meta.pid };
+        if target_pid < 2 {
             return Err(format!(
                 "refusing to signal unsafe pid {} (must be >= 2)",
-                meta.pid
+                target_pid
             ));
         }
-        format!("{}", meta.pid)
+        let p = format!("{target_pid}");
+        (p.clone(), p)
     };
-    let check_pid = if meta.pid >= 2 { meta.pid } else { meta.pgid };
     let sig_name = match signal {
         CancelSignal::Int => "INT",
         CancelSignal::Term => "TERM",
@@ -587,48 +700,98 @@ pub fn build_detached_cancel_script(
     };
     let qdir = shell_quote_posix(&meta.remote_dir);
     let do_force = if force && signal != CancelSignal::Kill { 1 } else { 0 };
+    let iso_str = if meta.process_group_isolated { "1" } else { "0" };
+    let wd_disarm = if meta.watchdog_pid >= 2 {
+        format!("kill -USR1 {} 2>/dev/null || true", meta.watchdog_pid)
+    } else {
+        ":".to_string()
+    };
+    let wd_kill = if meta.watchdog_pid >= 2 {
+        format!("kill -KILL {} 2>/dev/null || true", meta.watchdog_pid)
+    } else {
+        ":".to_string()
+    };
 
     Ok(format!(
         r#"DIR={qdir}
-if [ -f "$DIR/exit.code" ]; then
+if [ ! -d "$DIR" ] || [ ! -f "$DIR/pgid" ]; then
+  echo "DIR_MISMATCH=1"
+  exit 0
+fi
+read -r F_PID F_PGID F_ISO _ < "$DIR/pgid" 2>/dev/null || true
+if [ "$F_PID" != "{pid}" ] || [ "$F_PGID" != "{pgid}" ] || [ "$F_ISO" != "{iso_str}" ]; then
+  echo "DIR_MISMATCH=1"
+  exit 0
+fi
+{wd_disarm}
+if ! kill -0 {check_target} 2>/dev/null; then
   echo "KILLED_CONFIRMED=1"
   exit 0
 fi
 kill -{sig_name} {target} 2>/dev/null || true
+USE_FRAC=""
 i=0
-while [ "$i" -lt 20 ]; do
-  if [ -f "$DIR/exit.code" ] || ! kill -0 {check_pid} 2>/dev/null; then
+MAX_I=20
+while [ "$i" -lt "$MAX_I" ]; do
+  if ! kill -0 {check_target} 2>/dev/null; then
     echo "KILLED_CONFIRMED=1"
     exit 0
   fi
-  sleep 0.1 2>/dev/null || sleep 1
+  if [ -z "$USE_FRAC" ]; then
+    if sleep 0.1 2>/dev/null; then
+      USE_FRAC=1
+      MAX_I=20
+    else
+      USE_FRAC=0
+      MAX_I=2
+      sleep 1
+    fi
+  elif [ "$USE_FRAC" = "1" ]; then
+    sleep 0.1
+  else
+    sleep 1
+  fi
   i=$((i + 1))
 done
 if [ "{do_force}" = "1" ]; then
+  {wd_kill}
   kill -KILL {target} 2>/dev/null || true
   i=0
-  while [ "$i" -lt 20 ]; do
-    if [ -f "$DIR/exit.code" ] || ! kill -0 {check_pid} 2>/dev/null; then
+  while [ "$i" -lt "$MAX_I" ]; do
+    if ! kill -0 {check_target} 2>/dev/null; then
       echo "KILLED_CONFIRMED=1"
       exit 0
     fi
-    sleep 0.1 2>/dev/null || sleep 1
+    if [ "$USE_FRAC" = "1" ]; then sleep 0.1; else sleep 1; fi
     i=$((i + 1))
   done
 fi
-if [ -f "$DIR/exit.code" ] || ! kill -0 {check_pid} 2>/dev/null; then
+if ! kill -0 {check_target} 2>/dev/null; then
   echo "KILLED_CONFIRMED=1"
 else
   echo "KILLED_CONFIRMED=0"
 fi
-"#
+"#,
+        pid = meta.pid,
+        pgid = meta.pgid,
     ))
 }
 
+pub fn parse_detached_cancel_outcome(stdout: &str) -> DetachedCancelOutcome {
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t == "DIR_MISMATCH=1" {
+            return DetachedCancelOutcome::DirMismatch;
+        }
+        if t == "KILLED_CONFIRMED=1" {
+            return DetachedCancelOutcome::Confirmed;
+        }
+    }
+    DetachedCancelOutcome::StillAlive
+}
+
 pub fn parse_killed_confirmed(stdout: &str) -> bool {
-    stdout
-        .lines()
-        .any(|l| l.trim() == "KILLED_CONFIRMED=1")
+    parse_detached_cancel_outcome(stdout) == DetachedCancelOutcome::Confirmed
 }
 
 /// 构造过期 Detached 作业目录的受控清理命令（经 `is_valid_detached_dir` 双重护栏）。
@@ -663,6 +826,8 @@ mod tests {
             pid: 100,
             pgid: 1,
             process_group_isolated: true,
+            child_pid: 101,
+            watchdog_pid: 0,
         };
         assert!(build_detached_cancel_script(&bad_pgid, CancelSignal::Term, true).is_err());
 
@@ -671,6 +836,8 @@ mod tests {
             pid: 0,
             pgid: 0,
             process_group_isolated: false,
+            child_pid: 0,
+            watchdog_pid: 0,
         };
         assert!(build_detached_cancel_script(&bad_pid, CancelSignal::Term, true).is_err());
 
@@ -679,15 +846,20 @@ mod tests {
             pid: 4321,
             pgid: 4321,
             process_group_isolated: true,
+            child_pid: 4322,
+            watchdog_pid: 4323,
         };
         let script = build_detached_cancel_script(&good, CancelSignal::Term, true).unwrap();
         assert!(script.contains("kill -TERM -4321"));
         assert!(script.contains("kill -KILL -4321"));
+        assert!(script.contains("kill -0 -4321"));
+        assert!(script.contains("kill -USR1 4323"));
+        assert!(script.contains("DIR_MISMATCH=1"));
         assert!(!script.contains("kill -TERM --"));
     }
 
     #[test]
-    fn parse_probe_output_handles_watchdog_sigkill_without_exit_code_and_dd_head_skip_safely() {
+    fn parse_probe_output_handles_watchdog_sigkill_sentinel_check_and_utf8_hold() {
         // 1) Watchdog SIGKILL 同步杀死了 RUNNER 来不及写 exit.code，但 timed_out=1 已落地 → 必须判 timed_out！
         let raw_to = "ALIVE=0\nHAS_EXIT=0\nEXIT_VAL=\nTIMED_OUT=1\nOUT_SZ=0\nERR_SZ=0\n---CATIO_END---\n";
         let r = parse_detached_probe_output(raw_to, None).unwrap();
@@ -699,13 +871,27 @@ mod tests {
         assert_eq!(r2.status, JobStatus::Completed);
         assert_eq!(r2.exit_signal.as_deref(), Some("KILLED_OR_LOST"));
 
-        // 3) dd 解码长度短于 head_skip 时不得 panic（返回空 Vec）
+        // 3) 截断/空输出缺哨兵必须报错，绝不误判 KILLED_OR_LOST！
+        assert!(parse_detached_probe_output("", None).is_err());
+        assert!(parse_detached_probe_output("ALIVE=0\nHAS_EXIT=0\n", None).is_err());
+
+        // 4) dd 解码长度短于 head_skip 时不得 panic（返回空 Vec）；损坏 base64 必须报错而非静默活锁
         let b64 = base64::engine::general_purpose::STANDARD.encode(b"hi");
         let raw_short = format!(
             "ALIVE=1\nHAS_EXIT=0\nEXIT_VAL=\nTIMED_OUT=0\nOUT_SZ=2\nERR_SZ=0\n---CATIO_OUT---\n{b64}\n---CATIO_ERR---\n---CATIO_END---\n"
         );
         let r3 = parse_detached_probe_output(&raw_short, Some((100, 50, 0, 0))).unwrap();
         assert_eq!(r3.stdout_bytes.unwrap(), Vec::<u8>::new());
+
+        let raw_corrupt = "ALIVE=1\nHAS_EXIT=0\nEXIT_VAL=\nTIMED_OUT=0\nOUT_SZ=10\nERR_SZ=0\n---CATIO_OUT---\n!!!not-base64!!!\n---CATIO_ERR---\n---CATIO_END---\n";
+        assert!(parse_detached_probe_output(raw_corrupt, Some((0, 10, 0, 0))).is_err());
+
+        // 5) 未终态跨包不足 4 字节不完整 UTF-8 不吐 U+FFFD、不推进 offset
+        let partial_han = &"中".as_bytes()[..2];
+        let (text, next, more) = align_detached_bytes(partial_han, 10, 12, false);
+        assert_eq!(text, "");
+        assert_eq!(next, 10);
+        assert!(!more);
     }
 
     /// 真实 POSIX `/bin/sh` 端到端测试（在 macOS/Linux 上直接执行生成的 launcher、watchdog、
@@ -751,7 +937,7 @@ mod tests {
         let mut probe_res = None;
         for _ in 0..40 {
             let probe_script =
-                build_detached_probe_script(&meta.remote_dir, meta.pid, Some((0, 4096, 0, 4096)));
+                build_detached_probe_script(&meta, Some((0, 4096, 0, 4096)));
             let po = Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&probe_script)
@@ -843,7 +1029,7 @@ mod tests {
 
         let mut to_res = None;
         for _ in 0..40 {
-            let probe_script = build_detached_probe_script(&meta3.remote_dir, meta3.pid, None);
+            let probe_script = build_detached_probe_script(&meta3, None);
             let po = Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&probe_script)
@@ -858,5 +1044,61 @@ mod tests {
         }
         let tr = to_res.expect("watchdog must terminate sleeping detached command");
         assert_eq!(tr.status, JobStatus::TimedOut);
+
+        // ── 场景 4（红队 CONC-B1 回归）：用户脚本忽略 SIGTERM → force=false 必须诚实报 StillAlive，
+        //    绝不假阳性 KILLED_CONFIRMED=1；随后 force=true 升级 SIGKILL 真消灭进程组！ ──
+        let mut child4 = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&launcher)
+            .env("TMPDIR", tmp_base.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child4
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"trap '' TERM\necho ready\nsleep 30\n")
+            .unwrap();
+        let out4 = child4.wait_with_output().unwrap();
+        assert!(out4.status.success());
+        let meta4 = parse_detached_launch_output(&String::from_utf8_lossy(&out4.stdout)).unwrap();
+        // 等待子 shell 注册好 trap '' TERM（输出 ready）
+        for _ in 0..40 {
+            if std::fs::read_to_string(std::path::Path::new(&meta4.remote_dir).join("stdout.log"))
+                .unwrap_or_default()
+                .contains("ready")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let cancel_soft = build_detached_cancel_script(&meta4, CancelSignal::Term, false).unwrap();
+        let co_soft = Command::new("/bin/sh").arg("-c").arg(&cancel_soft).output().unwrap();
+        assert_eq!(
+            parse_detached_cancel_outcome(&String::from_utf8_lossy(&co_soft.stdout)),
+            DetachedCancelOutcome::StillAlive,
+            "ignoring SIGTERM with force=false must NOT false-positive as Confirmed: {}",
+            String::from_utf8_lossy(&co_soft.stdout)
+        );
+        let cancel_hard = build_detached_cancel_script(&meta4, CancelSignal::Term, true).unwrap();
+        let co_hard = Command::new("/bin/sh").arg("-c").arg(&cancel_hard).output().unwrap();
+        assert_eq!(
+            parse_detached_cancel_outcome(&String::from_utf8_lossy(&co_hard.stdout)),
+            DetachedCancelOutcome::Confirmed,
+            "force=true must escalate to SIGKILL and terminate the entire process group"
+        );
+
+        // ── 场景 5（红队 SEC-M1 回归）：目录消失或 pgid 不匹配时必须拒发信号并返回 DirMismatch ──
+        let mut fake_meta = meta4.clone();
+        fake_meta.pid = 999_999;
+        let cancel_mismatch = build_detached_cancel_script(&fake_meta, CancelSignal::Kill, true).unwrap();
+        let co_mis = Command::new("/bin/sh").arg("-c").arg(&cancel_mismatch).output().unwrap();
+        assert_eq!(
+            parse_detached_cancel_outcome(&String::from_utf8_lossy(&co_mis.stdout)),
+            DetachedCancelOutcome::DirMismatch
+        );
     }
 }

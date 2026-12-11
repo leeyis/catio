@@ -75,8 +75,19 @@ impl ReconnectControl {
     }
 
     pub(crate) fn mark_connected(&self) {
-        self.phase.store(RECONNECT_CONNECTED, Ordering::Release);
-        self.changed.notify_waiters();
+        // 仅允许从 RECONNECTING 切回 CONNECTED；若已 STOPPED（用户主动断开），绝不覆写复活。
+        if self
+            .phase
+            .compare_exchange(
+                RECONNECTING,
+                RECONNECT_CONNECTED,
+                Ordering::Release,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.changed.notify_waiters();
+        }
     }
 
     pub(crate) fn stop(&self) {
@@ -142,16 +153,18 @@ impl SessionHealth {
     }
 }
 
-/// 会话无锁只读快照（供 `list_hosts` 与作业注册二次验活使用）。
+/// 会话无锁只读快照（供 `list_hosts` 与作业注册/Detached 跨重连目标强校验使用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSnapshot {
     pub host: String,
+    pub port: Option<u16>,
     pub user: String,
     pub health: SessionHealth,
 }
 
 struct SessionMeta {
     host: String,
+    port: Option<u16>,
     user: String,
     disconnected_slot: Arc<StdMutex<Arc<AtomicBool>>>,
     reconnect: Option<Arc<ReconnectControl>>,
@@ -192,6 +205,17 @@ impl SessionManager {
         sess: Session,
         disconnected: Arc<AtomicBool>,
     ) -> (Arc<Mutex<Session>>, Arc<StdMutex<Arc<AtomicBool>>>) {
+        self.insert_with_health_and_port(id, sess, disconnected, None)
+            .await
+    }
+
+    pub async fn insert_with_health_and_port(
+        &self,
+        id: String,
+        sess: Session,
+        disconnected: Arc<AtomicBool>,
+        port: Option<u16>,
+    ) -> (Arc<Mutex<Session>>, Arc<StdMutex<Arc<AtomicBool>>>) {
         let host = sess.host.clone();
         let user = sess.user.clone();
         let disconnected_slot = Arc::new(StdMutex::new(disconnected));
@@ -201,6 +225,7 @@ impl SessionManager {
             id,
             SessionMeta {
                 host,
+                port,
                 user,
                 disconnected_slot: disconnected_slot.clone(),
                 reconnect: None,
@@ -252,6 +277,7 @@ impl SessionManager {
         };
         Some(SessionSnapshot {
             host: entry.host.clone(),
+            port: entry.port,
             user: entry.user.clone(),
             health,
         })
@@ -259,6 +285,16 @@ impl SessionManager {
 
     pub async fn get(&self, id: &str) -> Option<Arc<Mutex<Session>>> {
         self.get_cancellable(id, None).await
+    }
+
+    /// 非阻塞 O(1) 尝试获取已连接会话句柄（仅当 `session_snapshot` 为 `Connected` 且锁立即可得时返回）。
+    /// 供后台 GC 清理等 best-effort 任务使用，绝不等待重连或阻塞调用路径。
+    pub fn try_get_connected(&self, id: &str) -> Option<Arc<Mutex<Session>>> {
+        let snap = self.session_snapshot(id)?;
+        if snap.health != SessionHealth::Connected {
+            return None;
+        }
+        self.sessions.try_lock().ok()?.get(id).cloned()
     }
 
     /// 与 `get_cancellable` 同语义，但使用 `CancellationToken` 实现零轮询延迟取消。

@@ -1046,12 +1046,14 @@ async fn tool_poll_command(ctx: &McpCallContext<'_>, args: &Value) -> Result<Str
         }
         None => None,
     };
+    let host_visible = |sid: &str| ctx.targets.host_visible(sid);
     ctx.jobs
         .poll_job_with_session(
             &ctx.targets.owner(),
             job_id,
             Some(ctx.sessions),
             override_sid.as_deref(),
+            Some(&host_visible),
             wait_ms,
             cursor,
             max_bytes,
@@ -1080,12 +1082,14 @@ async fn tool_cancel_command(ctx: &McpCallContext<'_>, args: &Value) -> Result<S
         }
         None => None,
     };
+    let host_visible = |sid: &str| ctx.targets.host_visible(sid);
     ctx.jobs
         .cancel_job_with_session(
             &ctx.targets.owner(),
             job_id,
             Some(ctx.sessions),
             override_sid.as_deref(),
+            Some(&host_visible),
             signal,
             force,
             &ctx.request_aborted,
@@ -1272,9 +1276,15 @@ async fn tool_list_directory(ctx: &McpCallContext<'_>, args: &Value) -> Result<S
     };
     let conn = args.get("connectionName").and_then(Value::as_str);
     let sid = ctx.targets.resolve_host(conn)?;
-    let res = crate::ssh::sftp::list_directory_mcp(ctx.sessions, &sid, path, limit)
-        .await
-        .map_err(|e| e.to_string())?;
+    let res = crate::ssh::sftp::list_directory_mcp(
+        ctx.sessions,
+        &sid,
+        path,
+        limit,
+        &ctx.request_aborted,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(serde_json::to_string(&res).unwrap_or_default())
 }
 

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use tokio_util::sync::CancellationToken;
 
 use crate::ssh::manager::SessionManager;
 use crate::ssh::SshError;
@@ -113,6 +114,97 @@ pub async fn open_sftp(mgr: &SessionManager, session_id: &str) -> Result<SftpSes
     open_sftp_cancellable(mgr, session_id, None).await
 }
 
+/// 在已获取的 `Session` 上打开 SFTP 子系统并完成握手；任何失败/超时/取消路径显式关闭 channel
+/// （`russh::Channel` 无 `Drop` 自动发 `CHANNEL_CLOSE`，不显式 close 会在无 SFTP 主机上迅速耗尽 MaxSessions）。
+async fn open_sftp_on_session(
+    sess: Arc<tokio::sync::Mutex<crate::ssh::manager::Session>>,
+    cancel_token: Option<&CancellationToken>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<SftpSession, SshError> {
+    let is_cancelled = || {
+        cancel_token.is_some_and(CancellationToken::is_cancelled)
+            || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed))
+    };
+    if is_cancelled() {
+        return Err(SshError::Cancelled);
+    }
+
+    let mut channel = {
+        let guard = sess.lock().await;
+        crate::ssh::exec::open_session_channel_bounded(&guard.handle).await?
+    };
+
+    if is_cancelled() {
+        let _ = channel.close().await;
+        return Err(SshError::Cancelled);
+    }
+
+    if let Err(e) = channel.request_subsystem(true, "sftp").await {
+        let _ = channel.close().await;
+        return Err(SshError::Sftp(e.to_string()));
+    }
+
+    // 等待 RFC 4254 channel-request 应答：若服务端拒绝 sftp 子系统（如 ESXi ash），
+    // 立刻关闭 channel 并快速失败以触发 exec+base64 回退，而非在 SFTP INIT 上死等 REQUEST_STALL_SECS（5 分钟）。
+    let subsys_res = tokio::time::timeout(crate::ssh::exec::OPEN_CHANNEL_TIMEOUT, async {
+        while let Some(msg) = channel.wait().await {
+            if is_cancelled() {
+                return Err(SshError::Cancelled);
+            }
+            match msg {
+                russh::ChannelMsg::Success => return Ok(()),
+                russh::ChannelMsg::Failure => {
+                    return Err(SshError::Sftp("remote rejected sftp subsystem".into()));
+                }
+                russh::ChannelMsg::Close | russh::ChannelMsg::Eof => {
+                    return Err(SshError::Sftp("sftp subsystem channel closed".into()));
+                }
+                _ => {}
+            }
+        }
+        Err(SshError::Sftp("sftp subsystem channel ended".into()))
+    })
+    .await;
+
+    match subsys_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let _ = channel.close().await;
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = channel.close().await;
+            return Err(SshError::Sftp("sftp subsystem request timed out".into()));
+        }
+    }
+
+    if is_cancelled() {
+        let _ = channel.close().await;
+        return Err(SshError::Cancelled);
+    }
+
+    let config = russh_sftp::client::Config {
+        request_timeout_secs: REQUEST_STALL_SECS,
+        ..Default::default()
+    };
+    let init_fut = SftpSession::new_with_config(channel.into_stream(), config);
+    if let Some(tok) = cancel_token {
+        tokio::select! {
+            biased;
+            _ = tok.cancelled() => Err(SshError::Cancelled),
+            res = tokio::time::timeout(std::time::Duration::from_secs(30), init_fut) => {
+                res.map_err(|_| SshError::Sftp("sftp session init timed out".into()))?
+                   .map_err(|e| SshError::Sftp(e.to_string()))
+            }
+        }
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(30), init_fut)
+            .await
+            .map_err(|_| SshError::Sftp("sftp session init timed out".into()))?
+            .map_err(|e| SshError::Sftp(e.to_string()))
+    }
+}
+
 pub async fn open_sftp_cancellable(
     mgr: &SessionManager,
     session_id: &str,
@@ -128,45 +220,26 @@ pub async fn open_sftp_cancellable(
                 SshError::NotFound(session_id.to_string())
             }
         })?;
-    let mut channel = {
-        let guard = sess.lock().await;
-        crate::ssh::exec::open_session_channel_bounded(&guard.handle).await?
-    };
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| SshError::Sftp(e.to_string()))?;
-    // 等待 RFC 4254 channel-request 应答：若服务端拒绝 sftp 子系统（如 ESXi ash），
-    // 立刻快速失败以触发 exec+base64 回退，而非在 SFTP INIT 上死等 REQUEST_STALL_SECS（5 分钟）。
-    tokio::time::timeout(crate::ssh::exec::OPEN_CHANNEL_TIMEOUT, async {
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                russh::ChannelMsg::Success => return Ok(()),
-                russh::ChannelMsg::Failure => {
-                    return Err(SshError::Sftp("remote rejected sftp subsystem".into()));
-                }
-                russh::ChannelMsg::Close | russh::ChannelMsg::Eof => {
-                    return Err(SshError::Sftp("sftp subsystem channel closed".into()));
-                }
-                _ => {}
-            }
-        }
-        Err(SshError::Sftp("sftp subsystem channel ended".into()))
-    })
-    .await
-    .map_err(|_| SshError::Sftp("sftp subsystem request timed out".into()))??;
+    open_sftp_on_session(sess, None, cancel).await
+}
 
-    let config = russh_sftp::client::Config {
-        request_timeout_secs: REQUEST_STALL_SECS,
-        ..Default::default()
-    };
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        SftpSession::new_with_config(channel.into_stream(), config),
-    )
-    .await
-    .map_err(|_| SshError::Sftp("sftp session init timed out".into()))?
-    .map_err(|e| SshError::Sftp(e.to_string()))
+/// 零轮询取消版 `open_sftp`（供 MCP 文件工具与 Detached SFTP 增量读使用，自动重连期间可瞬间取消）。
+pub async fn open_sftp_with_cancel(
+    mgr: &SessionManager,
+    session_id: &str,
+    cancel: &CancellationToken,
+) -> Result<SftpSession, SshError> {
+    let sess = mgr
+        .get_with_cancel(session_id, cancel)
+        .await
+        .ok_or_else(|| {
+            if cancel.is_cancelled() {
+                SshError::Cancelled
+            } else {
+                SshError::NotFound(session_id.to_string())
+            }
+        })?;
+    open_sftp_on_session(sess, Some(cancel), None).await
 }
 
 // ─── 按大小分发（命令层入口）────────────────────────────────────────────────
@@ -313,13 +386,21 @@ where
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+
     on_progress(0);
 
     let mut local = tokio::fs::File::open(local_path)
         .await
         .map_err(|e| SshError::Io(e.to_string()))?;
 
-    // CREATE | TRUNCATE | WRITE：建立/清空远端文件。
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+
+    // CREATE | TRUNCATE | WRITE：建立/清空远端文件（严格在 cancel 检查之后，防已取消仍清零原文件）。
     let mut remote = sftp
         .open_with_flags(
             remote_path,
@@ -711,6 +792,10 @@ where
     F: Fn(u64) + Send + Sync + 'static,
 {
     use tokio::io::AsyncWriteExt;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
 
     on_progress(0);
 

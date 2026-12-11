@@ -1161,3 +1161,228 @@ async fn token_revocation_aborts_slow_body_read_null_id_and_rejects_malformed_he
         "id:null call must be cancelled upon token revocation, got: {resp}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redteam_large_dd_awk_port_mismatch_symlink_dir_and_disconnected_detached_cancel() {
+    let (base, _addr) = start().await;
+    let admin = jar();
+    invoke(&admin, &base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
+    let (_, tok) = invoke(&admin, &base, "mcp_token_get", json!({})).await;
+    let token = tok["token"].as_str().unwrap().to_string();
+
+    let root_a = tempfile::tempdir().unwrap();
+    let root_b = tempfile::tempdir().unwrap();
+    let addr_a = test_server::start_with_real_sh(root_a.path().to_path_buf(), false).await;
+    let addr_b_nosftp = test_server::start_with_real_sh(root_b.path().to_path_buf(), true).await;
+    assert_ne!(addr_a.port(), addr_b_nosftp.port());
+
+    let (st_a, res_a) = invoke(
+        &admin,
+        &base,
+        "ssh_connect",
+        json!({
+            "name": "box-a",
+            "args": {
+                "host": addr_a.ip().to_string(),
+                "port": addr_a.port(),
+                "user": test_server::TEST_USER,
+                "auth": { "method": "password" },
+                "secret": test_server::TEST_PW
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_a, 200, "{res_a}");
+    let sid_a = res_a["sessionId"].as_str().unwrap().to_string();
+
+    let (st_b, res_b) = invoke(
+        &admin,
+        &base,
+        "ssh_connect",
+        json!({
+            "name": "box-b-nosftp",
+            "args": {
+                "host": addr_b_nosftp.ip().to_string(),
+                "port": addr_b_nosftp.port(),
+                "user": test_server::TEST_USER,
+                "auth": { "method": "password" },
+                "secret": test_server::TEST_PW
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_b, 200, "{res_b}");
+
+    // 1) CONC-B2 回归：no_sftp 主机 Detached 输出 >220 KiB，poll_command(maxBytes=262144)
+    //    走 dd|base64 + run_raw_bytes_on_manager 必须无损读满且零活锁！
+    let big_job = mcp_tool_call(
+        &base,
+        &token,
+        "execute_command",
+        json!({
+            "connectionName": "box-b-nosftp",
+            "cmdString": "awk 'BEGIN{for(i=0;i<23000;i++) printf \"L%08d\\n\", i}'",
+            "detach": true,
+            "waitMs": 0
+        }),
+    )
+    .await;
+    assert_eq!(big_job["status"], "running");
+    let big_jid = big_job["jobId"].as_str().unwrap().to_string();
+    let mut big_out = String::new();
+    let mut big_done = false;
+    for _ in 0..15 {
+        let p = mcp_tool_call(
+            &base,
+            &token,
+            "poll_command",
+            json!({
+                "jobId": big_jid,
+                "waitMs": 1000,
+                "maxBytes": 262_144
+            }),
+        )
+        .await;
+        if let Some(s) = p["stdout"].as_str() {
+            big_out.push_str(s);
+        }
+        if p["status"] == "completed" && p.get("hasMore").and_then(Value::as_bool) != Some(true) {
+            big_done = true;
+            break;
+        }
+    }
+    assert!(big_done, "220 KiB detached dd|base64 must converge without livelock");
+    assert_eq!(big_out.len(), 23_000 * 10, "must receive all 230,000 bytes intact without truncation marker");
+    assert!(!big_out.contains("... [truncated:"));
+
+    // 2) SEC-M1 回归：同 127.0.0.1 但不同端口（box-a vs box-b-nosftp）跨重连覆盖必须被拒！
+    let a_job = mcp_tool_call(
+        &base,
+        &token,
+        "execute_command",
+        json!({
+            "connectionName": "box-a",
+            "cmdString": "sleep 30",
+            "detach": true,
+            "waitMs": 0
+        }),
+    )
+    .await;
+    let a_jid = a_job["jobId"].as_str().unwrap().to_string();
+    let (_, wrong_port_poll) = post_mcp(
+        &base,
+        &token,
+        json!({
+            "jsonrpc": "2.0", "id": 91, "method": "tools/call",
+            "params": {
+                "name": "poll_command",
+                "arguments": { "jobId": a_jid, "connectionName": "box-b-nosftp", "waitMs": 0 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(wrong_port_poll["result"]["isError"], true);
+    let err_txt = wrong_port_poll["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_txt.contains("does not match detached job target"),
+        "different port on same 127.0.0.1 must be rejected: {err_txt}"
+    );
+
+    // 3) CONC-B2 + CONC-M4 回归：>2 MiB 且文件名含 `=`（env=prod.log），read_remote_file(startLine=1, maxBytes=320000)
+    //    必须走 `awk < <path>` + `run_raw_bytes_on_manager` 返回完整 320,000 字节且零篡改！
+    let eq_file = root_a.path().join("env=prod.log");
+    let mut big_buf = String::with_capacity(2_300_000);
+    for i in 1..=230_000u32 {
+        use std::fmt::Write;
+        let _ = writeln!(&mut big_buf, "R{:08}", i);
+    }
+    assert!(big_buf.len() > 2 * 1024 * 1024);
+    std::fs::write(&eq_file, big_buf.as_bytes()).unwrap();
+
+    let read_big = mcp_tool_call(
+        &base,
+        &token,
+        "read_remote_file",
+        json!({
+            "connectionName": "box-a",
+            "path": eq_file.to_string_lossy(),
+            "startLine": 1,
+            "maxBytes": 320_000
+        }),
+    )
+    .await;
+    assert_eq!(read_big["bytesReturned"], 320_000);
+    assert_eq!(read_big["truncated"], true);
+    let got_content = read_big["content"].as_str().unwrap();
+    assert!(got_content.starts_with("R00000001\n"));
+    assert!(
+        !got_content.contains("... [truncated:"),
+        "read_remote_file >256 KiB must NOT be corrupted by HeadTailBuffer"
+    );
+
+    // 4) CONC-M5 回归：list_directory 对目录软链必须解引用列出内部文件！
+    let real_sub = root_a.path().join("real_subdir");
+    std::fs::create_dir_all(&real_sub).unwrap();
+    std::fs::write(real_sub.join("inside.txt"), b"ok").unwrap();
+    let link_sub = root_a.path().join("link_subdir");
+    std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+    let listed = mcp_tool_call(
+        &base,
+        &token,
+        "list_directory",
+        json!({
+            "connectionName": "box-a",
+            "path": link_sub.to_string_lossy()
+        }),
+    )
+    .await;
+    let names: Vec<&str> = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"inside.txt"),
+        "list_directory on symlinked dir must list target entries, got: {listed}"
+    );
+
+    // 5) 先正常取消 a_job 清理掉远端进程，再测试原会话关闭后取消失联 Detached 作业不锁死槽位！
+    let a_cancelled = mcp_tool_call(
+        &base,
+        &token,
+        "cancel_command",
+        json!({ "jobId": a_jid }),
+    )
+    .await;
+    assert_eq!(a_cancelled["status"], "cancelled");
+    assert_eq!(a_cancelled["killedConfirmed"], true);
+
+    // 启动短作业后立即关闭原会话，再不带 connectionName 调用 cancel_command 必须释放本地槽位并报 killedConfirmed=false
+    let orphan_job = mcp_tool_call(
+        &base,
+        &token,
+        "execute_command",
+        json!({
+            "connectionName": "box-a",
+            "cmdString": "sleep 1",
+            "detach": true,
+            "waitMs": 0
+        }),
+    )
+    .await;
+    let orphan_jid = orphan_job["jobId"].as_str().unwrap().to_string();
+    let (st_dc, _) = invoke(&admin, &base, "ssh_disconnect", json!({ "sessionId": sid_a })).await;
+    assert_eq!(st_dc, 200);
+
+    let local_rel = mcp_tool_call(
+        &base,
+        &token,
+        "cancel_command",
+        json!({ "jobId": orphan_jid }),
+    )
+    .await;
+    assert_eq!(local_rel["status"], "cancelled");
+    assert_eq!(local_rel["killedConfirmed"], false);
+}

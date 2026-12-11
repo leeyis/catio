@@ -985,7 +985,7 @@ pub async fn ssh_connect(
 
     let session_id = SESS_IDS.next();
     let (session, disconnected_slot) = mgr
-        .insert_with_health(
+        .insert_with_health_and_port(
             session_id.clone(),
             Session {
                 handle,
@@ -997,6 +997,7 @@ pub async fn ssh_connect(
                 _jump: jump,
             },
             disconnected,
+            Some(args.port),
         )
         .await;
 

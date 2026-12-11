@@ -555,9 +555,13 @@ fn user_delete(st: &AppState, args: &Value, actor: &User) -> Response {
     match st.auth.delete_user(id) {
         Ok(()) => {
             // Invalidate the deleted user's live sessions, cancel in-flight MCP calls & attached jobs,
-            // and asynchronously disconnect all live SSH sessions & DB connections owned by this user.
+            // purge their detached job records (sending best-effort remote cancellation before SSH
+            // teardown), and asynchronously disconnect all live SSH sessions & DB connections.
             purge_user_sessions(st, id);
             revoke_user_mcp(st, id);
+            let detached_to_cancel = st
+                .jobs
+                .purge_owner_detached_jobs(&crate::mcp::core::McpOwner::User(id));
 
             let ssh_ids: Vec<String> = {
                 let mut owners = st.ssh_owners.lock().unwrap();
@@ -591,10 +595,27 @@ fn user_delete(st: &AppState, args: &Value, actor: &User) -> Response {
                 }
                 ids
             };
-            if !ssh_ids.is_empty() || !conn_ids.is_empty() {
+            if !ssh_ids.is_empty() || !conn_ids.is_empty() || !detached_to_cancel.is_empty() {
                 let ssh_mgr = st.ssh.clone();
                 let conn_mgr = st.conns.clone();
                 tokio::spawn(async move {
+                    // Best-effort: signal active detached jobs before tearing down the user's SSH sessions.
+                    for (sid, meta) in detached_to_cancel {
+                        if let Ok(script) = crate::ssh::detached::build_detached_cancel_script(
+                            &meta,
+                            crate::ssh::jobs::CancelSignal::Kill,
+                            true,
+                        ) {
+                            if let Some(sess) = ssh_mgr.try_get_connected(&sid) {
+                                let _ = crate::ssh::exec::run_on_session(
+                                    &sess,
+                                    &script,
+                                    Some(Duration::from_secs(3)),
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     for sid in ssh_ids {
                         ssh_mgr.remove_monitor(&sid).await;
                         if let Some(sess) = ssh_mgr.remove(&sid).await {
@@ -1246,7 +1267,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let (handle, fingerprint, forwarded, jump, host_key_trusted, disconnected) =
                 connect_checked_with_health(&a, Some(dir.as_path())).await.map_err(estr)?;
             let session_id = WEB_SSH_IDS.next();
-            st.ssh.insert_with_health(
+            st.ssh.insert_with_health_and_port(
                 session_id.clone(),
                 SshSession {
                     handle,
@@ -1257,6 +1278,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
                     _jump: jump,
                 },
                 disconnected,
+                Some(a.port),
             ).await;
             st.ssh_owners.lock().unwrap().insert(session_id.clone(), actor.id); // record owner
             // MCP meta: display name is the top-level sibling of `args`; host from the ConnectArgs.

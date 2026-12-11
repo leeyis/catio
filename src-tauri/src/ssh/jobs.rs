@@ -22,13 +22,15 @@ use crate::mcp::core::McpOwner;
 use crate::mcp::redact::redact_text;
 use crate::ssh::detached::{
     align_detached_bytes, build_detached_cancel_script, build_detached_cleanup_cmd,
-    build_detached_launcher_script, build_detached_probe_script, parse_detached_launch_output,
-    parse_detached_probe_output, parse_killed_confirmed, sftp_read_range_bounded, DetachedMeta,
+    build_detached_launcher_script, build_detached_probe_script, parse_detached_cancel_outcome,
+    parse_detached_launch_output, parse_detached_probe_output, sftp_read_range_bounded,
+    DetachedCancelOutcome, DetachedMeta,
 };
 use crate::ssh::exec::{
-    open_exec_on_manager, run_structured_on_manager, split_dual_budget, strip_ansi_simple,
-    utf8_safe_prefix_len, ExecOptions, ExecReadHalf, ExecTermStatus, ExecWriteHalf,
-    DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES, MIN_MAX_OUTPUT_BYTES, STDIN_MAX_BYTES,
+    open_exec_on_manager, run_raw_bytes_on_manager, run_structured_on_manager, split_dual_budget,
+    strip_ansi_simple, utf8_safe_prefix_len, ExecOptions, ExecReadHalf, ExecTermStatus,
+    ExecWriteHalf, DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES, MIN_MAX_OUTPUT_BYTES,
+    STDIN_MAX_BYTES,
 };
 use crate::ssh::manager::{SessionHealth, SessionManager};
 use crate::ssh::SshError;
@@ -170,7 +172,16 @@ impl RingLogBuffer {
         } else {
             let safe = utf8_safe_prefix_len(&chunk);
             if safe == 0 && !chunk.is_empty() {
-                // 仅在极端 limit < 4 时才可能发生；正常单路保底 >= 256 绝不命中。
+                if reached_end && chunk.len() < 4 {
+                    // 未终态且当前末尾仅到达不完整多字节 UTF-8 前导字节（<4B）：暂不吐 U+FFFD、
+                    // 不推进游标，等后续字节到达后完整解码。
+                    return RingReadSlice {
+                        text: String::new(),
+                        next_offset: eff_start,
+                        dropped_bytes,
+                        more_available: false,
+                    };
+                }
                 chunk.len()
             } else {
                 safe
@@ -186,12 +197,13 @@ impl RingLogBuffer {
         }
     }
 
-    /// 取末尾最近一行去 ANSI + 脱敏后的单行摘要（供 SSE `notifications/progress`）。
+    /// 取末尾最近一行去 ANSI + 脱敏后的单行摘要（扩大至 16 KiB 扫描窗口，防长 PEM 私钥跨窗泄露）。
     pub fn latest_line_preview(&self, max_chars: usize) -> Option<String> {
         if self.buf.is_empty() {
             return None;
         }
-        let take = self.buf.len().min(512);
+        const PREVIEW_SCAN_BYTES: usize = 16 * 1024;
+        let take = self.buf.len().min(PREVIEW_SCAN_BYTES);
         let skip = self.buf.len() - take;
         let bytes: Vec<u8> = self.buf.iter().skip(skip).copied().collect();
         let raw = String::from_utf8_lossy(&bytes);
@@ -489,6 +501,7 @@ struct JobEntry {
     owner: McpOwner,
     session_id: String,
     host: String,
+    port: Option<u16>,
     user: String,
     cmd_preview: String,
     mode: JobMode,
@@ -505,6 +518,37 @@ struct JobTable {
     jobs: HashMap<String, Arc<JobEntry>>,
     attached_slots: HashMap<String, usize>,
     owner_active: HashMap<McpOwner, usize>,
+    /// 由 `gc_locked` 排队的待删远端 Detached 目录，在任意带 `SessionManager` 的异步入口非阻塞异步派发清理。
+    pending_cleanups: Vec<(String, String)>,
+}
+
+/// RAII 槽位守护（Detached）：无论启动期校验失败、取消还是 panic，drop 时必归还 `owner_active`；
+/// 成功插入 `tbl.jobs` 后调用 `disarm()` 由 `JobEntry` 接管生命周期。
+struct DetachedSlotGuard {
+    inner: Arc<StdMutex<JobTable>>,
+    owner: McpOwner,
+    armed: bool,
+}
+
+impl DetachedSlotGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DetachedSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = tbl.owner_active.get_mut(&self.owner) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                tbl.owner_active.remove(&self.owner);
+            }
+        }
+    }
 }
 
 /// RAII 槽位守护：无论 `open_exec` 失败、二次验活失败还是后台 pump 结束，drop 时必归还槽位。
@@ -571,8 +615,8 @@ impl McpJobManager {
     }
 
     /// 清理超过 30m TTL 或超出每 owner 32 条上限的已完结历史作业（持 `inner` 锁内单向读 `entry.state`），
-    /// 返回被回收的 Detached `(session_id, remote_dir)` 列表供锁外异步安全清理远端目录。
-    fn gc_locked(tbl: &mut JobTable) -> Vec<(String, String)> {
+    /// 将被回收的 Detached `(session_id, remote_dir)` 追加进 `tbl.pending_cleanups`，由后续异步入口非阻塞派发删除。
+    fn gc_locked(tbl: &mut JobTable) {
         let now = Instant::now();
         let mut completed_by_owner: HashMap<McpOwner, Vec<(Instant, String)>> = HashMap::new();
         let mut to_remove = Vec::new();
@@ -603,33 +647,36 @@ impl McpJobManager {
             }
         }
 
-        let mut detached_dirs = Vec::new();
         for id in to_remove {
             if let Some(entry) = tbl.jobs.remove(&id) {
                 if let Some(ref d_lock) = entry.detached {
                     let rt = d_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    detached_dirs.push((rt.active_session_id.clone(), rt.meta.remote_dir.clone()));
+                    if tbl.pending_cleanups.len() < 128 {
+                        tbl.pending_cleanups
+                            .push((rt.active_session_id.clone(), rt.meta.remote_dir.clone()));
+                    }
                 }
             }
         }
-        detached_dirs
     }
 
-    /// 异步触发被 GC 清理的远端 Detached 目录安全删除（仅针对通过 `is_valid_detached_dir` 校验的目录）。
-    async fn cleanup_detached_dirs(sessions: &SessionManager, dirs: Vec<(String, String)>) {
+    /// 同步非阻塞取出并异步派发所有待删远端 Detached 目录（仅对当前立即可用的 `Connected` 会话
+    /// 在后台 `tokio::spawn` 短超时 3s 执行，绝不等待重连会话、绝不阻塞请求路径）。
+    fn drain_and_spawn_detached_cleanups(&self, sessions: &SessionManager) {
+        let dirs: Vec<(String, String)> = {
+            let mut tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut tbl.pending_cleanups)
+        };
         for (sid, dir) in dirs {
             let Some(cmd) = build_detached_cleanup_cmd(&dir) else {
                 continue;
             };
-            if sessions.session_snapshot(&sid).is_none() {
-                continue;
-            }
-            if let Some(sess) = sessions.get_with_cancel(&sid, &CancellationToken::new()).await {
+            if let Some(sess) = sessions.try_get_connected(&sid) {
                 tokio::spawn(async move {
                     let _ = crate::ssh::exec::run_on_session(
                         &sess,
                         &cmd,
-                        Some(Duration::from_secs(5)),
+                        Some(Duration::from_secs(3)),
                     )
                     .await;
                 });
@@ -637,9 +684,9 @@ impl McpJobManager {
         }
     }
 
-    fn reserve_detached_owner_slot(&self, owner: &McpOwner) -> Result<Vec<(String, String)>, String> {
+    fn reserve_detached_owner_slot(&self, owner: &McpOwner) -> Result<DetachedSlotGuard, String> {
         let mut tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let cleaned = Self::gc_locked(&mut tbl);
+        Self::gc_locked(&mut tbl);
         let cur_owner = tbl.owner_active.get(owner).copied().unwrap_or(0);
         if cur_owner >= MAX_ACTIVE_PER_OWNER {
             return Err(format!(
@@ -647,7 +694,54 @@ impl McpJobManager {
             ));
         }
         *tbl.owner_active.entry(owner.clone()).or_insert(0) += 1;
-        Ok(cleaned)
+        Ok(DetachedSlotGuard {
+            inner: self.inner.clone(),
+            owner: owner.clone(),
+            armed: true,
+        })
+    }
+
+    /// 删除用户时清除该用户全部 Detached 作业记录并归还其 `owner_active` 槽位，
+    /// 返回活跃作业的 `(active_session_id, DetachedMeta)` 供调用方在断开 SSH 前 best-effort 远端终止。
+    pub fn purge_owner_detached_jobs(&self, owner: &McpOwner) -> Vec<(String, DetachedMeta)> {
+        let mut tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<String> = tbl
+            .jobs
+            .iter()
+            .filter(|(_, e)| &e.owner == owner && e.mode == JobMode::Detached)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut active_to_cancel = Vec::new();
+        let mut released_slots = 0usize;
+        for id in ids {
+            if let Some(entry) = tbl.jobs.remove(&id) {
+                if let Some(ref d_lock) = entry.detached {
+                    let mut rt = d_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !rt.slot_released {
+                        rt.slot_released = true;
+                        released_slots += 1;
+                    }
+                    let is_term = entry
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .status
+                        .is_terminal();
+                    if !is_term {
+                        active_to_cancel.push((rt.active_session_id.clone(), rt.meta.clone()));
+                    }
+                }
+            }
+        }
+        if released_slots > 0 {
+            if let Some(c) = tbl.owner_active.get_mut(owner) {
+                *c = c.saturating_sub(released_slots);
+                if *c == 0 {
+                    tbl.owner_active.remove(owner);
+                }
+            }
+        }
+        active_to_cancel
     }
 
     fn release_owner_slot_raw(&self, owner: &McpOwner) {
@@ -712,14 +806,25 @@ impl McpJobManager {
         })
     }
 
-    /// 供 `list_hosts` 展示该会话下当前属于 `owner` 的活跃作业数量。
+    /// 供 `list_hosts` 展示该会话下当前属于 `owner` 的活跃作业数量（Detached 作业按当前 `active_session_id` 归属）。
     pub fn active_jobs_for_session(&self, owner: &McpOwner, session_id: &str) -> usize {
         let tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         tbl.jobs
             .values()
             .filter(|e| {
-                &e.owner == owner
-                    && e.session_id == session_id
+                if &e.owner != owner {
+                    return false;
+                }
+                let matches_sid = if let Some(ref d_lock) = e.detached {
+                    d_lock
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .active_session_id
+                        == session_id
+                } else {
+                    e.session_id == session_id
+                };
+                matches_sid
                     && !e
                         .state
                         .lock()
@@ -851,8 +956,9 @@ impl McpJobManager {
             return Err("host is reconnecting; retry later".into());
         }
 
-        // 1. 先在表锁内预占单会话 Attached 槽位（RAII guard 保护失败自动归还）。
+        // 1. 先在表锁内预占单会话 Attached 槽位（RAII guard 保护失败自动归还），顺带非阻塞派发 GC 清理。
         let slot_guard = self.reserve_attached_slot(&req.owner, &req.session_id)?;
+        self.drain_and_spawn_detached_cleanups(sessions);
 
         // 2. 锁外开 exec channel：
         //    - `waitMs == 0` 时给 `open_exec_on_manager` 默认 10s（由 `OPEN_CHANNEL_TIMEOUT` 兜底）；
@@ -931,6 +1037,7 @@ impl McpJobManager {
             write_half,
             slot_guard,
             snap.host,
+            snap.port,
             snap.user,
             Some(sessions),
             req.owner,
@@ -957,6 +1064,7 @@ impl McpJobManager {
         mut write_half: W,
         slot_guard: AttachedSlotGuard,
         host: String,
+        port: Option<u16>,
         user: String,
         verify_sessions: Option<&SessionManager>,
         owner: McpOwner,
@@ -998,6 +1106,7 @@ impl McpJobManager {
             owner,
             session_id: session_id.clone(),
             host,
+            port,
             user,
             cmd_preview: make_cmd_preview(&cmd_preview_source),
             mode: JobMode::Attached,
@@ -1120,9 +1229,21 @@ impl McpJobManager {
             }
 
             // 若在 `waitMs` 内因 `timeout` 进入 `Terminating`，延展等待其终止收尾（≤6.5s）以直接返回终态 `timed_out`！
+            // 若期间 `explicit_cancelled` 触发，不得被 `request_aborted` 提前中断，应继续等终止收尾返回终态。
             if matches!(cur_status, JobStatus::Terminating(_)) {
                 let term_deadline = tokio::time::Instant::now() + TERMINATE_WAIT_CAP;
                 let _ = wait_until_terminal(&entry, term_deadline, request_aborted).await;
+                if explicit_cancelled.is_cancelled()
+                    && !entry
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .status
+                        .is_terminal()
+                {
+                    let dummy_never = CancellationToken::new();
+                    let _ = wait_until_terminal(&entry, term_deadline, &dummy_never).await;
+                }
                 let final_st = entry.state.lock().unwrap_or_else(|e| e.into_inner()).status;
                 if request_aborted.is_cancelled() && !explicit_cancelled.is_cancelled() {
                     return Err("client disconnected while waiting for command".into());
@@ -1138,6 +1259,9 @@ impl McpJobManager {
             }
 
             if tokio::time::Instant::now() >= deadline {
+                if request_aborted.is_cancelled() && !explicit_cancelled.is_cancelled() {
+                    return Err("client disconnected while waiting for command".into());
+                }
                 let env = build_envelope_and_advance(&entry, None, max_bytes, false)?;
                 return Ok(StartJobOutcome {
                     json: serde_json::to_string(&env).unwrap_or_default(),
@@ -1216,10 +1340,8 @@ impl McpJobManager {
             return Err("host is reconnecting; retry later".into());
         }
 
-        let gc_dirs = self.reserve_detached_owner_slot(&req.owner)?;
-        if !gc_dirs.is_empty() {
-            Self::cleanup_detached_dirs(sessions, gc_dirs).await;
-        }
+        let mut slot_guard = self.reserve_detached_owner_slot(&req.owner)?;
+        self.drain_and_spawn_detached_cleanups(sessions);
 
         let started = Instant::now();
         let timeout_secs = req.timeout.map(|d| d.as_secs().max(1));
@@ -1229,7 +1351,6 @@ impl McpJobManager {
             user_script.push(b'\n');
         }
         if user_script.len() > STDIN_MAX_BYTES {
-            self.release_owner_slot_raw(&req.owner);
             return Err(format!(
                 "detached command script exceeds maximum {STDIN_MAX_BYTES} bytes"
             ));
@@ -1252,16 +1373,9 @@ impl McpJobManager {
 
         let meta = match launch_res {
             Ok(r) if r.status == ExecTermStatus::Completed && r.exit_code == Some(0) => {
-                match parse_detached_launch_output(&r.stdout) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        self.release_owner_slot_raw(&req.owner);
-                        return Err(e);
-                    }
-                }
+                parse_detached_launch_output(&r.stdout)?
             }
             Ok(r) => {
-                self.release_owner_slot_raw(&req.owner);
                 let detail = r.stderr.trim();
                 let msg = if !detail.is_empty() {
                     format!("failed to launch detached job: {detail}")
@@ -1276,7 +1390,6 @@ impl McpJobManager {
                 return Err(msg);
             }
             Err(e) => {
-                self.release_owner_slot_raw(&req.owner);
                 return Err(format!("failed to launch detached job: {e}"));
             }
         };
@@ -1291,6 +1404,7 @@ impl McpJobManager {
             owner: req.owner.clone(),
             session_id: req.session_id.clone(),
             host: snap.host,
+            port: snap.port,
             user: snap.user,
             cmd_preview: make_cmd_preview(&req.cmd_preview_source),
             mode: JobMode::Detached,
@@ -1325,6 +1439,8 @@ impl McpJobManager {
         {
             let mut tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             tbl.jobs.insert(job_id.clone(), entry.clone());
+            // 注册成功后由 JobEntry 接管槽位生命周期，撤销启动期 RAII Guard。
+            slot_guard.disarm();
         }
 
         if wait_ms == 0 {
@@ -1367,6 +1483,7 @@ impl McpJobManager {
                 &entry,
                 sessions,
                 None,
+                None,
                 remaining_wait,
                 None,
                 max_bytes,
@@ -1401,6 +1518,7 @@ impl McpJobManager {
             job_id,
             None,
             None,
+            None,
             wait_ms,
             cursor,
             max_bytes,
@@ -1422,6 +1540,7 @@ impl McpJobManager {
         job_id: &str,
         sessions: Option<&SessionManager>,
         override_session_id: Option<&str>,
+        host_visible: Option<&(dyn Fn(&str) -> bool + Sync)>,
         wait_ms: u64,
         cursor: Option<(u64, u64)>,
         max_bytes: usize,
@@ -1429,6 +1548,9 @@ impl McpJobManager {
         request_aborted: &CancellationToken,
     ) -> Result<String, String> {
         let entry = self.get_owned_job(owner, job_id)?;
+        if let Some(s) = sessions {
+            self.drain_and_spawn_detached_cleanups(s);
+        }
         if entry.mode == JobMode::Detached {
             let sessions = sessions
                 .ok_or_else(|| "session manager unavailable for detached job".to_string())?;
@@ -1437,6 +1559,7 @@ impl McpJobManager {
                     &entry,
                     sessions,
                     override_session_id,
+                    host_visible,
                     wait_ms,
                     cursor,
                     max_bytes,
@@ -1514,31 +1637,43 @@ impl McpJobManager {
         Ok(serde_json::to_string(&env).unwrap_or_default())
     }
 
-    /// 校验并解析 Detached 作业当前应使用的 SSH 会话（支持跨重连 `connectionName` 覆盖，
-    /// 严校 `(host, user)` 与原作业完全一致，防止跨主机错连或越权探查）。
+    /// 校验并解析 Detached 作业当前应使用的 SSH 会话（支持跨重连 `connectionName` 覆盖）：
+    /// - 严校 `(host, port, user)` 与原作业完全一致，防止端口转发同 `127.0.0.1` 错主机混连；
+    /// - 对非覆盖与覆盖路径统一校验 `host_visible`，防止绕过前端主机暴露列表；
+    /// - 不提前覆盖 `rt.active_session_id`：必须等远端探测/取消确认目录与 `pgid` 匹配后再提交！
     fn resolve_detached_session(
         entry: &JobEntry,
         sessions: &SessionManager,
         override_session_id: Option<&str>,
-    ) -> Result<(String, SessionHealth), String> {
+        host_visible: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    ) -> Result<(String, SessionHealth, bool), String> {
         let d_lock = entry
             .detached
             .as_ref()
             .ok_or_else(|| "internal error: missing detached runtime".to_string())?;
 
         if let Some(new_sid) = override_session_id {
+            if let Some(vis) = host_visible {
+                if !vis(new_sid) {
+                    return Err(format!("target SSH session is not visible to MCP: {new_sid}"));
+                }
+            }
             let snap = sessions
                 .session_snapshot(new_sid)
                 .ok_or_else(|| format!("target SSH session not found: {new_sid}"))?;
-            if snap.host != entry.host || snap.user != entry.user {
+            let port_mismatch = matches!((entry.port, snap.port), (Some(p1), Some(p2)) if p1 != p2);
+            if snap.host != entry.host || snap.user != entry.user || port_mismatch {
                 return Err(format!(
-                    "connectionName resolves to {}@{} which does not match detached job target {}@{}",
-                    snap.user, snap.host, entry.user, entry.host
+                    "connectionName resolves to {}@{}:{} which does not match detached job target {}@{}:{}",
+                    snap.user,
+                    snap.host,
+                    snap.port.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+                    entry.user,
+                    entry.host,
+                    entry.port.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
                 ));
             }
-            let mut rt = d_lock.lock().unwrap_or_else(|e| e.into_inner());
-            rt.active_session_id = new_sid.to_string();
-            return Ok((new_sid.to_string(), snap.health));
+            return Ok((new_sid.to_string(), snap.health, true));
         }
 
         let cur_sid = d_lock
@@ -1547,7 +1682,16 @@ impl McpJobManager {
             .active_session_id
             .clone();
         match sessions.session_snapshot(&cur_sid) {
-            Some(snap) => Ok((cur_sid, snap.health)),
+            Some(snap) => {
+                if let Some(vis) = host_visible {
+                    if !vis(&cur_sid) {
+                        return Err(format!(
+                            "SSH session '{cur_sid}' is no longer exposed to MCP; enable it or pass an allowed connectionName"
+                        ));
+                    }
+                }
+                Ok((cur_sid, snap.health, false))
+            }
             None => Err(format!(
                 "original SSH session '{cur_sid}' is closed; reconnect to {}@{} and pass connectionName to resume this detached job",
                 entry.user, entry.host
@@ -1561,13 +1705,15 @@ impl McpJobManager {
         entry: &JobEntry,
         sessions: &SessionManager,
         override_session_id: Option<&str>,
+        host_visible: Option<&(dyn Fn(&str) -> bool + Sync)>,
         wait_ms: u64,
         explicit_cursor: Option<(u64, u64)>,
         max_bytes: usize,
         progress_detail: Option<Arc<StdMutex<Option<String>>>>,
         request_aborted: &CancellationToken,
     ) -> Result<String, String> {
-        let (sid, health) = Self::resolve_detached_session(entry, sessions, override_session_id)?;
+        let (sid, health, is_override) =
+            Self::resolve_detached_session(entry, sessions, override_session_id, host_visible)?;
         let (meta, isolated) = {
             let rt = entry
                 .detached
@@ -1629,8 +1775,8 @@ impl McpJobManager {
                 (cur.0, cur.1, st.status == JobStatus::Cancelled)
             };
 
-            // ① 轻量状态 + 大小探测（严格顺序：alive → exit.code/timed_out → wc -c）
-            let probe_cmd = build_detached_probe_script(&meta.remote_dir, meta.pid, None);
+            // ① 轻量状态 + 大小探测（严格顺序：校验 $DIR/pgid → alive → exit.code/timed_out → wc -c）
+            let probe_cmd = build_detached_probe_script(&meta, None);
             let probe_exec = run_structured_on_manager(
                 sessions,
                 &sid,
@@ -1646,7 +1792,7 @@ impl McpJobManager {
             .await;
 
             let probe = match probe_exec {
-                Ok(r) if r.status == ExecTermStatus::Completed => {
+                Ok(r) if r.status == ExecTermStatus::Completed && r.exit_code == Some(0) => {
                     parse_detached_probe_output(&r.stdout, None)?
                 }
                 Ok(r) => {
@@ -1680,11 +1826,37 @@ impl McpJobManager {
                         };
                         return Ok(serde_json::to_string(&env).unwrap_or_default());
                     }
-                    return Err(format!("detached probe failed: {:?}", r.status));
+                    let detail = r.stderr.trim();
+                    return Err(if detail.is_empty() {
+                        format!(
+                            "detached probe failed (status={:?}, exit={:?})",
+                            r.status, r.exit_code
+                        )
+                    } else {
+                        format!("detached probe failed: {detail}")
+                    });
                 }
                 Err(SshError::Cancelled) => return Err("poll aborted by client".into()),
                 Err(e) => return Err(format!("detached probe error: {e}")),
             };
+
+            // 跨重连覆盖仅在远端确认目录与 pgid 匹配后才提交 active_session_id；
+            // 若覆写的新会话找不到对应作业目录，明确拒绝而不污染原作业终态或 active_session_id！
+            if is_override {
+                if probe.exit_signal.as_deref() == Some("DIR_MISSING") {
+                    return Err(format!(
+                        "detached job directory '{}' was not found or did not match on session '{sid}'; verify connectionName points to the same host",
+                        meta.remote_dir
+                    ));
+                }
+                let mut rt = entry
+                    .detached
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                rt.active_session_id = sid.clone();
+            }
 
             // 更新最新文件大小记录供 list_commands 使用。
             {
@@ -1726,7 +1898,8 @@ impl McpJobManager {
                 let err_to_read = avail_err.min(err_budget);
 
                 let (raw_out, raw_err) = if out_to_read > 0 || err_to_read > 0 {
-                    // 优先 SFTP seek+read；失败则自动回退单条 exec `dd bs=4096 | base64`。
+                    // 优先 SFTP seek+read；失败则自动回退单条原始字节 exec `dd bs=4096 | base64`
+                    // （经 `run_raw_bytes_on_manager` 彻底绕过 256 KiB HeadTailBuffer 钳位，支持满额 256 KiB 无损读取）。
                     let out_path = format!("{}/stdout.log", meta.remote_dir);
                     let err_path = format!("{}/stderr.log", meta.remote_dir);
                     let sftp_try = async {
@@ -1765,26 +1938,33 @@ impl McpJobManager {
                         Err(SshError::Cancelled) => return Err("poll aborted by client".into()),
                         Err(_) => {
                             let dd_cmd = build_detached_probe_script(
-                                &meta.remote_dir,
-                                meta.pid,
+                                &meta,
                                 Some((start_out, out_to_read, start_err, err_to_read)),
                             );
-                            let dd_exec = run_structured_on_manager(
+                            // dd bs=4096 块对齐最多多读 2 个 4 KiB 块 × base64 4/3 膨胀 + 换行与头尾哨兵
+                            let dd_byte_cap = (max_bytes * 2).saturating_add(64 * 1024);
+                            let dd_exec = run_raw_bytes_on_manager(
                                 sessions,
                                 &sid,
                                 &dd_cmd,
-                                ExecOptions {
-                                    stdin: None,
-                                    timeout: Some(Duration::from_secs(20)),
-                                    max_bytes: (max_bytes * 2).max(16 * 1024),
-                                    on_progress: None,
-                                },
+                                Some(Duration::from_secs(20)),
+                                dd_byte_cap,
                                 request_aborted,
                             )
                             .await
                             .map_err(|e| format!("detached dd fallback failed: {e}"))?;
+                            if dd_exec.status != ExecTermStatus::Completed
+                                || dd_exec.exit_code != Some(0)
+                                || dd_exec.stdout_truncated
+                            {
+                                return Err(format!(
+                                    "detached dd fallback failed (status={:?}, exit={:?}, truncated={})",
+                                    dd_exec.status, dd_exec.exit_code, dd_exec.stdout_truncated
+                                ));
+                            }
+                            let dd_text = String::from_utf8_lossy(&dd_exec.stdout);
                             let parsed_dd = parse_detached_probe_output(
-                                &dd_exec.stdout,
+                                &dd_text,
                                 Some((
                                     (start_out % 4096) as usize,
                                     out_to_read,
@@ -1912,7 +2092,7 @@ impl McpJobManager {
         force: bool,
         request_aborted: &CancellationToken,
     ) -> Result<String, String> {
-        self.cancel_job_with_session(owner, job_id, None, None, signal, force, request_aborted)
+        self.cancel_job_with_session(owner, job_id, None, None, None, signal, force, request_aborted)
             .await
     }
 
@@ -1924,11 +2104,15 @@ impl McpJobManager {
         job_id: &str,
         sessions: Option<&SessionManager>,
         override_session_id: Option<&str>,
+        host_visible: Option<&(dyn Fn(&str) -> bool + Sync)>,
         signal: CancelSignal,
         force: bool,
         request_aborted: &CancellationToken,
     ) -> Result<String, String> {
         let entry = self.get_owned_job(owner, job_id)?;
+        if let Some(s) = sessions {
+            self.drain_and_spawn_detached_cleanups(s);
+        }
         if entry.mode == JobMode::Detached {
             let sessions = sessions
                 .ok_or_else(|| "session manager unavailable for detached job".to_string())?;
@@ -1937,6 +2121,7 @@ impl McpJobManager {
                     &entry,
                     sessions,
                     override_session_id,
+                    host_visible,
                     signal,
                     force,
                     request_aborted,
@@ -1977,11 +2162,11 @@ impl McpJobManager {
         entry: &JobEntry,
         sessions: &SessionManager,
         override_session_id: Option<&str>,
+        host_visible: Option<&(dyn Fn(&str) -> bool + Sync)>,
         signal: CancelSignal,
         force: bool,
         request_aborted: &CancellationToken,
     ) -> Result<String, String> {
-        let (sid, _health) = Self::resolve_detached_session(entry, sessions, override_session_id)?;
         let meta = entry
             .detached
             .as_ref()
@@ -1990,6 +2175,104 @@ impl McpJobManager {
             .unwrap_or_else(|e| e.into_inner())
             .meta
             .clone();
+
+        // 幂等性：已经处于终态的 Detached 作业直接返回已有终态与退出码，绝不覆盖为 cancelled。
+        {
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.status.is_terminal() {
+                let cur_str = format_cursor(st.delivered.0, st.delivered.1);
+                let env = JobResponseEnvelope {
+                    status: st.status.as_wire_str(),
+                    job_id: Some(entry.job_id.clone()),
+                    action_required: None,
+                    mode: Some("detached"),
+                    process_group_isolated: Some(meta.process_group_isolated),
+                    exit_code: st.exit_code,
+                    exit_signal: st.exit_signal.clone(),
+                    killed_confirmed: st.killed_confirmed,
+                    elapsed_ms: None,
+                    duration_ms: st
+                        .duration_ms
+                        .or_else(|| Some(st.started_at.elapsed().as_millis() as u64)),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    stdout_dropped_bytes: 0,
+                    stderr_dropped_bytes: 0,
+                    has_more: false,
+                    cursor: Some(cur_str.clone()),
+                    next_cursor: Some(cur_str),
+                    error: st.error.clone(),
+                    hint: st.hint.clone(),
+                };
+                drop(st);
+                self.release_detached_slot_once(entry);
+                return Ok(serde_json::to_string(&env).unwrap_or_default());
+            }
+        }
+
+        // 若未传 connectionName 且原 SSH 会话已彻底关闭：诚实释放本地槽位并报 killedConfirmed=false，
+        // 避免不可重连的主机永久占满 owner_active 锁死账户；若会话仍存在但被 host_visible 隐藏则仍严格拒绝。
+        if override_session_id.is_none() {
+            let cur_sid = entry
+                .detached
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_session_id
+                .clone();
+            if sessions.session_snapshot(&cur_sid).is_none() {
+                let (duration_ms, delivered) = {
+                    let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.status = JobStatus::Cancelled;
+                    st.killed_confirmed = Some(false);
+                    if st.finished_at.is_none() {
+                        st.finished_at = Some(Instant::now());
+                    }
+                    let dur = st
+                        .duration_ms
+                        .unwrap_or_else(|| st.started_at.elapsed().as_millis() as u64);
+                    st.duration_ms = Some(dur);
+                    st.hint = Some(format!(
+                        "Original SSH session '{cur_sid}' is closed; detached job was released locally without signaling {}@{}. Pass connectionName before cancelling if you reconnect to signal the remote process.",
+                        entry.user, entry.host
+                    ));
+                    (dur, st.delivered)
+                };
+                self.release_detached_slot_once(entry);
+                let cur_str = format_cursor(delivered.0, delivered.1);
+                let env = JobResponseEnvelope {
+                    status: "cancelled",
+                    job_id: Some(entry.job_id.clone()),
+                    action_required: None,
+                    mode: Some("detached"),
+                    process_group_isolated: Some(meta.process_group_isolated),
+                    exit_code: None,
+                    exit_signal: None,
+                    killed_confirmed: Some(false),
+                    elapsed_ms: None,
+                    duration_ms: Some(duration_ms),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    stdout_dropped_bytes: 0,
+                    stderr_dropped_bytes: 0,
+                    has_more: false,
+                    cursor: Some(cur_str.clone()),
+                    next_cursor: Some(cur_str),
+                    error: None,
+                    hint: entry
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .hint
+                        .clone(),
+                };
+                return Ok(serde_json::to_string(&env).unwrap_or_default());
+            }
+        }
+
+        let (sid, _health, is_override) =
+            Self::resolve_detached_session(entry, sessions, override_session_id, host_visible)?;
 
         let script = build_detached_cancel_script(&meta, signal, force)?;
         let res = run_structured_on_manager(
@@ -2007,11 +2290,54 @@ impl McpJobManager {
         .await
         .map_err(|e| format!("failed to cancel detached job: {e}"))?;
 
-        let killed_confirmed = parse_killed_confirmed(&res.stdout);
+        if res.status != ExecTermStatus::Completed || res.exit_code != Some(0) {
+            let detail = res.stderr.trim();
+            return Err(if detail.is_empty() {
+                format!(
+                    "detached cancel script failed (status={:?}, exit={:?})",
+                    res.status, res.exit_code
+                )
+            } else {
+                format!("detached cancel script failed: {detail}")
+            });
+        }
+
+        let outcome = parse_detached_cancel_outcome(&res.stdout);
+        if outcome == DetachedCancelOutcome::DirMismatch && is_override {
+            return Err(format!(
+                "detached job directory '{}' or pgid did not match on session '{sid}'; refused to signal remote process",
+                meta.remote_dir
+            ));
+        }
+        if is_override {
+            let mut rt = entry
+                .detached
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rt.active_session_id = sid;
+        }
+
+        let (killed_confirmed, hint) = match outcome {
+            DetachedCancelOutcome::Confirmed => (true, None),
+            DetachedCancelOutcome::StillAlive => (
+                false,
+                Some("Remote process still appeared alive after signal; verify on host.".into()),
+            ),
+            DetachedCancelOutcome::DirMismatch => (
+                false,
+                Some(
+                    "Remote detached job directory was missing or pgid did not match (host rebooted or job already cleaned); no signal was sent and job was released locally."
+                        .into(),
+                ),
+            ),
+        };
         let (duration_ms, delivered) = {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             st.status = JobStatus::Cancelled;
             st.killed_confirmed = Some(killed_confirmed);
+            st.hint = hint.clone();
             if st.finished_at.is_none() {
                 st.finished_at = Some(Instant::now());
             }
@@ -2043,16 +2369,13 @@ impl McpJobManager {
             cursor: Some(cur_str.clone()),
             next_cursor: Some(cur_str),
             error: None,
-            hint: if !killed_confirmed {
-                Some("Remote process still appeared alive after signal; verify on host.".into())
-            } else {
-                None
-            },
+            hint,
         };
         Ok(serde_json::to_string(&env).unwrap_or_default())
     }
 
-    /// 列出属于 `owner` 的全部作业摘要（支持按 `session_id` 与 `include_completed` 过滤）。
+    /// 列出属于 `owner` 的全部作业摘要（支持按 `session_id` 与 `include_completed` 过滤；
+    /// Detached 作业按跨重连后的最新 `active_session_id` 匹配过滤）。
     pub fn list_jobs(
         &self,
         owner: &McpOwner,
@@ -2065,8 +2388,21 @@ impl McpJobManager {
             tbl.jobs
                 .values()
                 .filter(|e| {
-                    &e.owner == owner
-                        && session_filter.is_none_or(|sid| e.session_id == sid)
+                    if &e.owner != owner {
+                        return false;
+                    }
+                    let Some(filter_sid) = session_filter else {
+                        return true;
+                    };
+                    if let Some(ref d_lock) = e.detached {
+                        d_lock
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .active_session_id
+                            == filter_sid
+                    } else {
+                        e.session_id == filter_sid
+                    }
                 })
                 .cloned()
                 .collect()
@@ -2306,10 +2642,13 @@ async fn drain_pump_read_half<R: ExecReadHalf>(
 ) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
         let msg = tokio::select! {
             biased;
-            m = read_half.next_msg() => m,
             _ = tokio::time::sleep_until(deadline) => return false,
+            m = read_half.next_msg() => m,
         };
         match msg {
             Some(ChannelMsg::Data { ref data }) => push_and_notify(entry, false, &data[..]),
@@ -2350,11 +2689,13 @@ async fn run_attached_pump<R: ExecReadHalf, W: ExecWriteHalf>(
     let mut exit_signal: Option<String> = None;
     let mut got_eof = false;
     let mut got_close = false;
+    let mut stream_dropped = false;
     let mut exec_rejected = false;
     let mut term_req: Option<TerminateRequest> = None;
 
+    let timeout_deadline = timeout.map(|d| tokio::time::Instant::now() + d);
     let mut timeout_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
-        timeout.map(|d| Box::pin(tokio::time::sleep(d)));
+        timeout_deadline.map(|dl| Box::pin(tokio::time::sleep_until(dl)));
     let mut eof_grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
 
     {
@@ -2372,8 +2713,72 @@ async fn run_attached_pump<R: ExecReadHalf, W: ExecWriteHalf>(
         let mut stdin_done = false;
 
         loop {
+            // 循环顶部先检控制与超时事件，彻底防止高频刷屏输出饿死取消/超时/stdin。
+            if let Ok(r) = term_rx.try_recv() {
+                term_req = Some(r);
+                break;
+            }
+            if entry.force_cancel.is_cancelled() {
+                term_req = Some(TerminateRequest {
+                    signal: CancelSignal::Term,
+                    force: true,
+                    reason: TerminateReason::Cancelled,
+                });
+                break;
+            }
+            if let Some(dl) = timeout_deadline {
+                if tokio::time::Instant::now() >= dl {
+                    term_req = Some(TerminateRequest {
+                        signal: CancelSignal::Term,
+                        force: true,
+                        reason: TerminateReason::TimedOut,
+                    });
+                    break;
+                }
+            }
+
+            // 公平 select!（去掉 biased），让高频 stdout 与 stdin、cancel、timeout 公平推进。
             tokio::select! {
-                biased;
+                req = term_rx.recv() => {
+                    if let Some(r) = req {
+                        term_req = Some(r);
+                        break;
+                    }
+                }
+                _ = entry.force_cancel.cancelled() => {
+                    term_req = Some(TerminateRequest {
+                        signal: CancelSignal::Term,
+                        force: true,
+                        reason: TerminateReason::Cancelled,
+                    });
+                    break;
+                }
+                _ = async {
+                    if let Some(sleep) = timeout_sleep.as_mut() {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    term_req = Some(TerminateRequest {
+                        signal: CancelSignal::Term,
+                        force: true,
+                        reason: TerminateReason::TimedOut,
+                    });
+                    break;
+                }
+                _ = async {
+                    if let Some(sleep) = eof_grace.as_mut() {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    break;
+                }
+                _ = &mut stdin_fut, if !stdin_done => {
+                    stdin_done = true;
+                }
                 msg = read_half.next_msg() => match msg {
                     Some(ChannelMsg::Data { ref data }) => push_and_notify(&entry, false, &data[..]),
                     Some(ChannelMsg::ExtendedData { ext: 1, ref data }) => {
@@ -2401,52 +2806,17 @@ async fn run_attached_pump<R: ExecReadHalf, W: ExecWriteHalf>(
                             eof_grace = Some(Box::pin(tokio::time::sleep(eof_close_grace)));
                         }
                     }
-                    Some(ChannelMsg::Close) | None => {
+                    Some(ChannelMsg::Close) => {
                         got_close = true;
+                        break;
+                    }
+                    None => {
+                        got_close = true;
+                        stream_dropped = true;
                         break;
                     }
                     _ => {}
                 },
-                _ = &mut stdin_fut, if !stdin_done => {
-                    stdin_done = true;
-                }
-                _ = async {
-                    if let Some(sleep) = eof_grace.as_mut() {
-                        sleep.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    break;
-                }
-                _ = async {
-                    if let Some(sleep) = timeout_sleep.as_mut() {
-                        sleep.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    term_req = Some(TerminateRequest {
-                        signal: CancelSignal::Term,
-                        force: true,
-                        reason: TerminateReason::TimedOut,
-                    });
-                    break;
-                }
-                req = term_rx.recv() => {
-                    if let Some(r) = req {
-                        term_req = Some(r);
-                        break;
-                    }
-                }
-                _ = entry.force_cancel.cancelled() => {
-                    term_req = Some(TerminateRequest {
-                        signal: CancelSignal::Term,
-                        force: true,
-                        reason: TerminateReason::Cancelled,
-                    });
-                    break;
-                }
             }
         }
     } // drop stdin_fut 立即归还 write_half 借用
@@ -2547,7 +2917,7 @@ async fn run_attached_pump<R: ExecReadHalf, W: ExecWriteHalf>(
         let _ = write_half.close_channel().await;
     }
 
-    let final_status = if exit_code.is_none() && exit_signal.is_none() && !got_eof {
+    let final_status = if exit_code.is_none() && exit_signal.is_none() && (!got_eof || stream_dropped) {
         JobStatus::ConnectionLost
     } else {
         JobStatus::Completed
@@ -2657,6 +3027,29 @@ mod tests {
         assert_eq!(s2.text, "中");
         assert_eq!(s2.next_offset, 257);
         assert!(!s2.more_available);
+
+        // 红队回归：未终态跨包不足 4 字节不完整 UTF-8 暂不吐 U+FFFD、不推进游标，补齐后完整输出
+        let mut ring3 = RingLogBuffer::new(64);
+        ring3.push(&"中".as_bytes()[..2]);
+        let r_part = ring3.read_slice(0, 64, false);
+        assert_eq!(r_part.text, "");
+        assert_eq!(r_part.next_offset, 0);
+        ring3.push(&"中".as_bytes()[2..]);
+        let r_full = ring3.read_slice(r_part.next_offset, 64, false);
+        assert_eq!(r_full.text, "中");
+        assert_eq!(r_full.next_offset, 3);
+
+        // 红队 SEC-M4 回归：16 KiB 脱敏窗口覆盖长 PEM 私钥
+        let mut ring4 = RingLogBuffer::new(32 * 1024);
+        let mut pem = String::from("-----BEGIN RSA PRIVATE KEY-----\n");
+        for i in 0..40 {
+            pem.push_str(&format!("MIIEpAIBAAKCAQEAxYz{:04}secretbody\n", i));
+        }
+        pem.push_str("-----END RSA PRIVATE KEY-----\n");
+        ring4.push(pem.as_bytes());
+        let preview = ring4.latest_line_preview(120).unwrap_or_default();
+        assert!(!preview.contains("MIIEpAIBAAKCAQEAxYz"), "got: {preview}");
+        assert!(preview.contains("[REDACTED PRIVATE KEY]"), "got: {preview}");
     }
 
     #[tokio::test]
@@ -2695,6 +3088,7 @@ mod tests {
                 write_half,
                 slot,
                 "10.0.0.1".into(),
+                Some(22),
                 "root".into(),
                 None,
                 McpOwner::Desktop,
@@ -2821,6 +3215,7 @@ mod tests {
                 },
                 slot,
                 "10.0.0.2".into(),
+                Some(22),
                 "root".into(),
                 None,
                 McpOwner::Desktop,
@@ -2951,6 +3346,7 @@ mod tests {
                 },
                 slot,
                 "10.0.0.3".into(),
+                Some(22),
                 "root".into(),
                 None,
                 McpOwner::Desktop,
@@ -3001,6 +3397,7 @@ mod tests {
                 },
                 slot,
                 "10.0.0.4".into(),
+                Some(22),
                 "ubuntu".into(),
                 None,
                 McpOwner::User(7),

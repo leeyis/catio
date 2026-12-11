@@ -530,18 +530,21 @@ impl HeadTailBuffer {
         self.truncated
     }
 
-    /// 取末尾最近一行可读文本（剥离 ANSI 控制序列、限制单行字符数，供 SSE 实时进度展示）。
+    /// 取末尾最近一行可读文本（扩大至 16 KiB 扫描窗口，先剥离 ANSI 再经统一脱敏器遮罩长 PEM 私钥/凭据，
+    /// 限制单行字符数，供 SSE 实时进度展示）。
     pub fn latest_line_preview(&self, max_chars: usize) -> Option<String> {
+        const PREVIEW_SCAN_BYTES: usize = 16 * 1024;
         let bytes: Vec<u8> = if self.truncated && !self.tail.is_empty() {
-            let take = self.tail.len().min(512);
+            let take = self.tail.len().min(PREVIEW_SCAN_BYTES);
             self.tail.iter().skip(self.tail.len() - take).copied().collect()
         } else {
-            let take = self.head.len().min(512);
+            let take = self.head.len().min(PREVIEW_SCAN_BYTES);
             self.head[self.head.len() - take..].to_vec()
         };
         let raw = String::from_utf8_lossy(&bytes);
         let cleaned = strip_ansi_simple(&raw);
-        let line = cleaned
+        let redacted = crate::mcp::redact::redact_text(&cleaned);
+        let line = redacted
             .lines()
             .rev()
             .map(str::trim)
@@ -791,6 +794,7 @@ pub struct StructuredExecResult {
 
 /// 持续消费读半部至多 `limit` 时长（防 `russh` 100 槽 mpsc 反压），更新退出状态与缓冲。
 /// 若 `stop_on_exit_status == true`，观察到 `ExitStatus`/`ExitSignal` 或 `Close`/`None` 即提前返回。
+/// 优先检查截止时间，防止高频刷屏输出饿死 2s 信号宽限计时器。
 async fn drain_read_half_bounded<R: ExecReadHalf + ?Sized>(
     read_half: &mut R,
     stdout: &mut HeadTailBuffer,
@@ -802,10 +806,13 @@ async fn drain_read_half_bounded<R: ExecReadHalf + ?Sized>(
 ) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
         let msg = tokio::select! {
             biased;
-            m = read_half.next_msg() => m,
             _ = tokio::time::sleep_until(deadline) => return false,
+            m = read_half.next_msg() => m,
         };
         match msg {
             Some(ChannelMsg::Data { ref data }) => stdout.push(&data[..]),
@@ -859,12 +866,14 @@ where
     let mut exit_signal: Option<String> = None;
     let mut got_eof = false;
     let mut got_close = false;
+    let mut stream_dropped = false;
     let mut exec_rejected = false;
     let mut last_progress = Instant::now() - Duration::from_secs(1);
 
     let mut stop_reason = ExecTermStatus::Completed;
+    let timeout_deadline = opts.timeout.map(|d| tokio::time::Instant::now() + d);
     let timeout_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
-        opts.timeout.map(|d| Box::pin(tokio::time::sleep(d)));
+        timeout_deadline.map(|dl| Box::pin(tokio::time::sleep_until(dl)));
     let mut eof_grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
 
     {
@@ -884,8 +893,46 @@ where
         let mut timeout_sleep = timeout_sleep;
 
         loop {
+            // 顶部先检取消与超时截止时间，防止高吞吐刷屏输出饿死控制信号。
+            if cancel.is_cancelled() {
+                stop_reason = ExecTermStatus::Cancelled;
+                break;
+            }
+            if let Some(dl) = timeout_deadline {
+                if tokio::time::Instant::now() >= dl {
+                    stop_reason = ExecTermStatus::TimedOut;
+                    break;
+                }
+            }
+
+            // 公平 select!（非 biased），确保高频 stdout 刷屏不会饿死 stdin、timeout、cancel 或 eof_grace。
             tokio::select! {
-                biased;
+                _ = cancel.cancelled() => {
+                    stop_reason = ExecTermStatus::Cancelled;
+                    break;
+                }
+                _ = async {
+                    if let Some(sleep) = timeout_sleep.as_mut() {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    stop_reason = ExecTermStatus::TimedOut;
+                    break;
+                }
+                _ = async {
+                    if let Some(sleep) = eof_grace.as_mut() {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    break;
+                }
+                _ = &mut stdin_fut, if !stdin_done => {
+                    stdin_done = true;
+                }
                 msg = read_half.next_msg() => match msg {
                     Some(ChannelMsg::Data { ref data }) => {
                         stdout.push(&data[..]);
@@ -937,38 +984,17 @@ where
                             eof_grace = Some(Box::pin(tokio::time::sleep(EOF_CLOSE_GRACE)));
                         }
                     }
-                    Some(ChannelMsg::Close) | None => {
+                    Some(ChannelMsg::Close) => {
                         got_close = true;
+                        break;
+                    }
+                    None => {
+                        got_close = true;
+                        stream_dropped = true;
                         break;
                     }
                     _ => {}
                 },
-                _ = &mut stdin_fut, if !stdin_done => {
-                    stdin_done = true;
-                }
-                _ = async {
-                    if let Some(sleep) = eof_grace.as_mut() {
-                        sleep.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    break;
-                }
-                _ = async {
-                    if let Some(sleep) = timeout_sleep.as_mut() {
-                        sleep.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    stop_reason = ExecTermStatus::TimedOut;
-                    break;
-                }
-                _ = cancel.cancelled() => {
-                    stop_reason = ExecTermStatus::Cancelled;
-                    break;
-                }
             }
         }
     } // ← stdin_fut 在此 drop，立即归还 write_half 借用（不卡在 WINDOW_ADJUST）
@@ -1047,7 +1073,7 @@ where
     let final_status = if stop_reason == ExecTermStatus::Completed
         && exit_code.is_none()
         && exit_signal.is_none()
-        && !got_eof
+        && (!got_eof || stream_dropped)
     {
         ExecTermStatus::ConnectionLost
     } else {
@@ -1093,6 +1119,199 @@ pub async fn run_structured_on_manager(
     }
     let (mut read_half, mut write_half) = channel.split();
     exec_split_channel(&mut read_half, &mut write_half, cmd, opts, cancel).await
+}
+
+/// 内部原始字节执行结果：不经 256 KiB `HeadTailBuffer` 截断插提示，也不经 `from_utf8_lossy`
+/// 破坏二进制/base64/大文件字节，专供 Detached `dd|base64`、`read_remote_file` 大文件 `awk`
+/// 与 `list_directory` `ls -lA` 使用。
+#[derive(Debug, Clone)]
+pub struct RawExecBytes {
+    pub status: ExecTermStatus,
+    pub exit_code: Option<u32>,
+    pub exit_signal: Option<String>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+}
+
+const RAW_EXEC_HARD_CAP: usize = 2 * 1024 * 1024;
+
+/// 在 `SessionManager` 上执行命令并无损收集原始 `stdout` 字节至 `hard_stdout_cap`（硬顶 2 MiB）。
+pub async fn run_raw_bytes_on_manager(
+    sessions: &SessionManager,
+    session_id: &str,
+    cmd: &str,
+    timeout: Option<Duration>,
+    hard_stdout_cap: usize,
+    cancel: &CancellationToken,
+) -> Result<RawExecBytes, SshError> {
+    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+    let channel = open_exec_on_manager(sessions, session_id, cancel, deadline).await?;
+    let remaining_deadline = if let Some(dl) = deadline {
+        if tokio::time::Instant::now() >= dl {
+            let _ = channel.close().await;
+            return Err(SshError::TimedOut {
+                partial: String::new(),
+            });
+        }
+        Some(dl)
+    } else {
+        None
+    };
+
+    let (mut read_half, mut write_half) = channel.split();
+    write_half.exec_cmd(cmd).await?;
+    let _ = write_half.finish_input().await;
+
+    let cap = hard_stdout_cap.clamp(512, RAW_EXEC_HARD_CAP);
+    let mut stdout = Vec::with_capacity(cap.min(64 * 1024));
+    let mut stdout_truncated = false;
+    let mut stderr = HeadTailBuffer::new(16 * 1024);
+    let mut exit_code: Option<u32> = None;
+    let mut exit_signal: Option<String> = None;
+    let mut got_eof = false;
+    let mut got_close = false;
+    let mut stream_dropped = false;
+    let mut exec_rejected = false;
+    let mut stop_reason = ExecTermStatus::Completed;
+
+    let mut timeout_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
+        remaining_deadline.map(|dl| Box::pin(tokio::time::sleep_until(dl)));
+    let mut eof_grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+
+    loop {
+        if cancel.is_cancelled() {
+            stop_reason = ExecTermStatus::Cancelled;
+            break;
+        }
+        if let Some(dl) = remaining_deadline {
+            if tokio::time::Instant::now() >= dl {
+                stop_reason = ExecTermStatus::TimedOut;
+                break;
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                stop_reason = ExecTermStatus::Cancelled;
+                break;
+            }
+            _ = async {
+                if let Some(sleep) = timeout_sleep.as_mut() {
+                    sleep.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                stop_reason = ExecTermStatus::TimedOut;
+                break;
+            }
+            _ = async {
+                if let Some(sleep) = eof_grace.as_mut() {
+                    sleep.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                break;
+            }
+            msg = read_half.next_msg() => match msg {
+                Some(ChannelMsg::Data { ref data }) => {
+                    if stdout.len() < cap {
+                        let rem = cap - stdout.len();
+                        let take = rem.min(data.len());
+                        stdout.extend_from_slice(&data[..take]);
+                        if data.len() > take {
+                            stdout_truncated = true;
+                        }
+                    } else if !data.is_empty() {
+                        stdout_truncated = true;
+                    }
+                }
+                Some(ChannelMsg::ExtendedData { ext: 1, ref data }) => stderr.push(&data[..]),
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    exit_code = Some(exit_status);
+                    if got_eof && eof_grace.is_none() {
+                        eof_grace = Some(Box::pin(tokio::time::sleep(EOF_CLOSE_GRACE)));
+                    }
+                }
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                    exit_signal = Some(format!("{signal_name:?}"));
+                    if got_eof && eof_grace.is_none() {
+                        eof_grace = Some(Box::pin(tokio::time::sleep(EOF_CLOSE_GRACE)));
+                    }
+                }
+                Some(ChannelMsg::Failure) => {
+                    exec_rejected = true;
+                    break;
+                }
+                Some(ChannelMsg::Eof) => {
+                    got_eof = true;
+                    if (exit_code.is_some() || exit_signal.is_some()) && eof_grace.is_none() {
+                        eof_grace = Some(Box::pin(tokio::time::sleep(EOF_CLOSE_GRACE)));
+                    }
+                }
+                Some(ChannelMsg::Close) => {
+                    got_close = true;
+                    break;
+                }
+                None => {
+                    got_close = true;
+                    stream_dropped = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if exec_rejected {
+        let _ = write_half.close_channel().await;
+        return Ok(RawExecBytes {
+            status: ExecTermStatus::ExecFailed,
+            exit_code: None,
+            exit_signal: None,
+            stdout,
+            stderr: stderr.render_lossy(),
+            stdout_truncated,
+        });
+    }
+
+    if matches!(stop_reason, ExecTermStatus::TimedOut | ExecTermStatus::Cancelled) {
+        let _ = write_half.send_signal(Sig::TERM).await;
+        let _ = write_half.close_channel().await;
+        let mut sink_out = HeadTailBuffer::new(512);
+        let _ = drain_read_half_bounded(
+            &mut read_half,
+            &mut sink_out,
+            &mut stderr,
+            &mut exit_code,
+            &mut exit_signal,
+            CLOSE_DRAIN,
+            false,
+        )
+        .await;
+    } else if !got_close {
+        let _ = write_half.close_channel().await;
+    }
+
+    let final_status = if stop_reason == ExecTermStatus::Completed
+        && exit_code.is_none()
+        && exit_signal.is_none()
+        && (!got_eof || stream_dropped)
+    {
+        ExecTermStatus::ConnectionLost
+    } else {
+        stop_reason
+    };
+
+    Ok(RawExecBytes {
+        status: final_status,
+        exit_code,
+        exit_signal,
+        stdout,
+        stderr: stderr.render_lossy(),
+        stdout_truncated,
+    })
 }
 
 /// 供 `ssh::sftp` 内部变更与探测命令使用的严格检查入口：
@@ -1721,5 +1940,100 @@ mod tests {
         );
         assert_eq!(*signals.lock().unwrap(), vec!["TERM", "KILL"]);
         assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn head_tail_latest_line_preview_redacts_long_pem_private_key() {
+        let mut buf = HeadTailBuffer::new(64 * 1024);
+        let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        for i in 0..40 {
+            pem.push_str(&format!("b3BlbnNzaC1rZXktdjEAAAAACm5vbmUAAAB{:04}\n", i));
+        }
+        pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+        assert!(pem.len() > 1600, "real RSA/OpenSSH private key exceeds 512 bytes");
+        buf.push(pem.as_bytes());
+        let preview = buf.latest_line_preview(120).unwrap_or_default();
+        assert!(
+            !preview.contains("b3BlbnNzaC1rZXktdjE"),
+            "SSE preview must redact long PEM private key body, got: {preview}"
+        );
+        assert!(preview.contains("[REDACTED PRIVATE KEY]"), "got: {preview}");
+    }
+
+    #[tokio::test]
+    async fn split_channel_flood_does_not_starve_timeout_or_cancel_and_detects_eof_drop() {
+        // 1) 高频刷屏流下 timeout 必须按期触发，绝不被 biased select 饿死。
+        let (msg_tx, msg_rx) = tokio::sync::mpsc::channel(64);
+        let (data_tx, _rx) = tokio::sync::mpsc::channel(4);
+        let signals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut reader = MockSplitRead { rx: msg_rx };
+        let mut writer = MockSplitWrite {
+            exec_tx: None,
+            data_tx,
+            eof_sent: Arc::new(AtomicBool::new(false)),
+            signals: signals.clone(),
+            closed: closed.clone(),
+            echo_close_tx: None,
+        };
+        let flood_task = tokio::spawn(async move {
+            static CHUNK: [u8; 4096] = [b'X'; 4096];
+            for _ in 0..20_000 {
+                if msg_tx
+                    .send(ChannelMsg::Data {
+                        data: CHUNK.as_slice().into(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(6),
+            exec_split_channel(
+                &mut reader,
+                &mut writer,
+                "yes",
+                ExecOptions {
+                    timeout: Some(Duration::from_millis(50)),
+                    ..Default::default()
+                },
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("flooding output must not starve timeout or drain grace")
+        .unwrap();
+        flood_task.abort();
+        assert_eq!(res.status, ExecTermStatus::TimedOut);
+
+        // 2) Eof 后无 ExitStatus 且连接直接掉流（None，非 Close）→ 必须判 ConnectionLost。
+        let (msg_tx2, msg_rx2) = tokio::sync::mpsc::channel(8);
+        let (data_tx2, _rx2) = tokio::sync::mpsc::channel(4);
+        let mut reader2 = MockSplitRead { rx: msg_rx2 };
+        let mut writer2 = MockSplitWrite {
+            exec_tx: None,
+            data_tx: data_tx2,
+            eof_sent: Arc::new(AtomicBool::new(false)),
+            signals: Arc::new(std::sync::Mutex::new(Vec::new())),
+            closed: Arc::new(AtomicBool::new(false)),
+            echo_close_tx: None,
+        };
+        tokio::spawn(async move {
+            msg_tx2.send(ChannelMsg::Eof).await.unwrap();
+            // 直接 drop msg_tx2 模拟传输层突然中断（不发 ExitStatus 也不发 Close）。
+        });
+        let res2 = exec_split_channel(
+            &mut reader2,
+            &mut writer2,
+            "drop-after-eof",
+            ExecOptions::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.status, ExecTermStatus::ConnectionLost);
     }
 }

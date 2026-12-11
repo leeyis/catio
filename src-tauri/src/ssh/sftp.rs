@@ -124,17 +124,43 @@ fn random_local_part_path(local: &str) -> String {
     format!("{local}.catio.{:016x}.part", rand::random::<u64>())
 }
 
-fn cancellation_from_flag(flag: Option<&AtomicBool>) -> (CancellationToken, Option<tokio::task::JoinHandle<()>>) {
-    let token = CancellationToken::new();
-    let Some(flag) = flag else {
-        return (token, None);
-    };
-    if flag.load(Ordering::Relaxed) {
-        token.cancel();
-        return (token, None);
+fn is_sftp_no_such_file(err: &russh_sftp::client::error::Error) -> bool {
+    matches!(
+        err,
+        russh_sftp::client::error::Error::Status(status)
+            if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile
+    )
+}
+
+/// 仅允许对「父目录不可写/权限被拒」的 `tmp_path` 创建失败降级为原地覆写；
+/// 绝不对磁盘满（ENOSPC）、本地 I/O 错误、连接断开、取消或中段写失败降级原地 `TRUNCATE` 原文件。
+fn is_sftp_permission_or_create_denied(err: &SshError) -> bool {
+    match err {
+        SshError::Sftp(msg) => {
+            let low = msg.to_ascii_lowercase();
+            // 明确排除空间不足/配额/IO/断连
+            if low.contains("no space")
+                || low.contains("enospc")
+                || low.contains("disk full")
+                || low.contains("quota")
+                || low.contains("timed out")
+                || low.contains("closed")
+                || low.contains("eof")
+            {
+                return false;
+            }
+            low.contains("permission")
+                || low.contains("denied")
+                || low.contains("read-only")
+                || low.contains("readonly")
+                || low.contains("access")
+        }
+        _ => false,
     }
-    // 将旧式 &AtomicBool 桥接到 CancellationToken：不能借用跨 spawn，故由调用方优先直接传 Arc。
-    (token, None)
+}
+
+fn is_sftp_subsystem_unavailable(err: &SshError) -> bool {
+    !matches!(err, SshError::Cancelled | SshError::NotFound(_))
 }
 
 fn bridge_cancel_arc(flag: &Arc<AtomicBool>) -> (CancellationToken, tokio::task::JoinHandle<()>) {
@@ -269,26 +295,87 @@ pub fn parse_ls_output(output: &str, base_path: &str) -> Vec<SftpItem> {
 
 // ─── exec 包装（短暂持锁取 handle，跑命令）──────────────────────────────────
 
-/// 列目录。先用 `ls -lA -- <path>` + `exec_checked`（保留属主/属组名且检查非零退出码，
-/// 不再对不存在/无权限目录静默返空数组）；仅在远端拒绝 exec 或无 `ls`（退出码 127）时
-/// 回退 SFTP `read_dir`。
+/// 列目录。先用 `ls -lA -- <dir/>` + `run_raw_bytes_on_manager(512 KiB)`：
+/// - 对非 `/` 路径补尾 `/` 自动解引用目录软链（如 macOS `/tmp`、`/var`、`/etc`）且对普通文件准确报 `Not a directory`；
+/// - 512 KiB 输出上限避免 64 KiB `exec_checked` 静默截断大目录；
+/// - 仅在远端拒绝 exec 或无 `ls`（退出码 127）时回退 SFTP `read_dir`。
 pub async fn list_directory(
     mgr: &SessionManager,
     session_id: &str,
     path: &str,
 ) -> Result<Vec<SftpItem>, SshError> {
+    list_directory_with_cancel(mgr, session_id, path, None).await
+}
+
+pub async fn list_directory_with_cancel(
+    mgr: &SessionManager,
+    session_id: &str,
+    path: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<SftpItem>, SshError> {
     reject_nul(path, "path")?;
-    let esc = shell_escape(path);
+    let fallback = CancellationToken::new();
+    let token = cancel.unwrap_or(&fallback);
+    // 非 `/` 路径补尾 `/`：对目录软链解引用列出目录项，对普通文件让 `ls` 返回非零退出码而非返回自身一行。
+    let ls_target = if path.is_empty() || path == "/" || path.ends_with('/') {
+        path.to_string()
+    } else {
+        format!("{path}/")
+    };
+    let esc = shell_escape(&ls_target);
     let cmd = format!(
         "ls -lA --time-style=+%s -- {esc} 2>/dev/null || ls -lA -- {esc}",
         esc = esc
     );
-    match exec_checked(mgr, session_id, &cmd).await {
-        Ok(out) => Ok(parse_ls_output(&out, path)),
-        Err(err) if is_exec_unavailable_or_missing_ls(&err) => {
-            list_directory_via_sftp(mgr, session_id, path).await
-        }
-        Err(err) => Err(err),
+    let exec_res = crate::ssh::exec::run_raw_bytes_on_manager(
+        mgr,
+        session_id,
+        &cmd,
+        Some(std::time::Duration::from_secs(30)),
+        512 * 1024,
+        token,
+    )
+    .await;
+
+    let ls_err = match exec_res {
+        Ok(res) => match res.status {
+            crate::ssh::exec::ExecTermStatus::Completed => match res.exit_code {
+                Some(0) | None if res.exit_signal.is_none() => {
+                    let out = String::from_utf8_lossy(&res.stdout);
+                    return Ok(parse_ls_output(&out, path));
+                }
+                Some(code) => {
+                    let detail = res.stderr.trim();
+                    let msg = if detail.is_empty() {
+                        format!("remote command exited with code {code}")
+                    } else {
+                        format!("remote command exited with code {code}: {detail}")
+                    };
+                    SshError::Sftp(msg)
+                }
+                None => SshError::Sftp(format!(
+                    "remote command killed by signal {}",
+                    res.exit_signal.unwrap_or_default()
+                )),
+            },
+            crate::ssh::exec::ExecTermStatus::ExecFailed => {
+                SshError::ChannelOpenFailed("remote server rejected exec request".into())
+            }
+            crate::ssh::exec::ExecTermStatus::Cancelled => return Err(SshError::Cancelled),
+            crate::ssh::exec::ExecTermStatus::TimedOut => {
+                return Err(SshError::TimedOut {
+                    partial: String::new(),
+                });
+            }
+            crate::ssh::exec::ExecTermStatus::ConnectionLost => return Err(SshError::ChannelClosed),
+        },
+        Err(e) => e,
+    };
+
+    if is_exec_unavailable_or_missing_ls(&ls_err) {
+        list_directory_via_sftp(mgr, session_id, path, token).await
+    } else {
+        Err(ls_err)
     }
 }
 
@@ -296,12 +383,20 @@ async fn list_directory_via_sftp(
     mgr: &SessionManager,
     session_id: &str,
     path: &str,
+    cancel: &CancellationToken,
 ) -> Result<Vec<SftpItem>, SshError> {
-    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
-    let entries = sftp
-        .read_dir(path)
-        .await
-        .map_err(|e| SshError::Sftp(e.to_string()))?;
+    let sftp = crate::ssh::sftp_transfer::open_sftp_with_cancel(mgr, session_id, cancel).await?;
+    let entries = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(SshError::Cancelled),
+        res = tokio::time::timeout(
+            std::time::Duration::from_secs(READ_TIMEOUT_SECS),
+            sftp.read_dir(path),
+        ) => {
+            res.map_err(|_| SshError::Io("sftp read_dir timed out".into()))?
+               .map_err(|e| SshError::Sftp(e.to_string()))?
+        }
+    };
     let base = if path.ends_with('/') {
         path.to_string()
     } else {
@@ -429,7 +524,6 @@ async fn open_exec_channel_cancellable(
     cmd: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<Channel<Msg>, SshError> {
-    let _ = cancellation_from_flag(cancel);
     let sess = mgr
         .get_cancellable(session_id, cancel)
         .await
@@ -444,10 +538,10 @@ async fn open_exec_channel_cancellable(
         let guard = sess.lock().await;
         crate::ssh::exec::open_session_channel_bounded(&guard.handle).await?
     };
-    channel
-        .exec(true, cmd.to_string())
-        .await
-        .map_err(|e| SshError::Sftp(e.to_string()))?;
+    if let Err(e) = channel.exec(true, cmd.to_string()).await {
+        let _ = channel.close().await;
+        return Err(SshError::Sftp(e.to_string()));
+    }
     Ok(channel)
 }
 
@@ -482,6 +576,7 @@ where
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = channel.eof().await;
+            let _ = channel.close().await;
             return Ok(true);
         }
         // 尽量填满 CHUNK（除最后一块外保证为 48KiB 的整块 → base64 无中段填充）。
@@ -566,10 +661,12 @@ where
     let mut exit_code: Option<u32> = None;
     let mut got_eof = false;
     let mut got_exit = false;
+    let mut stream_dropped = false;
 
     let res: Result<bool, SshError> = async {
         loop {
             if cancel.load(Ordering::Relaxed) {
+                let _ = channel.close().await;
                 return Ok(true);
             }
             // 500ms 超时轮询，使取消即使在数据停滞时也能及时响应。
@@ -611,6 +708,7 @@ where
                     stderr.push_str(&String::from_utf8_lossy(data));
                 }
                 Some(ChannelMsg::Failure) => {
+                    let _ = channel.close().await;
                     return Err(SshError::Sftp("remote server rejected download exec".into()));
                 }
                 Some(ChannelMsg::Eof) => {
@@ -626,7 +724,11 @@ where
                         break;
                     }
                 }
-                Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::Close) => break,
+                None => {
+                    stream_dropped = true;
+                    break;
+                }
                 _ => {}
             }
         }
@@ -640,6 +742,9 @@ where
                     msg.to_string()
                 }));
             }
+        } else if !got_eof || stream_dropped {
+            // 中途异常断流且未收到 ExitStatus/正常 Close：绝不提交截断损坏的半成品！
+            return Err(SshError::ChannelClosed);
         }
 
         // 解码尾部残余。
@@ -757,88 +862,134 @@ async fn upload_once(
                 return Ok((cancelled, false));
             }
 
-            // 非软链：先向 tmp_path 写入，再尝试原子提交；若父目录不可写或 SFTP-only 覆写无 mv，
-            // 清理 tmp_path 后安全降级原地写（保证绝不删除已有目标文件）。
-            let tmp_write_res: Result<bool, SshError> = if total_bytes == 0 {
-                use russh_sftp::protocol::OpenFlags;
-                use tokio::io::AsyncWriteExt;
-                let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
-                match sftp
-                    .open_with_flags(
-                        tmp_path,
-                        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-                    )
-                    .await
-                {
-                    Ok(mut f) => {
-                        f.shutdown()
-                            .await
-                            .map_err(|e| SshError::Sftp(e.to_string()))?;
-                        on_progress(0);
-                        Ok(false)
-                    }
-                    Err(e) => Err(SshError::Sftp(e.to_string())),
-                }
-            } else {
-                let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
-                crate::ssh::sftp_transfer::upload_dispatch_with_options(
-                    sftp.clone(),
-                    local_path,
-                    tmp_path,
-                    total_bytes,
-                    cancel.clone(),
-                    false, // 跨重试保留 tmp 槽位；由外层终态/不可重试路径清理
-                    on_progress,
-                )
-                .await
-            };
+            // 非软链：先向 tmp_path 写入，再尝试原子提交。
+            // 严禁对 ENOSPC / 取消 / 本地 I/O 错误 / 中段写入失败降级原地 TRUNCATE 原文件！
+            // 仅允许在「父目录不可写无法创建 tmp_path」或「SFTP-only 覆写无 exec 跑 mv -f」时降级原地写。
+            enum TmpStageOutcome {
+                Cancelled,
+                CommittedAtomic,
+                FallbackInPlace,
+            }
 
-            match tmp_write_res {
-                Ok(true) => {
-                    let _ = sftp.remove_file(tmp_path).await;
-                    return Ok((true, true));
+            let stage: Result<TmpStageOutcome, SshError> = async {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(TmpStageOutcome::Cancelled);
                 }
-                Ok(false) => {
-                    if let Some(m) = orig_mode {
-                        // best-effort 还原原有权限（兼容禁 setstat 的 SFTP 服务端）。
-                        let _ = sftp.set_metadata(tmp_path, empty_attrs_with_mode(m)).await;
-                    }
-                    let commit_ok = if !target_existed {
-                        if sftp.rename(tmp_path, remote_path).await.is_ok() {
-                            true
-                        } else {
-                            let mv = format!(
-                                "mv -f -- {} {}",
-                                shell_escape(tmp_path),
-                                shell_escape(remote_path)
-                            );
-                            exec_checked_with_cancel(mgr, session_id, &mv, &cancel)
+
+                // 阶段 A：预先验证能否在目标父目录创建 tmp_path（只有此处因权限被拒才允许降级原地写）。
+                if total_bytes == 0 {
+                    use russh_sftp::protocol::OpenFlags;
+                    use tokio::io::AsyncWriteExt;
+                    let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
+                    match sftp
+                        .open_with_flags(
+                            tmp_path,
+                            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                        )
+                        .await
+                    {
+                        Ok(mut f) => {
+                            f.shutdown()
                                 .await
-                                .is_ok()
+                                .map_err(|e| SshError::Sftp(e.to_string()))?;
+                            on_progress(0);
                         }
-                    } else {
-                        let mv = format!(
-                            "mv -f -- {} {}",
-                            shell_escape(tmp_path),
-                            shell_escape(remote_path)
-                        );
-                        exec_checked_with_cancel(mgr, session_id, &mv, &cancel)
-                            .await
-                            .is_ok()
-                    };
-                    if commit_ok {
-                        return Ok((false, true));
+                        Err(e) => {
+                            let err = SshError::Sftp(e.to_string());
+                            if target_existed && is_sftp_permission_or_create_denied(&err) {
+                                return Ok(TmpStageOutcome::FallbackInPlace);
+                            }
+                            return Err(err);
+                        }
                     }
-                    // 提交原子替换失败（如 SFTP-only 覆写无 exec）：清理 tmp 后降级原地覆写。
+                } else {
+                    // 先轻量探测 tmp_path 创建权限；若父目录只读/无权创建立即识别并安全降级原地写，
+                    // 一旦创建成功进入数据流写，后续任何 ENOSPC / I/O 错误绝不降级清零原文件！
+                    use russh_sftp::protocol::OpenFlags;
+                    use tokio::io::AsyncWriteExt;
+                    match sftp
+                        .open_with_flags(
+                            tmp_path,
+                            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                        )
+                        .await
+                    {
+                        Ok(mut f) => {
+                            let _ = f.shutdown().await;
+                        }
+                        Err(e) => {
+                            let err = SshError::Sftp(e.to_string());
+                            if target_existed && is_sftp_permission_or_create_denied(&err) {
+                                return Ok(TmpStageOutcome::FallbackInPlace);
+                            }
+                            return Err(err);
+                        }
+                    }
+                    let on_progress = progress_sink_emitter(sink, transfer_id, filename, total_bytes);
+                    let cancelled = crate::ssh::sftp_transfer::upload_dispatch_with_options(
+                        sftp.clone(),
+                        local_path,
+                        tmp_path,
+                        total_bytes,
+                        cancel.clone(),
+                        false, // 跨重试保留 tmp 槽位；由外层终态/不可重试路径清理
+                        on_progress,
+                    )
+                    .await?;
+                    if cancelled {
+                        let _ = sftp.remove_file(tmp_path).await;
+                        return Ok(TmpStageOutcome::Cancelled);
+                    }
+                }
+
+                if cancel.load(Ordering::Relaxed) {
                     let _ = sftp.remove_file(tmp_path).await;
+                    return Ok(TmpStageOutcome::Cancelled);
                 }
-                Err(err) if retryable_transfer_error(&err) => {
-                    return Err(err);
+
+                if let Some(m) = orig_mode {
+                    // best-effort 还原原有权限（兼容禁 setstat 的 SFTP 服务端）。
+                    let _ = sftp.set_metadata(tmp_path, empty_attrs_with_mode(m)).await;
                 }
-                Err(_) => {
-                    // 例如父目录不可写但目标文件本身可写：尝试清理并降级原地覆写。
-                    let _ = sftp.remove_file(tmp_path).await;
+
+                // 阶段 B：原子替换提交。
+                if !target_existed && sftp.rename(tmp_path, remote_path).await.is_ok() {
+                    return Ok(TmpStageOutcome::CommittedAtomic);
                 }
+                let mv = format!(
+                    "mv -f -- {} {}",
+                    shell_escape(tmp_path),
+                    shell_escape(remote_path)
+                );
+                match exec_checked_with_cancel(mgr, session_id, &mv, &cancel).await {
+                    Ok(_) => Ok(TmpStageOutcome::CommittedAtomic),
+                    Err(SshError::Cancelled) => {
+                        let _ = sftp.remove_file(tmp_path).await;
+                        Ok(TmpStageOutcome::Cancelled)
+                    }
+                    Err(err) if is_exec_unavailable_or_missing_ls(&err) => {
+                        // SFTP-only 覆写场景无 exec 跑 mv -f：清理 tmp 后降级原地覆写。
+                        let _ = sftp.remove_file(tmp_path).await;
+                        Ok(TmpStageOutcome::FallbackInPlace)
+                    }
+                    Err(err) => {
+                        if !retryable_transfer_error(&err) {
+                            let _ = sftp.remove_file(tmp_path).await;
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            .await;
+
+            match stage? {
+                TmpStageOutcome::Cancelled => return Ok((true, true)),
+                TmpStageOutcome::CommittedAtomic => return Ok((false, true)),
+                TmpStageOutcome::FallbackInPlace => {}
+            }
+
+            if cancel.load(Ordering::Relaxed) {
+                return Ok((true, false));
             }
 
             // 降级原地覆写：remove_on_failure = !target_existed，严禁删除已有原文件。
@@ -881,6 +1032,7 @@ async fn upload_once(
             };
             Ok((cancelled, false))
         }
+        Err(e) if !is_sftp_subsystem_unavailable(&e) => Err(e),
         // 子系统不可用：回退到 exec + base64 写 tmp 再 mv -f 原子替换。
         Err(_) => {
             if total_bytes == 0 {
@@ -1033,6 +1185,7 @@ async fn download_once(
             )
             .await
         }
+        Err(e) if !is_sftp_subsystem_unavailable(&e) => Err(e),
         Err(_) => {
             // 全平台 POSIX 重定向 `base64 < <esc>`：无选项注入且兼容 Linux/macOS/BusyBox。
             let cmd = format!("base64 < {}", shell_escape(remote_path));
@@ -1169,6 +1322,14 @@ async fn upload_dispatch_or_fallback(
 async fn cleanup_remote_tmp(mgr: &SessionManager, session_id: &str, tmp_path: &str) {
     if let Ok(sftp) = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await {
         let _ = sftp.remove_file(tmp_path).await;
+    } else {
+        // 无 SFTP 子系统（如 ESXi ash）时回退 exec `rm -f --` 清理残留 `.tmp`。
+        let _ = exec_checked(
+            mgr,
+            session_id,
+            &format!("rm -f -- {}", shell_escape(tmp_path)),
+        )
+        .await;
     }
 }
 
@@ -1418,10 +1579,15 @@ async fn wait_exit(channel: &mut Channel<Msg>) -> Result<(), SshError> {
     let mut exit: Option<u32> = None;
     let mut got_eof = false;
     let mut got_exit = false;
+    let mut stream_dropped = false;
     loop {
         match channel.wait().await {
             Some(ChannelMsg::ExtendedData { ref data, .. }) => {
                 stderr.push_str(&String::from_utf8_lossy(data));
+            }
+            Some(ChannelMsg::Failure) => {
+                let _ = channel.close().await;
+                return Err(SshError::Sftp("remote server rejected upload exec".into()));
             }
             Some(ChannelMsg::Eof) => {
                 got_eof = true;
@@ -1436,7 +1602,11 @@ async fn wait_exit(channel: &mut Channel<Msg>) -> Result<(), SshError> {
                     break;
                 }
             }
-            None => break,
+            Some(ChannelMsg::Close) => break,
+            None => {
+                stream_dropped = true;
+                break;
+            }
             _ => {}
         }
     }
@@ -1449,6 +1619,8 @@ async fn wait_exit(channel: &mut Channel<Msg>) -> Result<(), SshError> {
                 msg.to_string()
             }));
         }
+    } else if !got_eof || stream_dropped {
+        return Err(SshError::ChannelClosed);
     }
     Ok(())
 }
@@ -1891,6 +2063,31 @@ pub async fn sftp_write_file_strict(
     base_size: Option<u64>,
     mode: Option<u32>,
 ) -> Result<i64, SshError> {
+    let cancel = CancellationToken::new();
+    sftp_write_file_strict_with_cancel(
+        mgr,
+        session_id,
+        path,
+        content,
+        base_modified,
+        base_size,
+        mode,
+        &cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sftp_write_file_strict_with_cancel(
+    mgr: &SessionManager,
+    session_id: &str,
+    path: &str,
+    content: &str,
+    base_modified: Option<i64>,
+    base_size: Option<u64>,
+    mode: Option<u32>,
+    cancel: &CancellationToken,
+) -> Result<i64, SshError> {
     use russh_sftp::protocol::OpenFlags;
     use tokio::io::AsyncWriteExt;
 
@@ -1900,10 +2097,14 @@ pub async fn sftp_write_file_strict(
             "path must be a file path, not a directory: '{path}'"
         )));
     }
+    if cancel.is_cancelled() {
+        return Err(SshError::Cancelled);
+    }
 
-    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
+    let sftp = crate::ssh::sftp_transfer::open_sftp_with_cancel(mgr, session_id, cancel).await?;
 
     // 1. 探测目标类型、软链解析、冲突校验与原权限继承。
+    //    仅把精确的 `StatusCode::NoSuchFile` 视为文件不存在，绝不将 PermissionDenied/超时误判为 Conflict 或新建！
     let mut target_path = path.to_string();
     let mut inherited_mode: Option<u32> = None;
     match sftp.symlink_metadata(path).await {
@@ -1961,12 +2162,19 @@ pub async fn sftp_write_file_strict(
                 }
             }
         }
-        Err(_) => {
-            // 传入 expectedMtime 但目标文件已被删除 → 严格报冲突而非静默新建。
+        Err(e) if is_sftp_no_such_file(&e) => {
+            // 传入 expectedMtime 但目标文件确实不存在 → 严格报冲突而非静默新建。
             if base_modified.is_some() || base_size.is_some() {
                 return Err(SshError::Conflict);
             }
         }
+        Err(e) => {
+            return Err(SshError::Sftp(format!("cannot stat '{path}': {e}")));
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(SshError::Cancelled);
     }
 
     // 2. 一步以 0600 创建并写入随机临时文件（防止敏感文件在落盘瞬间世界可读）。
@@ -2005,20 +2213,24 @@ pub async fn sftp_write_file_strict(
             } else {
                 format!("./{tmp}")
             };
-            let _ = exec_checked(
+            let _ = crate::ssh::exec::run_checked_on_manager(
                 mgr,
                 session_id,
                 &format!("chmod {:o} {}", m, shell_escape(&safe_tmp)),
+                Some(cancel),
             )
             .await;
         }
     }
 
-    // 4. 原子替换目标（strict exec_checked：mv 失败绝不假成功）；失败必清理临时文件。
+    // 4. 原子替换目标（strict run_checked_on_manager + 透传取消）；失败必清理临时文件。
     let mv = format!("mv -f -- {} {}", shell_escape(&tmp), shell_escape(&target_path));
-    if let Err(e) = exec_checked(mgr, session_id, &mv).await {
-        // 目标尚不存在时允许回退纯 SFTP rename（兼容 SFTP-only 新建文件）。
-        if inherited_mode.is_none() && sftp.rename(tmp.as_str(), target_path.as_str()).await.is_ok()
+    if let Err(e) = crate::ssh::exec::run_checked_on_manager(mgr, session_id, &mv, Some(cancel)).await
+    {
+        // 目标尚不存在且非取消时允许回退纯 SFTP rename（兼容 SFTP-only 新建文件）。
+        if !matches!(e, SshError::Cancelled)
+            && inherited_mode.is_none()
+            && sftp.rename(tmp.as_str(), target_path.as_str()).await.is_ok()
         {
             // ok
         } else {
@@ -2266,12 +2478,13 @@ async fn sftp_read_chunk_bounded(
 }
 
 /// 构造大文件（>2 MiB）行范围读取的 `LC_ALL=C awk` 命令：
-/// 脚本内部按字节计数，触达 `lim` 后裁剪并**主动 `exit 0`**，避免下游关闭管道引起 `SIGPIPE`
-/// 误报错，也防止超长单行打爆内存。
+/// - 使用 POSIX stdin 重定向 `< <path>` 而非位置参数，彻底杜绝含 `=` 的文件名（如 `a=b.log`）
+///   被 awk 解析为变量赋值而静默返空；
+/// - 脚本内部按字节计数，触达 `lim` 后裁剪并**主动 `exit 0`**，避免 `SIGPIPE` 误报错。
 fn build_awk_range_cmd(path: &str, start_line: u64, end_line: Option<u64>, limit: usize) -> String {
     let e = end_line.unwrap_or(0);
     format!(
-        "LC_ALL=C awk -v s={start_line} -v e={e} -v lim={limit} 'NR < s {{ next }} e > 0 && NR > e {{ exit 0 }} {{ line = $0 ORS; n = length(line); if (tot + n >= lim) {{ rem = lim - tot; if (rem > 0) printf \"%s\", substr(line, 1, rem); exit 0 }} printf \"%s\", line; tot += n }}' {}",
+        "LC_ALL=C awk -v s={start_line} -v e={e} -v lim={limit} 'NR < s {{ next }} e > 0 && NR > e {{ exit 0 }} {{ line = $0 ORS; n = length(line); if (tot + n >= lim) {{ rem = lim - tot; if (rem > 0) printf \"%s\", substr(line, 1, rem); exit 0 }} printf \"%s\", line; tot += n }}' < {}",
         shell_escape(path)
     )
 }
@@ -2310,10 +2523,11 @@ fn find_match_line_numbers(content: &str, needle: &str, max_samples: usize) -> (
 }
 
 /// 解析 Unix 权限参数：同时接受整数（如 `420` / `0o644`）或八进制字符串（如 `"0644"` / `"644"`）。
+/// 限制为标准权限位 `0..=0o777`（拒绝 setuid/setgid/sticky 位，与落盘生效权限保持严格一致）。
 pub fn parse_remote_mode_value(val: &serde_json::Value) -> Result<u32, String> {
     if let Some(n) = val.as_u64() {
-        if n > 0o7777 {
-            return Err(format!("invalid mode {n}: must be <= 0o7777 (4095)"));
+        if n > 0o777 {
+            return Err(format!("invalid mode {n}: must be <= 0o777 (511); setuid/setgid bits are not permitted"));
         }
         return Ok(n as u32);
     }
@@ -2324,8 +2538,8 @@ pub fn parse_remote_mode_value(val: &serde_json::Value) -> Result<u32, String> {
         }
         let n = u32::from_str_radix(trimmed, 8)
             .map_err(|_| format!("invalid octal mode '{s}'"))?;
-        if n > 0o7777 {
-            return Err(format!("invalid mode '{s}': must be <= 07777"));
+        if n > 0o777 {
+            return Err(format!("invalid mode '{s}': must be <= 0777; setuid/setgid bits are not permitted"));
         }
         return Ok(n);
     }
@@ -2363,7 +2577,7 @@ pub async fn read_remote_file_mcp(
     }
     let cap = max_bytes.clamp(MCP_READ_MIN_MAX_BYTES, MCP_READ_HARD_MAX_BYTES);
 
-    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
+    let sftp = crate::ssh::sftp_transfer::open_sftp_with_cancel(mgr, session_id, cancel).await?;
     let attrs = sftp
         .metadata(path)
         .await
@@ -2447,23 +2661,25 @@ pub async fn read_remote_file_mcp(
         drop(probe_f);
 
         let awk_cmd = build_awk_range_cmd(path, eff_start, end_line, cap + 1);
-        let exec_res = crate::ssh::exec::run_structured_on_manager(
+        // 经 `run_raw_bytes_on_manager` 无损收取至 `cap + 1024` 原始字节（绕过 256 KiB HeadTailBuffer 钳位，
+        // 保证 512 KiB 大范围读取绝不被中段篡改）。
+        let exec_res = crate::ssh::exec::run_raw_bytes_on_manager(
             mgr,
             session_id,
             &awk_cmd,
-            crate::ssh::exec::ExecOptions {
-                stdin: None,
-                timeout: Some(std::time::Duration::from_secs(READ_TIMEOUT_SECS)),
-                max_bytes: cap + 1024,
-                on_progress: None,
-            },
+            Some(std::time::Duration::from_secs(READ_TIMEOUT_SECS)),
+            cap + 1024,
             cancel,
         )
         .await;
 
-        if let Ok(r) = exec_res {
-            if r.status == crate::ssh::exec::ExecTermStatus::Completed && r.exit_code == Some(0) {
-                let mut bytes = r.stdout.into_bytes();
+        match exec_res {
+            Err(SshError::Cancelled) => return Err(SshError::Cancelled),
+            Ok(r) if r.status == crate::ssh::exec::ExecTermStatus::Cancelled => {
+                return Err(SshError::Cancelled);
+            }
+            Ok(r) if r.status == crate::ssh::exec::ExecTermStatus::Completed && r.exit_code == Some(0) => {
+                let mut bytes = r.stdout;
                 let mut truncated = r.stdout_truncated;
                 if bytes.len() > cap {
                     truncated = true;
@@ -2486,6 +2702,7 @@ pub async fn read_remote_file_mcp(
                     mode,
                 });
             }
+            _ => {}
         }
     }
 
@@ -2499,24 +2716,32 @@ pub async fn read_remote_file_mcp(
     let mut scanned = 0usize;
     let mut cur_line = 1u64;
     let mut truncated = false;
-    let mut checked_binary = false;
+    let mut binary_checked_bytes = 0usize;
 
     'outer: loop {
         let n = sftp_read_chunk_bounded(&mut f, &mut chunk, cancel).await?;
         if n == 0 {
             break;
         }
-        if !checked_binary {
-            checked_binary = true;
-            if contains_binary_nul(&chunk[..n]) {
+        // 超过 16 MiB 扫描上限且确实还有后续字节可读时才置 truncated = true（精确处理恰好 16 MiB 边界）。
+        if scanned >= MCP_READ_STREAM_SCAN_CAP {
+            truncated = true;
+            break;
+        }
+        // 完整检查前 8 KiB 是否含 NUL（不受首块 SFTP read 返回小于 8 KiB 影响）。
+        if binary_checked_bytes < 8 * 1024 {
+            let check_n = n.min(8 * 1024 - binary_checked_bytes);
+            if chunk[..check_n].contains(&0) {
                 return Err(SshError::Sftp(format!(
                     "'{path}' appears to be a binary file (contains NUL bytes); cannot read as text"
                 )));
             }
+            binary_checked_bytes += check_n;
         }
 
+        let allowed = n.min(MCP_READ_STREAM_SCAN_CAP - scanned);
         let mut i = 0usize;
-        while i < n {
+        while i < allowed {
             if let Some(e) = end_line {
                 if cur_line > e {
                     break 'outer;
@@ -2536,8 +2761,9 @@ pub async fn read_remote_file_mcp(
             i += 1;
         }
 
-        scanned += n;
-        if scanned >= MCP_READ_STREAM_SCAN_CAP {
+        scanned += allowed;
+        if allowed < n {
+            // 当前块自身越过 16 MiB 扫描边界且仍有剩余未扫描字节。
             truncated = true;
             break;
         }
@@ -2601,7 +2827,7 @@ pub async fn edit_remote_file_mcp(
         });
     }
 
-    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
+    let sftp = crate::ssh::sftp_transfer::open_sftp_with_cancel(mgr, session_id, cancel).await?;
     let sym_attrs = sftp
         .symlink_metadata(path)
         .await
@@ -2715,8 +2941,8 @@ pub async fn edit_remote_file_mcp(
         (text.replacen(old_text, new_text, 1), 1)
     };
 
-    // 复用 sftp_write_file_strict，传入自动捕获的 `(orig_mtime, orig_size)` 双字段乐观锁！
-    let new_mtime = sftp_write_file_strict(
+    // 复用 sftp_write_file_strict_with_cancel，传入自动捕获的 `(orig_mtime, orig_size)` 双字段乐观锁与取消令牌！
+    let new_mtime = sftp_write_file_strict_with_cancel(
         mgr,
         session_id,
         path,
@@ -2724,6 +2950,7 @@ pub async fn edit_remote_file_mcp(
         orig_mtime,
         orig_size,
         None,
+        cancel,
     )
     .await?;
 
@@ -2738,7 +2965,7 @@ pub async fn edit_remote_file_mcp(
 }
 
 /// MCP `write_remote_file`：受控文本写入（≤512 KiB），支持 `createParents`（跳过 `""`/`"/"`）、
-/// `expectedMtime` 与显式/继承权限，底层复用 `sftp_write_file_strict`。
+/// `expectedMtime` 与显式/继承权限，底层复用 `sftp_write_file_strict_with_cancel`。
 #[allow(clippy::too_many_arguments)]
 pub async fn write_remote_file_mcp(
     mgr: &SessionManager,
@@ -2763,6 +2990,17 @@ pub async fn write_remote_file_mcp(
         )));
     }
 
+    // 若同时传了 expectedMtime 与 createParents：先校验冲突再 mkdir，防止预期冲突时留下一串空目录！
+    if create_parents && expected_mtime.is_some() {
+        let sftp = crate::ssh::sftp_transfer::open_sftp_with_cancel(mgr, session_id, cancel).await?;
+        match sftp.metadata(path).await {
+            Ok(attrs) if attrs.mtime.map(|m| m as i64) == expected_mtime => {}
+            Ok(_) => return Err(SshError::Conflict),
+            Err(e) if is_sftp_no_such_file(&e) => return Err(SshError::Conflict),
+            Err(e) => return Err(SshError::Sftp(format!("cannot stat '{path}': {e}"))),
+        }
+    }
+
     if create_parents {
         if let Some((parent, _)) = path.rsplit_once('/') {
             let parent_trimmed = parent.trim_end_matches('/');
@@ -2774,7 +3012,9 @@ pub async fn write_remote_file_mcp(
                 {
                     // 仅在 exec 被拒时尝试 SFTP 单级 mkdir 兜底
                     if matches!(e, SshError::ChannelOpenFailed(_)) {
-                        let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
+                        let sftp =
+                            crate::ssh::sftp_transfer::open_sftp_with_cancel(mgr, session_id, cancel)
+                                .await?;
                         let _ = sftp.create_dir(parent_trimmed).await;
                     } else {
                         return Err(e);
@@ -2784,7 +3024,7 @@ pub async fn write_remote_file_mcp(
         }
     }
 
-    let new_mtime = sftp_write_file_strict(
+    let new_mtime = sftp_write_file_strict_with_cancel(
         mgr,
         session_id,
         path,
@@ -2792,6 +3032,7 @@ pub async fn write_remote_file_mcp(
         expected_mtime,
         None,
         mode,
+        cancel,
     )
     .await?;
 
@@ -2803,19 +3044,20 @@ pub async fn write_remote_file_mcp(
     })
 }
 
-/// MCP `list_directory`：复用 M1-A 已加固的 `list_directory` 并按 `limit`（默认 200，上限 1000）分页截断。
+/// MCP `list_directory`：复用 M1-A 已加固的 `list_directory_with_cancel` 并按 `limit`（默认 200，上限 1000）分页截断。
 pub async fn list_directory_mcp(
     mgr: &SessionManager,
     session_id: &str,
     path: &str,
     limit: usize,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<RemoteListDirResult, SshError> {
     reject_nul(path, "path")?;
     if path.trim().is_empty() {
         return Err(SshError::Sftp("'path' must not be empty".into()));
     }
     let cap = limit.clamp(1, MCP_LIST_HARD_LIMIT);
-    let mut entries = list_directory(mgr, session_id, path).await?;
+    let mut entries = list_directory_with_cancel(mgr, session_id, path, Some(cancel)).await?;
     let total_entries = entries.len();
     let truncated = total_entries > cap;
     if truncated {
@@ -2942,6 +3184,7 @@ mod tests {
         assert_eq!(parse_remote_mode_value(&serde_json::json!("600")).unwrap(), 0o600);
         assert_eq!(parse_remote_mode_value(&serde_json::json!(0o755)).unwrap(), 0o755);
         assert!(parse_remote_mode_value(&serde_json::json!("0888")).is_err());
+        assert!(parse_remote_mode_value(&serde_json::json!("4755")).is_err(), "must reject setuid bits");
         assert!(parse_remote_mode_value(&serde_json::json!(99999)).is_err());
 
         let doc = "alpha\nfoo\nbeta\nfoo\ngamma\nfoo\nfoo\nfoo\nfoo\n";
@@ -2953,10 +3196,10 @@ mod tests {
         assert_eq!(compute_end_line(5, "a\nb"), 6);
         assert_eq!(compute_end_line(1, ""), 0);
 
-        let cmd = build_awk_range_cmd("/tmp/it's.log", 10, Some(20), 65537);
+        let cmd = build_awk_range_cmd("/tmp/it's=x.log", 10, Some(20), 65537);
         assert!(cmd.starts_with("LC_ALL=C awk -v s=10 -v e=20 -v lim=65537 "));
         assert!(cmd.contains("exit 0"));
-        assert!(cmd.contains("'/tmp/it'\\''s.log'"));
+        assert!(cmd.contains("< '/tmp/it'\\''s=x.log'"), "must redirect via stdin to prevent awk var=val injection: {cmd}");
     }
 
     #[tokio::test]
