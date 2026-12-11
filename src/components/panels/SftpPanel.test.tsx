@@ -23,6 +23,11 @@ const h = vi.hoisted(() => ({
   }),
   sshErrorMessage: vi.fn((e: unknown) => e instanceof Error ? e.message : String(e && typeof e === 'object' && 'message' in e ? (e as { message?: unknown }).message : e)),
   listen: vi.fn().mockResolvedValue(() => {}),
+  copyTextToClipboard: vi.fn().mockResolvedValue(true),
+}))
+
+vi.mock('../../services/clipboard', () => ({
+  copyTextToClipboard: h.copyTextToClipboard,
 }))
 
 vi.mock('../../services/ssh', () => ({
@@ -106,6 +111,8 @@ describe('SftpPanel (SFTP wiring)', () => {
     h.isSshSessionLostError.mockClear()
     h.sshErrorMessage.mockClear()
     h.listen.mockResolvedValue(() => {})
+    h.copyTextToClipboard.mockReset()
+    h.copyTextToClipboard.mockResolvedValue(true)
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
   })
 
@@ -292,5 +299,119 @@ describe('SftpPanel (SFTP wiring)', () => {
     const delButtons = screen.getAllByText('删除')
     fireEvent.click(delButtons[delButtons.length - 1])
     await waitFor(() => expect(h.sftpDelete).toHaveBeenCalledWith('sess-1', '/srv/logs', true))
+  })
+
+  it('downloads a .key file via save dialog and surfaces dialog/backend errors cleanly', async () => {
+    const keyItems: SftpItem[] = [
+      mk({ name: 'server.key', path: '/srv/server.key', type: 'file', size: 1679 }),
+    ]
+    h.sftpList.mockResolvedValue(keyItems)
+    const { save } = await import('@tauri-apps/plugin-dialog')
+    ;(save as ReturnType<typeof vi.fn>).mockResolvedValueOnce('C:\\Users\\demo\\Desktop\\server.key')
+    h.sftpDownload.mockResolvedValueOnce('xfer-key-1')
+
+    wrap(<SftpPanel onClose={() => {}} sessionId="sess-1" />)
+    await waitFor(() => expect(screen.getByText('server.key')).toBeTruthy())
+
+    fireEvent.click(screen.getByTitle('下载'))
+    await waitFor(() => {
+      expect(save).toHaveBeenCalledWith({ defaultPath: 'server.key' })
+      expect(h.sftpDownload).toHaveBeenCalledWith('sess-1', '/srv/server.key', 'C:\\Users\\demo\\Desktop\\server.key')
+    })
+
+    // Dialog rejection must be caught and shown in the panel instead of leaking an unhandled rejection.
+    ;(save as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('dialog failed'))
+    fireEvent.click(screen.getByTitle('下载'))
+    await waitFor(() => expect(screen.getByText('dialog failed')).toBeTruthy())
+  })
+
+  it('shows copy name and copy path right before rename in context menu for folders and files', async () => {
+    wrap(<SftpPanel onClose={() => {}} sessionId="sess-1" onEditFile={() => {}} />)
+    await waitFor(() => expect(screen.getByText('logs')).toBeTruthy())
+
+    fireEvent.contextMenu(screen.getByText('logs'))
+    expect(screen.getAllByRole('menuitem').map(el => el.textContent?.trim())).toEqual([
+      '复制名称',
+      '复制路径',
+      '重命名',
+      '删除',
+    ])
+
+    fireEvent.contextMenu(screen.getByText('a.txt'))
+    expect(screen.getAllByRole('menuitem').map(el => el.textContent?.trim())).toEqual([
+      '用编辑器打开',
+      '下载',
+      '复制名称',
+      '复制路径',
+      '重命名',
+      '删除',
+    ])
+  })
+
+  it('copies item name and absolute path to clipboard with receipt feedback', async () => {
+    wrap(<SftpPanel onClose={() => {}} sessionId="sess-1" />)
+    await waitFor(() => expect(screen.getByText('logs')).toBeTruthy())
+
+    // Copy folder name
+    fireEvent.contextMenu(screen.getByText('logs'))
+    fireEvent.click(screen.getByRole('menuitem', { name: '复制名称' }))
+    expect(screen.queryByRole('menu')).toBeNull()
+    await waitFor(() => expect(h.copyTextToClipboard).toHaveBeenCalledWith('logs'))
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('已复制名称'))
+
+    // Copy folder absolute path
+    fireEvent.contextMenu(screen.getByText('logs'))
+    fireEvent.click(screen.getByRole('menuitem', { name: '复制路径' }))
+    expect(screen.queryByRole('menu')).toBeNull()
+    await waitFor(() => expect(h.copyTextToClipboard).toHaveBeenCalledWith('/srv/logs'))
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('已复制路径'))
+
+    // Copy file name and normalized absolute path (collapsing duplicate/trailing slashes)
+    h.sftpList.mockResolvedValueOnce([
+      mk({ name: 'Qwen4-35B-A3B-FP8', path: '/home/aiserver//data/models/Qwen4-35B-A3B-FP8/', type: 'dir' }),
+    ])
+    const input = screen.getByDisplayValue('/srv') as HTMLInputElement
+    fireEvent.change(input, { target: { value: '/home/aiserver/data/models' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(screen.getByText('Qwen4-35B-A3B-FP8')).toBeTruthy())
+
+    fireEvent.contextMenu(screen.getByText('Qwen4-35B-A3B-FP8'))
+    fireEvent.click(screen.getByRole('menuitem', { name: '复制路径' }))
+    await waitFor(() => expect(h.copyTextToClipboard).toHaveBeenCalledWith('/home/aiserver/data/models/Qwen4-35B-A3B-FP8'))
+  })
+
+  it('resolves relative item paths via sftpRealpath when copying absolute path', async () => {
+    h.sftpRealpath
+      .mockRejectedValueOnce(new Error('realpath unavailable'))
+      .mockResolvedValueOnce('/home/aiserver/a.txt')
+    h.sftpList.mockResolvedValueOnce([
+      mk({ name: 'a.txt', path: './a.txt', type: 'file', size: 12 }),
+    ])
+
+    wrap(<SftpPanel onClose={() => {}} sessionId="sess-1" />)
+    await waitFor(() => expect(screen.getByText('a.txt')).toBeTruthy())
+
+    fireEvent.contextMenu(screen.getByText('a.txt'))
+    fireEvent.click(screen.getByRole('menuitem', { name: '复制路径' }))
+
+    await waitFor(() => expect(h.sftpRealpath).toHaveBeenCalledWith('sess-1', './a.txt'))
+    await waitFor(() => expect(h.copyTextToClipboard).toHaveBeenCalledWith('/home/aiserver/a.txt'))
+  })
+
+  it('surfaces an error instead of copied status when clipboard write fails', async () => {
+    let finish!: (ok: boolean) => void
+    h.copyTextToClipboard.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+
+    wrap(<SftpPanel onClose={() => {}} sessionId="sess-1" />)
+    await waitFor(() => expect(screen.getByText('a.txt')).toBeTruthy())
+
+    fireEvent.contextMenu(screen.getByText('a.txt'))
+    fireEvent.click(screen.getByRole('menuitem', { name: '复制名称' }))
+    expect(h.copyTextToClipboard).toHaveBeenCalledWith('a.txt')
+    expect(screen.queryByRole('status')).toBeNull()
+
+    await act(async () => { finish(false) })
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('复制失败，请重试。')
   })
 })

@@ -6,6 +6,7 @@ import type { Connection, SftpItem } from '../../services/types'
 import { PanelShell } from './PanelShell'
 import { PanelEmpty } from './PanelEmpty'
 import { sftpList, sftpRealpath, sftpMkdir, sftpTouch, sftpRename, sftpDelete, sftpDownloadUrl, isSshSessionLostError, sshErrorMessage } from '../../services/ssh'
+import { copyTextToClipboard } from '../../services/clipboard'
 import { useTransfers, startUpload, startDownload, startWebUpload, cancelTransfer, onTransferDone } from '../../state/transfers'
 import { getSftpNav, setSftpNav } from '../../state/sftpNav'
 import { FAVORITES_STORAGE_KEYS, loadFavorites, toggleFavorite, COMMON_DIRS } from '../../state/sftpFavorites'
@@ -40,6 +41,15 @@ function parentPath(p: string): string {
 function baseName(p: string): string {
   const segs = p.replace(/\\/g, '/').replace(/\/+$/, '').split('/')
   return segs[segs.length - 1] || p
+}
+function normalizePosixPath(p: string): string {
+  const collapsed = p.replace(/\/{2,}/g, '/')
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed
+}
+function resolveItemPath(it: SftpItem, currentDir: string): string {
+  if (it.path.startsWith('/')) return normalizePosixPath(it.path)
+  if (currentDir.startsWith('/')) return normalizePosixPath(joinPath(currentDir, it.name))
+  return it.path || joinPath(currentDir, it.name)
 }
 
 // ---- pure formatters ----
@@ -106,6 +116,23 @@ export function SftpPanel({ onClose, conn, sessionId, onSessionClosed, onEditFil
   const [renaming, setRenaming] = useState<{ path: string; newName: string } | null>(null)
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; item: SftpItem } | null>(null)
   const [deleteConfirm, setDeleteConfirm] = useState<SftpItem | null>(null)
+  const [copyNotice, setCopyNotice] = useState<string | null>(null)
+  const copyGenRef = useRef(0)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => () => {
+    copyGenRef.current += 1
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+  }, [])
+
+  useEffect(() => {
+    copyGenRef.current += 1
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+    setCopyNotice(null)
+  }, [sessionId])
 
   // refs so the once-mounted drag-drop listener always sees the latest values.
   const sessionRef = useRef(sessionId)
@@ -250,8 +277,8 @@ export function SftpPanel({ onClose, conn, sessionId, onSessionClosed, onEditFil
         if (!picked) return
         const arr = Array.isArray(picked) ? picked : [picked]
         void (async () => { for (const p of arr) await uploadLocal(p as string) })()
-      })
-    })
+      }).catch(e => showError(e, sessionId))
+    }).catch(e => showError(e, sessionId))
   }
 
   const downloadItem = (it: SftpItem) => {
@@ -271,8 +298,8 @@ export function SftpPanel({ onClose, conn, sessionId, onSessionClosed, onEditFil
       save({ defaultPath: it.name }).then(dest => {
         if (!dest) return
         startDownload(sessionId, it.path, dest, pathRef.current, it.name).catch(e => showError(e, sessionId))
-      })
-    })
+      }).catch(e => showError(e, sessionId))
+    }).catch(e => showError(e, sessionId))
   }
 
   const openItem = (it: SftpItem) => {
@@ -307,6 +334,53 @@ export function SftpPanel({ onClose, conn, sessionId, onSessionClosed, onEditFil
   const startRename = (it: SftpItem) => {
     setCtxMenu(null)
     setRenaming({ path: it.path, newName: it.name })
+  }
+  const copyWithReceipt = useCallback(async (textOrPromise: string | Promise<string>, successLabel: string) => {
+    const gen = ++copyGenRef.current
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+    setCopyNotice(null)
+    setError(null)
+    let ok = false
+    try {
+      // Avoid awaiting before copyTextToClipboard when text is already available so browser
+      // user-gesture activation is preserved for clipboard writes.
+      const text = typeof textOrPromise === 'string' ? textOrPromise : await textOrPromise
+      if (gen !== copyGenRef.current) return
+      ok = await copyTextToClipboard(text)
+    } catch {
+      ok = false
+    }
+    if (gen !== copyGenRef.current) return
+    if (ok) {
+      setCopyNotice(successLabel)
+      copyTimerRef.current = setTimeout(() => {
+        if (gen === copyGenRef.current) setCopyNotice(null)
+      }, 1600)
+    } else {
+      setError(t('panels.copyReceiptFailed'))
+    }
+  }, [t])
+  const copyItemName = (it: SftpItem) => {
+    setCtxMenu(null)
+    void copyWithReceipt(it.name, t('panels.sftpCopiedName'))
+  }
+  const copyItemPath = (it: SftpItem) => {
+    setCtxMenu(null)
+    const resolved = resolveItemPath(it, pathRef.current)
+    if (resolved.startsWith('/') || !sessionId) {
+      void copyWithReceipt(resolved, t('panels.sftpCopiedPath'))
+      return
+    }
+    const sid = sessionId
+    void copyWithReceipt(
+      sftpRealpath(sid, resolved)
+        .then(abs => (abs && abs.startsWith('/') ? normalizePosixPath(abs) : resolved))
+        .catch(() => resolved),
+      t('panels.sftpCopiedPath'),
+    )
   }
   const commitRename = () => {
     const r = renaming
@@ -470,7 +544,7 @@ export function SftpPanel({ onClose, conn, sessionId, onSessionClosed, onEditFil
           )}
 
           {error && (
-            <div className="row gap6" style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--signal-red, #e5484d)', borderBottom: '1px solid var(--border-hairline)' }}>
+            <div role="alert" className="row gap6" style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--signal-red, #e5484d)', borderBottom: '1px solid var(--border-hairline)' }}>
               <Icon name="alert-triangle" size={12} /> <span className="ell">{error}</span>
             </div>
           )}
@@ -584,33 +658,53 @@ export function SftpPanel({ onClose, conn, sessionId, onSessionClosed, onEditFil
           {/* right-click context menu */}
           {opticalItem && opticalToken && sessionId === opticalItem.sessionId && <OpticalTransferModal
             item={opticalItem.item} sessionId={opticalItem.sessionId} onClose={() => setOpticalItem(null)} />}
-          {ctxMenu && (
-            <div
-              onClick={e => e.stopPropagation()}
-              style={{
-                position: 'fixed', left: Math.min(ctxMenu.x, window.innerWidth - 160), top: ctxMenu.y,
-                zIndex: 70, minWidth: 144, padding: 4, borderRadius: 10,
-                background: 'var(--surface-overlay, var(--surface-card))',
-                border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-card)',
-              }}>
-              {ctxMenu.item.type === 'file' && onEditFile && (
-                <CtxItem icon="file-code" label={t('remoteFile.openInEditor')} onClick={() => { const it = ctxMenu.item; setCtxMenu(null); onEditFile(it.path) }} />
-              )}
-              {ctxMenu.item.type === 'file' && (
-                <CtxItem icon="download" label={t('panels.sftpDownload')} onClick={() => { const it = ctxMenu.item; setCtxMenu(null); downloadItem(it) }} />
-              )}
-              {opticalToken && sessionId && canOpticalTransfer(ctxMenu.item) && (
-                <CtxItem icon="wand" label={t('optical.open')} onClick={() => {
-                  setOpticalItem({ item: ctxMenu.item, sessionId }); setCtxMenu(null)
-                }} />
-              )}
-              <CtxItem icon="pencil" label={t('panels.sftpRename')} onClick={() => startRename(ctxMenu.item)} />
-              <CtxItem icon="trash-2" label={t('panels.sftpDelete')} danger onClick={() => { const it = ctxMenu.item; setCtxMenu(null); setDeleteConfirm(it) }} />
-            </div>
-          )}
+          {ctxMenu && (() => {
+            const it = ctxMenu.item
+            const showEdit = it.type === 'file' && !!onEditFile
+            const showDownload = it.type === 'file'
+            const showOptical = Boolean(opticalToken && sessionId && canOpticalTransfer(it))
+            const itemCount = 4 + (showEdit ? 1 : 0) + (showDownload ? 1 : 0) + (showOptical ? 1 : 0)
+            const menuTop = Math.min(ctxMenu.y, Math.max(8, window.innerHeight - (itemCount * 34 + 16)))
+            return (
+              <div
+                role="menu"
+                onClick={e => e.stopPropagation()}
+                style={{
+                  position: 'fixed', left: Math.min(ctxMenu.x, window.innerWidth - 160), top: menuTop,
+                  zIndex: 70, minWidth: 144, padding: 4, borderRadius: 10,
+                  background: 'var(--surface-overlay, var(--surface-card))',
+                  border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-card)',
+                }}>
+                {showEdit && onEditFile && (
+                  <CtxItem icon="file-code" label={t('remoteFile.openInEditor')} onClick={() => { setCtxMenu(null); onEditFile(it.path) }} />
+                )}
+                {showDownload && (
+                  <CtxItem icon="download" label={t('panels.sftpDownload')} onClick={() => { setCtxMenu(null); downloadItem(it) }} />
+                )}
+                {showOptical && sessionId && (
+                  <CtxItem icon="wand" label={t('optical.open')} onClick={() => {
+                    setOpticalItem({ item: it, sessionId }); setCtxMenu(null)
+                  }} />
+                )}
+                <CtxItem icon="copy" label={t('panels.sftpCopyName')} onClick={() => copyItemName(it)} />
+                <CtxItem icon="copy" label={t('panels.sftpCopyPath')} onClick={() => copyItemPath(it)} />
+                <CtxItem icon="pencil" label={t('panels.sftpRename')} onClick={() => startRename(it)} />
+                <CtxItem icon="trash-2" label={t('panels.sftpDelete')} danger onClick={() => { setCtxMenu(null); setDeleteConfirm(it) }} />
+              </div>
+            )
+          })()}
 
-          <div className="row gap8" style={{ padding: '8px 12px', borderTop: '1px solid var(--border-hairline)', fontSize: 11, color: 'var(--text-faint)' }}>
-            <Icon name="info" size={12} /> {t('panels.sftpDropHint')}
+          <div className="row gap8" style={{ padding: '8px 12px', borderTop: '1px solid var(--border-hairline)', fontSize: 11, color: copyNotice ? 'var(--signal-green)' : 'var(--text-faint)' }}>
+            {copyNotice ? (
+              <>
+                <Icon name="check" size={12} style={{ flex: 'none' }} />
+                <span className="ell" role="status">{copyNotice}</span>
+              </>
+            ) : (
+              <>
+                <Icon name="info" size={12} style={{ flex: 'none' }} /> {t('panels.sftpDropHint')}
+              </>
+            )}
           </div>
         </>
       )}
@@ -621,6 +715,8 @@ export function SftpPanel({ onClose, conn, sessionId, onSessionClosed, onEditFil
 function CtxItem({ icon, label, onClick, danger }: { icon: string; label: string; onClick: () => void; danger?: boolean }) {
   return (
     <button
+      type="button"
+      role="menuitem"
       onClick={onClick}
       className="row gap8"
       style={{
