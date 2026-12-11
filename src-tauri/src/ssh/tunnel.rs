@@ -617,7 +617,7 @@ fn spawn_byte_emitter(
 #[tauri::command]
 pub async fn tunnel_defaults(
     session_id: String,
-    mgr: tauri::State<'_, SessionManager>,
+    mgr: tauri::State<'_, std::sync::Arc<SessionManager>>,
 ) -> Result<TunnelDefaults, SshError> {
     tunnel_defaults_core(session_id, &mgr).await
 }
@@ -883,5 +883,22 @@ mod tests {
     async fn suggested_local_port_is_nonzero() {
         let port = available_local_port().await.unwrap();
         assert_ne!(port, 0);
+    }
+
+    #[tokio::test]
+    async fn tunnel_defaults_command_uses_registered_arc_session_manager() {
+        use std::sync::Arc;
+        use tauri::Manager;
+        use crate::ssh::manager::SessionManager;
+        use crate::ssh::SshError;
+
+        let app = tauri::test::mock_builder()
+            .manage(Arc::new(SessionManager::default()))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let err = super::tunnel_defaults("missing-sess".into(), app.state::<Arc<SessionManager>>())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SshError::NotFound(ref id) if id == "missing-sess"));
     }
 }

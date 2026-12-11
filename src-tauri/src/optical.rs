@@ -422,7 +422,7 @@ pub async fn optical_read(
     session_id: String,
     path: String,
     state: tauri::State<'_, OpticalState>,
-    mgr: tauri::State<'_, SessionManager>,
+    mgr: tauri::State<'_, std::sync::Arc<SessionManager>>,
 ) -> Result<OpticalFile, String> {
     state
         .read(&mgr, "desktop", &token, &request_id, &session_id, &path)
@@ -562,5 +562,27 @@ mod tests {
         assert!(!state.valid("a", &first));
         assert!(lease.cancel.is_cancelled());
         assert_eq!(state.inner.lock().unwrap().grants.len(), 8);
+    }
+    #[tokio::test]
+    async fn optical_read_command_uses_registered_arc_session_manager() {
+        use tauri::Manager;
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(OpticalState::new(tmp.path().join("hash")))
+            .manage(std::sync::Arc::new(SessionManager::default()))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let err = optical_read(
+            "bad-token".into(),
+            "req-1".into(),
+            "missing-sess".into(),
+            "/etc/hosts".into(),
+            app.state::<OpticalState>(),
+            app.state::<std::sync::Arc<SessionManager>>(),
+        )
+        .await
+        .err()
+        .expect("bad token should fail cleanly instead of panicking on state lookup");
+        assert!(!err.is_empty());
     }
 }

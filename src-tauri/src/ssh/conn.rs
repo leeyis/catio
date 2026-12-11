@@ -592,12 +592,13 @@ async fn connect_core_with_forwarded(
     ),
     SshError,
 > {
-    // 逻辑会话不设空闲/业务超时；keepalive 仅用于识别已经失效的物理 socket，连续
-    // 3 次无响应后让监督任务进入自动重连，而不是删除逻辑 session id。
+    // 逻辑会话不设空闲/业务超时；keepalive 仅用于探测 NAT/失效的物理 socket。
+    // russh 在 `alive_timeouts > keepalive_max` 时断开（30s × (6 + 1) = 210s），相比原先的
+    // 3 次（恰为 120s）能容忍大文件拷贝/导出期间的高负载与瞬时拥塞，避免在 120s 处误判掉线。
     let mut config = client::Config::default();
     config.inactivity_timeout = None;
     config.keepalive_interval = Some(std::time::Duration::from_secs(30));
-    config.keepalive_max = 3;
+    config.keepalive_max = 6;
     // 见 KEX_ORDER 说明:优化密钥交换算法偏好,修复禁用 curve25519 的服务端(如 ESXi)
     // 落到慢速大群 DH 导致的十余秒 KEX 卡顿。直连与 jump 路径共用此 config。
     config.preferred = russh::Preferred {

@@ -18,7 +18,7 @@ use base64::Engine;
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg};
 use serde::Serialize;
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 
 use crate::events::EventSink;
 use crate::ssh::manager::SessionManager;
@@ -942,11 +942,11 @@ pub async fn sftp_realpath(
 /// 上传：立即返回 transfer_id，后台流式传输，进度经 `transfer-progress-{id}`、
 /// 完成经 `transfer-complete-{id}`、出错经 `transfer-error-{id}` 事件发出。
 #[tauri::command]
-pub async fn sftp_upload(
+pub async fn sftp_upload<R: tauri::Runtime>(
     session_id: String,
     local_path: String,
     remote_path: String,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     mgr: tauri::State<'_, std::sync::Arc<SessionManager>>,
 ) -> Result<String, SshError> {
     let total_bytes = tokio::fs::metadata(&local_path)
@@ -965,12 +965,35 @@ pub async fn sftp_upload(
         return Ok(id);
     }
 
+    spawn_sftp_upload(
+        app,
+        Arc::clone(mgr.inner()),
+        id.clone(),
+        session_id,
+        local_path,
+        remote_path,
+        total_bytes,
+        filename,
+    )
+    .await;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_sftp_upload<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    mgr: Arc<SessionManager>,
+    id: String,
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+    total_bytes: u64,
+    filename: String,
+) {
     let cancel = Arc::new(AtomicBool::new(false));
     mgr.register_transfer(id.clone(), cancel.clone()).await;
 
-    let tid = id.clone();
     tauri::async_runtime::spawn(async move {
-        let mgr = app.state::<SessionManager>();
         // TauriSink::emit == app.emit, so `transfer-progress-{id}` + payload are byte-identical.
         let sink: Arc<dyn EventSink> = Arc::new(crate::events::TauriSink(app.clone()));
         let result = upload_dispatch_or_fallback(
@@ -981,23 +1004,22 @@ pub async fn sftp_upload(
             &remote_path,
             total_bytes,
             &filename,
-            &tid,
+            &id,
             cancel,
         )
         .await;
-        mgr.unregister_transfer(&tid).await;
-        dispatch_outcome(&app, &tid, result);
+        mgr.unregister_transfer(&id).await;
+        dispatch_outcome(&app, &id, result);
     });
-    Ok(id)
 }
 
 /// 下载：立即返回 transfer_id，后台流式传输（事件同上传）。
 #[tauri::command]
-pub async fn sftp_download(
+pub async fn sftp_download<R: tauri::Runtime>(
     session_id: String,
     remote_path: String,
     local_path: String,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     mgr: tauri::State<'_, std::sync::Arc<SessionManager>>,
 ) -> Result<String, SshError> {
     let filename = basename(&remote_path);
@@ -1021,12 +1043,35 @@ pub async fn sftp_download(
         return Ok(id);
     }
 
+    spawn_sftp_download(
+        app,
+        Arc::clone(mgr.inner()),
+        id.clone(),
+        session_id,
+        remote_path,
+        local_path,
+        total_bytes,
+        filename,
+    )
+    .await;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_sftp_download<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    mgr: Arc<SessionManager>,
+    id: String,
+    session_id: String,
+    remote_path: String,
+    local_path: String,
+    total_bytes: u64,
+    filename: String,
+) {
     let cancel = Arc::new(AtomicBool::new(false));
     mgr.register_transfer(id.clone(), cancel.clone()).await;
 
-    let tid = id.clone();
     tauri::async_runtime::spawn(async move {
-        let mgr = app.state::<SessionManager>();
         // TauriSink::emit == app.emit, so `transfer-progress-{id}` + payload are byte-identical.
         let sink: Arc<dyn EventSink> = Arc::new(crate::events::TauriSink(app.clone()));
         let result = download_dispatch_or_fallback(
@@ -1037,18 +1082,17 @@ pub async fn sftp_download(
             &local_path,
             total_bytes,
             &filename,
-            &tid,
+            &id,
             cancel,
         )
         .await;
-        mgr.unregister_transfer(&tid).await;
-        dispatch_outcome(&app, &tid, result);
+        mgr.unregister_transfer(&id).await;
+        dispatch_outcome(&app, &id, result);
     });
-    Ok(id)
 }
 
 /// 根据传输结果发出对应的终态事件：完成 / 取消 / 出错。
-fn dispatch_outcome(app: &tauri::AppHandle, tid: &str, result: Result<bool, SshError>) {
+fn dispatch_outcome<R: tauri::Runtime>(app: &tauri::AppHandle<R>, tid: &str, result: Result<bool, SshError>) {
     match result {
         Ok(false) => {
             let _ = app.emit(&format!("transfer-complete-{}", tid), ());
@@ -1619,5 +1663,88 @@ mod tests {
         assert_eq!(basename("/a/b/c.txt"), "c.txt");
         assert_eq!(basename("/a/b/"), "b");
         assert_eq!(basename("plain"), "plain");
+    }
+
+    #[tokio::test]
+    async fn sftp_upload_and_download_use_registered_arc_session_manager_without_panicking() {
+        use tauri::{Listener, Manager};
+
+        // Match lib.rs run(): SessionManager is managed as Arc<SessionManager>, never bare SessionManager.
+        // Previously the spawned upload/download tasks called app.state::<SessionManager>(), which
+        // panicked and aborted the Windows release app on every non-empty file download (e.g. .key).
+        let app = tauri::test::mock_builder()
+            .manage(Arc::new(SessionManager::default()))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let mgr_state = app.state::<Arc<SessionManager>>();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let upload_src = tmp.path().join("client.key");
+        std::fs::write(&upload_src, b"-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+
+        let up_id = next_transfer_id();
+        let (up_tx, up_rx) = tokio::sync::oneshot::channel::<String>();
+        let up_tx = std::sync::Mutex::new(Some(up_tx));
+        app.listen(format!("transfer-error-{up_id}"), move |ev| {
+            if let Some(tx) = up_tx.lock().unwrap().take() {
+                let _ = tx.send(ev.payload().to_string());
+            }
+        });
+        spawn_sftp_upload(
+            app.handle().clone(),
+            Arc::clone(mgr_state.inner()),
+            up_id,
+            "missing-sess".into(),
+            upload_src.to_string_lossy().into_owned(),
+            "/tmp/client.key".into(),
+            36,
+            "client.key".into(),
+        )
+        .await;
+        let up_payload = tokio::time::timeout(std::time::Duration::from_secs(3), up_rx)
+            .await
+            .expect("spawned upload task must finish instead of panicking")
+            .unwrap();
+        assert!(up_payload.contains("missing-sess"), "expected NotFound error event, got: {up_payload}");
+
+        // Exercise the exact spawned download task with a pre-registered listener.
+        let dl_id = next_transfer_id();
+        let (dl_tx, dl_rx) = tokio::sync::oneshot::channel::<String>();
+        let dl_tx = std::sync::Mutex::new(Some(dl_tx));
+        app.listen(format!("transfer-error-{dl_id}"), move |ev| {
+            if let Some(tx) = dl_tx.lock().unwrap().take() {
+                let _ = tx.send(ev.payload().to_string());
+            }
+        });
+        let dl_dest = tmp.path().join("downloaded.key");
+        spawn_sftp_download(
+            app.handle().clone(),
+            Arc::clone(mgr_state.inner()),
+            dl_id,
+            "missing-sess".into(),
+            "/etc/ssl/server.key".into(),
+            dl_dest.to_string_lossy().into_owned(),
+            1024,
+            "server.key".into(),
+        )
+        .await;
+
+        let dl_payload = tokio::time::timeout(std::time::Duration::from_secs(3), dl_rx)
+            .await
+            .expect("spawned download task must finish instead of panicking")
+            .unwrap();
+        assert!(dl_payload.contains("missing-sess"), "expected NotFound error event, got: {dl_payload}");
+
+        // Also invoke the Tauri command wrapper directly with the registered State<Arc<SessionManager>>.
+        let cmd_id = sftp_upload(
+            "missing-sess".into(),
+            upload_src.to_string_lossy().into_owned(),
+            "/tmp/client2.key".into(),
+            app.handle().clone(),
+            mgr_state,
+        )
+        .await
+        .unwrap();
+        assert!(!cmd_id.is_empty());
     }
 }
