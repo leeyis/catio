@@ -836,3 +836,186 @@ async fn m3_remote_file_tools_write_read_edit_and_list_end_to_end() {
     .await;
     assert_eq!(list_missing["result"]["isError"], true, "不存在目录必须报错而非返回 []");
 }
+
+// ─── M4 端到端真机集成测试：Detached 脱离 SSH 生存、断连重连跨会话续查与 dd 回退 ─
+
+#[cfg(unix)]
+#[tokio::test]
+async fn m4_detached_job_survives_ssh_disconnect_and_resumes_on_new_session() {
+    let root = tempfile::tempdir().unwrap();
+    let ssh_addr = test_server::start_with_real_sh(root.path().to_path_buf(), false).await;
+    // 另一台无 SFTP 的 SSH 测试服，验证 dd bs=4096 | base64 回退路径
+    let root_nosftp = tempfile::tempdir().unwrap();
+    let ssh_addr_nosftp =
+        test_server::start_with_real_sh(root_nosftp.path().to_path_buf(), true).await;
+
+    let (base, _addr) = start().await;
+    let admin = jar();
+    invoke(&admin, &base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
+    let (_, tok) = invoke(&admin, &base, "mcp_token_get", json!({})).await;
+    let token = tok["token"].as_str().unwrap().to_string();
+
+    let (st, s1) = invoke(
+        &admin,
+        &base,
+        "ssh_connect",
+        json!({
+            "name": "box-1",
+            "args": {
+                "host": ssh_addr.ip().to_string(),
+                "port": ssh_addr.port(),
+                "user": test_server::TEST_USER,
+                "auth": { "method": "password" },
+                "secret": test_server::TEST_PW
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{s1}");
+    let sid1 = s1["sessionId"].as_str().unwrap().to_string();
+
+    // 1) 参数护栏：detach=true 与非空 stdin 同传必须明确拒绝！
+    let (_, bad_stdin) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+        "params": {
+            "name": "execute_command",
+            "arguments": {
+                "connectionName": "box-1",
+                "cmdString": "cat",
+                "detach": true,
+                "stdin": "secret"
+            }
+        }
+    }))
+    .await;
+    assert_eq!(bad_stdin["result"]["isError"], true);
+    assert!(bad_stdin["result"]["content"][0]["text"].as_str().unwrap().contains("stdin"));
+
+    // 2) 启动 Detached 作业（跑 0.4s，先打印 phase-1，睡一下再打印 phase-2 并退出 0）
+    let started = mcp_tool_call(
+        &base,
+        &token,
+        "execute_command",
+        json!({
+            "connectionName": "box-1",
+            "cmdString": "echo phase-1; sleep 0.4; echo phase-2; echo err-2 >&2",
+            "detach": true,
+            "waitMs": 0
+        }),
+    )
+    .await;
+    assert_eq!(started["status"], "running");
+    assert_eq!(started["mode"], "detached");
+    let job_id = started["jobId"].as_str().unwrap().to_string();
+
+    // 3) 彻底断开原 SSH 会话 sid1！Detached 进程仍在远端运行！
+    let (st_dc, _) = invoke(&admin, &base, "ssh_disconnect", json!({ "sessionId": sid1 })).await;
+    assert_eq!(st_dc, 200);
+
+    // 断开后不传 connectionName 轮询会提示用新会话 connectionName 续查
+    let (_, poll_closed) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+        "params": { "name": "poll_command", "arguments": { "jobId": job_id, "waitMs": 0 } }
+    }))
+    .await;
+    assert_eq!(poll_closed["result"]["isError"], true);
+    assert!(poll_closed["result"]["content"][0]["text"].as_str().unwrap().contains("connectionName"));
+
+    // 4) 重连同一台主机，获得全新的 sessionId（命名为 box-reconnected），带 connectionName 跨会话续查！
+    let (st2, s2) = invoke(
+        &admin,
+        &base,
+        "ssh_connect",
+        json!({
+            "name": "box-reconnected",
+            "args": {
+                "host": ssh_addr.ip().to_string(),
+                "port": ssh_addr.port(),
+                "user": test_server::TEST_USER,
+                "auth": { "method": "password" },
+                "secret": test_server::TEST_PW
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st2, 200, "{s2}");
+
+    let mut combined_out = String::new();
+    let mut combined_err = String::new();
+    let mut final_res = Value::Null;
+    for _ in 0..10 {
+        let p = mcp_tool_call(
+            &base,
+            &token,
+            "poll_command",
+            json!({
+                "jobId": job_id,
+                "connectionName": "box-reconnected",
+                "waitMs": 1500
+            }),
+        )
+        .await;
+        if let Some(s) = p["stdout"].as_str() {
+            combined_out.push_str(s);
+        }
+        if let Some(s) = p["stderr"].as_str() {
+            combined_err.push_str(s);
+        }
+        if p["status"] == "completed" {
+            final_res = p;
+            break;
+        }
+    }
+    assert_eq!(final_res["status"], "completed", "Detached 作业跨断连重连后必须完整收敛: {final_res}");
+    assert_eq!(final_res["exitCode"], 0);
+    assert!(combined_out.contains("phase-1") && combined_out.contains("phase-2"), "out={combined_out}");
+    assert!(combined_err.contains("err-2"), "err={combined_err}");
+
+    // 5) 在 no_sftp 主机上测试 Detached 启动 + dd bs=4096 | base64 回退读日志 + cancel_command 安全终止
+    let (st3, _) = invoke(
+        &admin,
+        &base,
+        "ssh_connect",
+        json!({
+            "name": "nosftp-box",
+            "args": {
+                "host": ssh_addr_nosftp.ip().to_string(),
+                "port": ssh_addr_nosftp.port(),
+                "user": test_server::TEST_USER,
+                "auth": { "method": "password" },
+                "secret": test_server::TEST_PW
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st3, 200);
+
+    let nosftp_job = mcp_tool_call(
+        &base,
+        &token,
+        "execute_command",
+        json!({
+            "connectionName": "nosftp-box",
+            "cmdString": "echo dd-fallback-ok; sleep 30",
+            "detach": true,
+            "waitMs": 1500
+        }),
+    )
+    .await;
+    assert_eq!(nosftp_job["status"], "running");
+    assert!(
+        nosftp_job["stdout"].as_str().unwrap_or("").contains("dd-fallback-ok"),
+        "无 SFTP 主机必须自动通过 dd|base64 读出增量输出: {nosftp_job}"
+    );
+    let nosftp_jid = nosftp_job["jobId"].as_str().unwrap().to_string();
+
+    let canceled = mcp_tool_call(
+        &base,
+        &token,
+        "cancel_command",
+        json!({ "jobId": nosftp_jid }),
+    )
+    .await;
+    assert_eq!(canceled["status"], "cancelled");
+    assert_eq!(canceled["killedConfirmed"], true);
+}

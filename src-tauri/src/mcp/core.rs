@@ -271,14 +271,15 @@ pub fn tools_list_for(policy: LocalFsPolicy) -> Value {
                         "description": "Optional POSIX environment variables (max 64 entries, 64 KiB total)",
                         "additionalProperties": { "type": "string" }
                     },
-                    "maxBytes": { "type": "number", "description": "Maximum bytes returned in this call (default 65536, range 512..=262144)" }
+                    "maxBytes": { "type": "number", "description": "Maximum bytes returned in this call (default 65536, range 512..=262144)" },
+                    "detach": { "type": "boolean", "description": "Run in detached remote POSIX session that survives SSH disconnects (default false; cannot be combined with stdin)" }
                 },
                 "required": ["cmdString"]
             }
         }),
         json!({
             "name": "poll_command",
-            "description": "Fetch incremental stdout/stderr and current status for a running or recently completed execute_command job. Omit cursor to automatically continue from the server-tracked cursor.",
+            "description": "Fetch incremental stdout/stderr and current status for a running or recently completed execute_command job. Omit cursor to automatically continue from the server-tracked cursor. Pass connectionName to resume a detached job after SSH reconnect.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -286,21 +287,23 @@ pub fn tools_list_for(policy: LocalFsPolicy) -> Value {
                     "jobId": { "type": "string", "description": "Job ID returned by execute_command" },
                     "waitMs": { "type": "number", "description": "Long-poll wait in milliseconds for new output or completion (default 15000, range 0..=50000)" },
                     "cursor": { "type": "string", "description": "Optional opaque cursor from a previous response (omit to auto-advance; pass \"0:0\" to replay from buffered start)" },
-                    "maxBytes": { "type": "number", "description": "Maximum bytes returned across stdout+stderr (default 65536, range 512..=262144)" }
+                    "maxBytes": { "type": "number", "description": "Maximum bytes returned across stdout+stderr (default 65536, range 512..=262144)" },
+                    "connectionName": { "type": "string", "description": "Optional SSH connection name/id override to resume polling a detached job on a reconnected session to the same host and user" }
                 },
                 "required": ["jobId"]
             }
         }),
         json!({
             "name": "cancel_command",
-            "description": "Send a termination signal (TERM/INT/KILL/HUP) to a running execute_command job and report whether exit was confirmed by the remote sshd.",
+            "description": "Send a termination signal (TERM/INT/KILL/HUP) to a running execute_command job and report whether exit was confirmed by the remote host.",
             "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "jobId": { "type": "string", "description": "Job ID returned by execute_command" },
                     "signal": { "type": "string", "description": "Signal name: TERM (default), INT, KILL, or HUP" },
-                    "force": { "type": "boolean", "description": "Escalate to SIGKILL if process does not exit after initial signal (default true)" }
+                    "force": { "type": "boolean", "description": "Escalate to SIGKILL if process does not exit after initial signal (default true)" },
+                    "connectionName": { "type": "string", "description": "Optional SSH connection name/id override to cancel a detached job after reconnect" }
                 },
                 "required": ["jobId"]
             }
@@ -982,29 +985,36 @@ async fn tool_execute_command(ctx: &McpCallContext<'_>, args: &Value) -> Result<
     let env = parse_env_arg(args)?;
     let stdin = parse_stdin_arg(args)?;
     let max_bytes = parse_max_bytes_arg(args)?;
+    let detach = args.get("detach").and_then(Value::as_bool).unwrap_or(false);
 
     let full = build_shell_command(cmd, directory, env.as_ref())?;
     let sid = ctx.targets.resolve_host(conn)?;
 
-    let outcome = ctx
-        .jobs
-        .start_attached_on_manager(
-            ctx.sessions,
-            StartAttachedRequest {
-                owner: ctx.targets.owner(),
-                session_id: sid,
-                cmd: full,
-                cmd_preview_source: cmd.to_string(),
-                stdin,
-                timeout: timeout_ms.map(Duration::from_millis),
-                wait_ms,
-                max_bytes,
-                progress_detail: ctx.progress_detail.clone(),
-            },
-            &ctx.request_aborted,
-            &ctx.explicit_cancelled,
-        )
-        .await?;
+    let req = StartAttachedRequest {
+        owner: ctx.targets.owner(),
+        session_id: sid,
+        cmd: full,
+        cmd_preview_source: cmd.to_string(),
+        stdin,
+        timeout: timeout_ms.map(Duration::from_millis),
+        wait_ms,
+        max_bytes,
+        progress_detail: ctx.progress_detail.clone(),
+    };
+    let outcome = if detach {
+        ctx.jobs
+            .start_detached_on_manager(ctx.sessions, req, &ctx.request_aborted)
+            .await?
+    } else {
+        ctx.jobs
+            .start_attached_on_manager(
+                ctx.sessions,
+                req,
+                &ctx.request_aborted,
+                &ctx.explicit_cancelled,
+            )
+            .await?
+    };
 
     if outcome.is_error {
         Err(outcome.json)
@@ -1021,10 +1031,27 @@ async fn tool_poll_command(ctx: &McpCallContext<'_>, args: &Value) -> Result<Str
         Some(raw) => Some(parse_cursor(raw)?),
         None => None,
     };
+    let override_sid = match args
+        .get("connectionName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(conn) => {
+            let sid = ctx.targets.resolve_host(Some(conn))?;
+            if !ctx.targets.host_visible(&sid) {
+                return Err(format!("host not found: {conn}"));
+            }
+            Some(sid)
+        }
+        None => None,
+    };
     ctx.jobs
-        .poll_job(
+        .poll_job_with_session(
             &ctx.targets.owner(),
             job_id,
+            Some(ctx.sessions),
+            override_sid.as_deref(),
             wait_ms,
             cursor,
             max_bytes,
@@ -1038,10 +1065,27 @@ async fn tool_cancel_command(ctx: &McpCallContext<'_>, args: &Value) -> Result<S
     let job_id = string_arg(args, "jobId")?;
     let signal = CancelSignal::parse(args.get("signal").and_then(Value::as_str))?;
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(true);
+    let override_sid = match args
+        .get("connectionName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(conn) => {
+            let sid = ctx.targets.resolve_host(Some(conn))?;
+            if !ctx.targets.host_visible(&sid) {
+                return Err(format!("host not found: {conn}"));
+            }
+            Some(sid)
+        }
+        None => None,
+    };
     ctx.jobs
-        .cancel_job(
+        .cancel_job_with_session(
             &ctx.targets.owner(),
             job_id,
+            Some(ctx.sessions),
+            override_sid.as_deref(),
             signal,
             force,
             &ctx.request_aborted,
@@ -1471,6 +1515,7 @@ mod tests {
             job_id: None,
             action_required: None,
             mode: None,
+            process_group_isolated: None,
             exit_code: Some(0),
             exit_signal: None,
             killed_confirmed: None,

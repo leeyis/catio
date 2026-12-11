@@ -135,6 +135,8 @@ pub struct TestServer {
     /// size 为可选字段，部分服务端/某些 stat 实现不返回)。用于复现 `metadata().len()`
     /// 在 size-less 服务端上返回 0 的高优正确性 bug：下载本已正确完成，防截断校验却误删。
     stat_omit_size: bool,
+    /// `true` → `exec_request` 在本地真实 `/bin/sh -c` 中执行（用于 M4 Detached 全链路真机 E2E）。
+    exec_real_sh: bool,
 }
 
 pub struct TestHandler {
@@ -154,12 +156,16 @@ pub struct TestHandler {
     no_sftp: bool,
     /// See [`TestServer::stat_omit_size`].
     stat_omit_size: bool,
+    /// See [`TestServer::exec_real_sh`].
+    exec_real_sh: bool,
     /// exec channel → base64 上传落盘目标：(真实路径, 已累积的 base64 字节)。仅 `no_sftp`
     /// 模式下，`base64 -d > 'path'` 命令注册一个 sink；客户端流过来的 base64 数据在
     /// `data` 累积、`channel_eof` 时解码写文件，使 exec + base64 上传回退可被端到端验证。
     b64_sinks: HashMap<ChannelId, (PathBuf, Vec<u8>)>,
     /// 长程流式测试命令（`catio-test-stream`）的信号通知通道，收到 `signal` 时确认退出。
     stream_jobs: HashMap<ChannelId, tokio::sync::oneshot::Sender<russh::Sig>>,
+    /// `exec_real_sh` 模式下各 exec channel 的子进程 stdin 管道。
+    sh_stdins: HashMap<ChannelId, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 impl Server for TestServer {
@@ -175,8 +181,10 @@ impl Server for TestServer {
             password_attempted: self.password_attempted.clone(),
             no_sftp: self.no_sftp,
             stat_omit_size: self.stat_omit_size,
+            exec_real_sh: self.exec_real_sh,
             b64_sinks: HashMap::new(),
             stream_jobs: HashMap::new(),
+            sh_stdins: HashMap::new(),
         }
     }
 }
@@ -368,6 +376,78 @@ impl Handler for TestHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
+
+        // ── 真实 `/bin/sh -c` 模式（仅 `start_with_real_sh` 开启，用于 M4 Detached 全链路 E2E）──
+        #[cfg(unix)]
+        if self.exec_real_sh {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let cmd_str = String::from_utf8_lossy(data).to_string();
+            let handle = session.handle();
+            let tmpdir = self.sftp_root.clone().unwrap_or_else(std::env::temp_dir);
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(&cmd_str)
+                .env("TMPDIR", &tmpdir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            match command.spawn() {
+                Ok(mut child) => {
+                    let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    self.sh_stdins.insert(channel, in_tx);
+                    if let Some(mut stdin) = child.stdin.take() {
+                        tokio::spawn(async move {
+                            while let Some(chunk) = in_rx.recv().await {
+                                if stdin.write_all(&chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = stdin.shutdown().await;
+                        });
+                    }
+                    let mut stdout = child.stdout.take().unwrap();
+                    let mut stderr = child.stderr.take().unwrap();
+                    let h_out = handle.clone();
+                    let out_task = tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        while let Ok(n) = stdout.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let _ = h_out.data(channel, buf[..n].to_vec()).await;
+                        }
+                    });
+                    let h_err = handle.clone();
+                    let err_task = tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        while let Ok(n) = stderr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let _ = h_err.extended_data(channel, 1, buf[..n].to_vec()).await;
+                        }
+                    });
+                    tokio::spawn(async move {
+                        let status = child.wait().await;
+                        let _ = out_task.await;
+                        let _ = err_task.await;
+                        let code = status.ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+                        let _ = handle.exit_status_request(channel, code).await;
+                        let _ = handle.eof(channel).await;
+                        let _ = handle.close(channel).await;
+                    });
+                }
+                Err(e) => {
+                    session.extended_data(channel, 1, e.to_string().into_bytes())?;
+                    session.exit_status_request(channel, 127)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+            }
+            return Ok(());
+        }
+
         let cmd = String::from_utf8_lossy(data);
         let cmd = cmd.trim();
 
@@ -606,6 +686,10 @@ impl Handler for TestHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if let Some(tx) = self.sh_stdins.get(&channel) {
+            let _ = tx.send(data.to_vec());
+            return Ok(());
+        }
         // base64 上传 sink：累积客户端流过来的 base64 字节，eof 时统一解码落盘。
         if let Some((_, buf)) = self.b64_sinks.get_mut(&channel) {
             buf.extend_from_slice(data);
@@ -625,6 +709,8 @@ impl Handler for TestHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // real_sh 模式：drop sender 使子进程 stdin 收到 EOF。
+        self.sh_stdins.remove(&channel);
         if let Some((path, buf)) = self.b64_sinks.remove(&channel) {
             use base64::Engine;
             let cleaned: Vec<u8> = buf
@@ -664,6 +750,7 @@ impl Handler for TestHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.sh_stdins.remove(&channel);
         self.stream_jobs.remove(&channel);
         self.shell_on.remove(&channel);
         self.b64_sinks.remove(&channel);
@@ -778,7 +865,7 @@ impl Handler for TestHandler {
 /// unused ones are (benignly) flagged as dead in the others.
 #[allow(dead_code)]
 pub async fn start() -> std::net::SocketAddr {
-    start_inner(None, false, false, false, false).await.0
+    start_inner(None, false, false, false, false, false).await.0
 }
 
 /// Like [`start_with_root`], but REJECTS the `sftp` subsystem request — mimics
@@ -788,7 +875,15 @@ pub async fn start() -> std::net::SocketAddr {
 /// assertions a test wants to make.
 #[allow(dead_code)]
 pub async fn start_no_sftp(root: PathBuf) -> std::net::SocketAddr {
-    start_inner(Some(root), false, false, true, false).await.0
+    start_inner(Some(root), false, false, true, false, false).await.0
+}
+
+/// Like [`start_with_root`], but executes `exec_request` via real `/bin/sh -c` with
+/// `TMPDIR = root` (optional `no_sftp` to exercise `dd | base64` fallback).
+#[cfg(unix)]
+#[allow(dead_code)]
+pub async fn start_with_real_sh(root: PathBuf, no_sftp: bool) -> std::net::SocketAddr {
+    start_inner(Some(root), false, false, no_sftp, false, true).await.0
 }
 
 /// Like [`start_with_root`], but the sftp backend's `stat`/`fstat` responses OMIT
@@ -799,7 +894,7 @@ pub async fn start_no_sftp(root: PathBuf) -> std::net::SocketAddr {
 /// server omits size (`FileAttributes::len()` would collapse `None` → 0).
 #[allow(dead_code)]
 pub async fn start_with_root_stat_omit_size(root: PathBuf) -> std::net::SocketAddr {
-    start_inner(Some(root), false, false, false, true).await.0
+    start_inner(Some(root), false, false, false, true, false).await.0
 }
 
 /// Start a test server that only advertises/accepts `keyboard-interactive` and
@@ -807,7 +902,7 @@ pub async fn start_with_root_stat_omit_size(root: PathBuf) -> std::net::SocketAd
 /// password→keyboard-interactive fallback.
 #[allow(dead_code)]
 pub async fn start_keyboard_interactive() -> std::net::SocketAddr {
-    start_inner(None, false, true, false, false).await.0
+    start_inner(None, false, true, false, false, false).await.0
 }
 
 /// Like [`start_keyboard_interactive`], but also returns a flag set to true iff
@@ -815,14 +910,14 @@ pub async fn start_keyboard_interactive() -> std::net::SocketAddr {
 /// none-probe optimization SKIPS password on ESXi-like servers.
 #[allow(dead_code)]
 pub async fn start_keyboard_interactive_observed() -> (std::net::SocketAddr, Arc<AtomicBool>) {
-    start_inner(None, false, true, false, false).await
+    start_inner(None, false, true, false, false, false).await
 }
 
 /// Like [`start`], but the sftp subsystem serves the given `root` directory.
 /// The caller pre-populates `root`; the list test passes that path to `read_dir`.
 #[allow(dead_code)]
 pub async fn start_with_root(root: PathBuf) -> std::net::SocketAddr {
-    start_inner(Some(root), false, false, false, false).await.0
+    start_inner(Some(root), false, false, false, false, false).await.0
 }
 
 /// Start a test server that acts as a ProxyJump bastion: its `direct-tcpip`
@@ -831,7 +926,7 @@ pub async fn start_with_root(root: PathBuf) -> std::net::SocketAddr {
 /// with a normal [`start`] server as the final target.
 #[allow(dead_code)]
 pub async fn start_forwarding() -> std::net::SocketAddr {
-    start_inner(None, true, false, false, false).await.0
+    start_inner(None, true, false, false, false, false).await.0
 }
 
 async fn start_inner(
@@ -840,6 +935,7 @@ async fn start_inner(
     keyboard_interactive_only: bool,
     no_sftp: bool,
     stat_omit_size: bool,
+    exec_real_sh: bool,
 ) -> (std::net::SocketAddr, Arc<AtomicBool>) {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
         .expect("generate ed25519 host key");
@@ -873,6 +969,7 @@ async fn start_inner(
             password_attempted,
             no_sftp,
             stat_omit_size,
+            exec_real_sh,
         };
         loop {
             let (socket, peer) = match listener.accept().await {

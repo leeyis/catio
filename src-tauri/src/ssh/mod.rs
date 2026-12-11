@@ -1,5 +1,6 @@
 //! Catio SSH backend (sub-project 2). russh-based.
 pub mod conn;
+pub mod detached;
 pub mod exec;
 pub mod import;
 pub mod ids;

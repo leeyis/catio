@@ -1999,10 +1999,16 @@ pub async fn sftp_write_file_strict(
     let effective_mode = mode.map(|m| m & 0o777).or(inherited_mode);
     if let Some(m) = effective_mode {
         if sftp.set_metadata(tmp.as_str(), empty_attrs_with_mode(m)).await.is_err() {
+            // macOS BSD `chmod` 不支持模式之后的 `--`；为相对路径加 `./` 前缀全平台防 `-` 选项注入。
+            let safe_tmp = if tmp.starts_with('/') || tmp.starts_with("./") {
+                tmp.clone()
+            } else {
+                format!("./{tmp}")
+            };
             let _ = exec_checked(
                 mgr,
                 session_id,
-                &format!("chmod {:o} -- {}", m, shell_escape(&tmp)),
+                &format!("chmod {:o} {}", m, shell_escape(&safe_tmp)),
             )
             .await;
         }

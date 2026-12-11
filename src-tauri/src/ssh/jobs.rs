@@ -20,10 +20,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp::core::McpOwner;
 use crate::mcp::redact::redact_text;
+use crate::ssh::detached::{
+    align_detached_bytes, build_detached_cancel_script, build_detached_cleanup_cmd,
+    build_detached_launcher_script, build_detached_probe_script, parse_detached_launch_output,
+    parse_detached_probe_output, parse_killed_confirmed, sftp_read_range_bounded, DetachedMeta,
+};
 use crate::ssh::exec::{
-    open_exec_on_manager, split_dual_budget, strip_ansi_simple, utf8_safe_prefix_len,
-    ExecReadHalf, ExecWriteHalf, DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES,
-    MIN_MAX_OUTPUT_BYTES, STDIN_MAX_BYTES,
+    open_exec_on_manager, run_structured_on_manager, split_dual_budget, strip_ansi_simple,
+    utf8_safe_prefix_len, ExecOptions, ExecReadHalf, ExecTermStatus, ExecWriteHalf,
+    DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES, MIN_MAX_OUTPUT_BYTES, STDIN_MAX_BYTES,
 };
 use crate::ssh::manager::{SessionHealth, SessionManager};
 use crate::ssh::SshError;
@@ -263,12 +268,14 @@ fn make_cmd_preview(cmd: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobMode {
     Attached,
+    Detached,
 }
 
 impl JobMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             JobMode::Attached => "attached",
+            JobMode::Detached => "detached",
         }
     }
 }
@@ -382,6 +389,8 @@ pub struct JobResponseEnvelope {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_group_isolated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_signal: Option<String>,
@@ -467,16 +476,24 @@ struct JobState {
     seq: u64,
 }
 
+struct DetachedRuntime {
+    meta: DetachedMeta,
+    active_session_id: String,
+    last_stdout_size: u64,
+    last_stderr_size: u64,
+    slot_released: bool,
+}
+
 struct JobEntry {
     job_id: String,
     owner: McpOwner,
     session_id: String,
     host: String,
-    #[allow(dead_code)]
     user: String,
     cmd_preview: String,
     mode: JobMode,
     state: StdMutex<JobState>,
+    detached: Option<StdMutex<DetachedRuntime>>,
     watch_tx: watch::Sender<u64>,
     watch_rx: watch::Receiver<u64>,
     term_tx: mpsc::UnboundedSender<TerminateRequest>,
@@ -553,8 +570,9 @@ impl McpJobManager {
         }
     }
 
-    /// 清理超过 30m TTL 或超出每 owner 32 条上限的已完结历史作业（持 `inner` 锁内单向读 `entry.state`）。
-    fn gc_locked(tbl: &mut JobTable) {
+    /// 清理超过 30m TTL 或超出每 owner 32 条上限的已完结历史作业（持 `inner` 锁内单向读 `entry.state`），
+    /// 返回被回收的 Detached `(session_id, remote_dir)` 列表供锁外异步安全清理远端目录。
+    fn gc_locked(tbl: &mut JobTable) -> Vec<(String, String)> {
         let now = Instant::now();
         let mut completed_by_owner: HashMap<McpOwner, Vec<(Instant, String)>> = HashMap::new();
         let mut to_remove = Vec::new();
@@ -585,8 +603,77 @@ impl McpJobManager {
             }
         }
 
+        let mut detached_dirs = Vec::new();
         for id in to_remove {
-            tbl.jobs.remove(&id);
+            if let Some(entry) = tbl.jobs.remove(&id) {
+                if let Some(ref d_lock) = entry.detached {
+                    let rt = d_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    detached_dirs.push((rt.active_session_id.clone(), rt.meta.remote_dir.clone()));
+                }
+            }
+        }
+        detached_dirs
+    }
+
+    /// 异步触发被 GC 清理的远端 Detached 目录安全删除（仅针对通过 `is_valid_detached_dir` 校验的目录）。
+    async fn cleanup_detached_dirs(sessions: &SessionManager, dirs: Vec<(String, String)>) {
+        for (sid, dir) in dirs {
+            let Some(cmd) = build_detached_cleanup_cmd(&dir) else {
+                continue;
+            };
+            if sessions.session_snapshot(&sid).is_none() {
+                continue;
+            }
+            if let Some(sess) = sessions.get_with_cancel(&sid, &CancellationToken::new()).await {
+                tokio::spawn(async move {
+                    let _ = crate::ssh::exec::run_on_session(
+                        &sess,
+                        &cmd,
+                        Some(Duration::from_secs(5)),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    fn reserve_detached_owner_slot(&self, owner: &McpOwner) -> Result<Vec<(String, String)>, String> {
+        let mut tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cleaned = Self::gc_locked(&mut tbl);
+        let cur_owner = tbl.owner_active.get(owner).copied().unwrap_or(0);
+        if cur_owner >= MAX_ACTIVE_PER_OWNER {
+            return Err(format!(
+                "active command limit reached ({MAX_ACTIVE_PER_OWNER} per user); wait for or cancel running jobs via list_commands / cancel_command"
+            ));
+        }
+        *tbl.owner_active.entry(owner.clone()).or_insert(0) += 1;
+        Ok(cleaned)
+    }
+
+    fn release_owner_slot_raw(&self, owner: &McpOwner) {
+        let mut tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = tbl.owner_active.get_mut(owner) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                tbl.owner_active.remove(owner);
+            }
+        }
+    }
+
+    fn release_detached_slot_once(&self, entry: &JobEntry) {
+        let should_release = if let Some(ref d_lock) = entry.detached {
+            let mut rt = d_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !rt.slot_released {
+                rt.slot_released = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_release {
+            self.release_owner_slot_raw(&entry.owner);
         }
     }
 
@@ -804,6 +891,7 @@ impl McpJobManager {
                     job_id: None,
                     action_required: None,
                     mode: Some("attached"),
+                    process_group_isolated: None,
                     exit_code: None,
                     exit_signal: None,
                     killed_confirmed: Some(false),
@@ -928,6 +1016,7 @@ impl McpJobManager {
                 duration_ms: None,
                 seq: 0,
             }),
+            detached: None,
             watch_tx,
             watch_rx,
             term_tx,
@@ -1102,11 +1191,201 @@ impl McpJobManager {
         })
     }
 
-    /// 增量轮询作业输出与状态（`poll_command`）：
-    /// - 严格校验 `owner` 归属（跨租户报 `job not found`）；
-    /// - `cursor == None` 使用服务端默认推进游标 `delivered`；
-    /// - `request_aborted` 触发时立刻停止等待、**绝不杀死作业**、**绝不推进 `delivered`**；
-    /// - 查询终态一律 `Ok(json)`（即 `isError: false`）。
+    /// 启动一条 Detached 远端脱离作业（POSIX 主机，断开 SSH / 重启后仍继续运行，支持跨重连续查）。
+    pub async fn start_detached_on_manager(
+        &self,
+        sessions: &SessionManager,
+        req: StartAttachedRequest,
+        request_aborted: &CancellationToken,
+    ) -> Result<StartJobOutcome, String> {
+        if req.stdin.as_ref().is_some_and(|b| !b.is_empty()) {
+            return Err(
+                "detach=true cannot be combined with non-empty stdin; write input via write_remote_file and redirect it in cmdString instead"
+                    .into(),
+            );
+        }
+        let wait_ms = req.wait_ms.min(MAX_WAIT_MS);
+        let max_bytes = req
+            .max_bytes
+            .clamp(MIN_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES);
+
+        let snap = sessions
+            .session_snapshot(&req.session_id)
+            .ok_or_else(|| format!("session not found: {}", req.session_id))?;
+        if wait_ms == 0 && snap.health == SessionHealth::Reconnecting {
+            return Err("host is reconnecting; retry later".into());
+        }
+
+        let gc_dirs = self.reserve_detached_owner_slot(&req.owner)?;
+        if !gc_dirs.is_empty() {
+            Self::cleanup_detached_dirs(sessions, gc_dirs).await;
+        }
+
+        let started = Instant::now();
+        let timeout_secs = req.timeout.map(|d| d.as_secs().max(1));
+        let launcher_script = build_detached_launcher_script(timeout_secs);
+        let mut user_script = req.cmd.into_bytes();
+        if !user_script.ends_with(b"\n") {
+            user_script.push(b'\n');
+        }
+        if user_script.len() > STDIN_MAX_BYTES {
+            self.release_owner_slot_raw(&req.owner);
+            return Err(format!(
+                "detached command script exceeds maximum {STDIN_MAX_BYTES} bytes"
+            ));
+        }
+
+        let launch_timeout = Duration::from_secs(15);
+        let launch_res = run_structured_on_manager(
+            sessions,
+            &req.session_id,
+            &launcher_script,
+            ExecOptions {
+                stdin: Some(user_script),
+                timeout: Some(launch_timeout),
+                max_bytes: 16 * 1024,
+                on_progress: None,
+            },
+            request_aborted,
+        )
+        .await;
+
+        let meta = match launch_res {
+            Ok(r) if r.status == ExecTermStatus::Completed && r.exit_code == Some(0) => {
+                match parse_detached_launch_output(&r.stdout) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.release_owner_slot_raw(&req.owner);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(r) => {
+                self.release_owner_slot_raw(&req.owner);
+                let detail = r.stderr.trim();
+                let msg = if !detail.is_empty() {
+                    format!("failed to launch detached job: {detail}")
+                } else if let Some(err) = r.error {
+                    format!("failed to launch detached job: {err}")
+                } else {
+                    format!(
+                        "failed to launch detached job (status={:?}, exit={:?})",
+                        r.status, r.exit_code
+                    )
+                };
+                return Err(msg);
+            }
+            Err(e) => {
+                self.release_owner_slot_raw(&req.owner);
+                return Err(format!("failed to launch detached job: {e}"));
+            }
+        };
+
+        let job_id = gen_job_id();
+        let (watch_tx, watch_rx) = watch::channel(0u64);
+        let (term_tx, _term_rx) = mpsc::unbounded_channel();
+        let isolated = meta.process_group_isolated;
+
+        let entry = Arc::new(JobEntry {
+            job_id: job_id.clone(),
+            owner: req.owner.clone(),
+            session_id: req.session_id.clone(),
+            host: snap.host,
+            user: snap.user,
+            cmd_preview: make_cmd_preview(&req.cmd_preview_source),
+            mode: JobMode::Detached,
+            state: StdMutex::new(JobState {
+                status: JobStatus::Running,
+                stdout: RingLogBuffer::new(64),
+                stderr: RingLogBuffer::new(64),
+                delivered: (0, 0),
+                exit_code: None,
+                exit_signal: None,
+                killed_confirmed: None,
+                error: None,
+                hint: None,
+                started_at: started,
+                finished_at: None,
+                duration_ms: None,
+                seq: 0,
+            }),
+            detached: Some(StdMutex::new(DetachedRuntime {
+                meta,
+                active_session_id: req.session_id,
+                last_stdout_size: 0,
+                last_stderr_size: 0,
+                slot_released: false,
+            })),
+            watch_tx,
+            watch_rx,
+            term_tx,
+            force_cancel: CancellationToken::new(),
+        });
+
+        {
+            let mut tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            tbl.jobs.insert(job_id.clone(), entry.clone());
+        }
+
+        if wait_ms == 0 {
+            let env = JobResponseEnvelope {
+                status: "running",
+                job_id: Some(job_id.clone()),
+                action_required: Some("poll_or_cancel"),
+                mode: Some("detached"),
+                process_group_isolated: Some(isolated),
+                exit_code: None,
+                exit_signal: None,
+                killed_confirmed: None,
+                elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                duration_ms: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_dropped_bytes: 0,
+                stderr_dropped_bytes: 0,
+                has_more: false,
+                cursor: Some("0:0".into()),
+                next_cursor: Some("0:0".into()),
+                error: None,
+                hint: Some(if isolated {
+                    "Detached job started in its own remote process group. Call poll_command with this jobId (optionally passing connectionName after reconnect) or cancel_command to stop it.".into()
+                } else {
+                    "Detached job started via nohup without dedicated process group isolation (setsid/python3/perl unavailable). Call poll_command or cancel_command with this jobId.".into()
+                }),
+            };
+            return Ok(StartJobOutcome {
+                json: serde_json::to_string(&env).unwrap_or_default(),
+                is_error: false,
+                job_id: Some(job_id),
+                status: JobStatus::Running,
+            });
+        }
+
+        let remaining_wait = wait_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        let json = self
+            .poll_detached_entry(
+                &entry,
+                sessions,
+                None,
+                remaining_wait,
+                None,
+                max_bytes,
+                req.progress_detail,
+                request_aborted,
+            )
+            .await?;
+        let final_status = entry.state.lock().unwrap_or_else(|e| e.into_inner()).status;
+        let is_error = !matches!(final_status, JobStatus::Completed | JobStatus::Running);
+        Ok(StartJobOutcome {
+            json,
+            is_error,
+            job_id: Some(job_id),
+            status: final_status,
+        })
+    }
+
+    /// 增量轮询作业（保留供旧单测无 SessionManager 调用 Attached 作业）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn poll_job(
         &self,
         owner: &McpOwner,
@@ -1117,7 +1396,63 @@ impl McpJobManager {
         progress_detail: Option<Arc<StdMutex<Option<String>>>>,
         request_aborted: &CancellationToken,
     ) -> Result<String, String> {
+        self.poll_job_with_session(
+            owner,
+            job_id,
+            None,
+            None,
+            wait_ms,
+            cursor,
+            max_bytes,
+            progress_detail,
+            request_aborted,
+        )
+        .await
+    }
+
+    /// 增量轮询作业输出与状态（`poll_command`，同时支持 Attached 与 Detached + 跨重连 `connectionName` 覆盖）：
+    /// - 严格校验 `owner` 归属（跨租户报 `job not found`）；
+    /// - `cursor == None` 使用服务端默认推进游标 `delivered`；
+    /// - `request_aborted` 触发时立刻停止等待、**绝不杀死作业**、**绝不推进 `delivered`**；
+    /// - 查询终态一律 `Ok(json)`（即 `isError: false`）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn poll_job_with_session(
+        &self,
+        owner: &McpOwner,
+        job_id: &str,
+        sessions: Option<&SessionManager>,
+        override_session_id: Option<&str>,
+        wait_ms: u64,
+        cursor: Option<(u64, u64)>,
+        max_bytes: usize,
+        progress_detail: Option<Arc<StdMutex<Option<String>>>>,
+        request_aborted: &CancellationToken,
+    ) -> Result<String, String> {
         let entry = self.get_owned_job(owner, job_id)?;
+        if entry.mode == JobMode::Detached {
+            let sessions = sessions
+                .ok_or_else(|| "session manager unavailable for detached job".to_string())?;
+            return self
+                .poll_detached_entry(
+                    &entry,
+                    sessions,
+                    override_session_id,
+                    wait_ms,
+                    cursor,
+                    max_bytes,
+                    progress_detail,
+                    request_aborted,
+                )
+                .await;
+        }
+        if let Some(ov) = override_session_id {
+            if ov != entry.session_id {
+                return Err(
+                    "connectionName override is only supported for detached jobs; attached jobs are bound to their original SSH session"
+                        .into(),
+                );
+            }
+        }
         let wait_ms = wait_ms.min(MAX_WAIT_MS);
         let max_bytes = max_bytes.clamp(MIN_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
@@ -1179,8 +1514,396 @@ impl McpJobManager {
         Ok(serde_json::to_string(&env).unwrap_or_default())
     }
 
-    /// 主动取消作业（`cancel_command`）：严格校验 `owner`，发送信号并等待终止收尾，
-    /// 返回诚实的 `killedConfirmed` 与最后一段缓冲输出。
+    /// 校验并解析 Detached 作业当前应使用的 SSH 会话（支持跨重连 `connectionName` 覆盖，
+    /// 严校 `(host, user)` 与原作业完全一致，防止跨主机错连或越权探查）。
+    fn resolve_detached_session(
+        entry: &JobEntry,
+        sessions: &SessionManager,
+        override_session_id: Option<&str>,
+    ) -> Result<(String, SessionHealth), String> {
+        let d_lock = entry
+            .detached
+            .as_ref()
+            .ok_or_else(|| "internal error: missing detached runtime".to_string())?;
+
+        if let Some(new_sid) = override_session_id {
+            let snap = sessions
+                .session_snapshot(new_sid)
+                .ok_or_else(|| format!("target SSH session not found: {new_sid}"))?;
+            if snap.host != entry.host || snap.user != entry.user {
+                return Err(format!(
+                    "connectionName resolves to {}@{} which does not match detached job target {}@{}",
+                    snap.user, snap.host, entry.user, entry.host
+                ));
+            }
+            let mut rt = d_lock.lock().unwrap_or_else(|e| e.into_inner());
+            rt.active_session_id = new_sid.to_string();
+            return Ok((new_sid.to_string(), snap.health));
+        }
+
+        let cur_sid = d_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_session_id
+            .clone();
+        match sessions.session_snapshot(&cur_sid) {
+            Some(snap) => Ok((cur_sid, snap.health)),
+            None => Err(format!(
+                "original SSH session '{cur_sid}' is closed; reconnect to {}@{} and pass connectionName to resume this detached job",
+                entry.user, entry.host
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_detached_entry(
+        &self,
+        entry: &JobEntry,
+        sessions: &SessionManager,
+        override_session_id: Option<&str>,
+        wait_ms: u64,
+        explicit_cursor: Option<(u64, u64)>,
+        max_bytes: usize,
+        progress_detail: Option<Arc<StdMutex<Option<String>>>>,
+        request_aborted: &CancellationToken,
+    ) -> Result<String, String> {
+        let (sid, health) = Self::resolve_detached_session(entry, sessions, override_session_id)?;
+        let (meta, isolated) = {
+            let rt = entry
+                .detached
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (rt.meta.clone(), rt.meta.process_group_isolated)
+        };
+
+        if health == SessionHealth::Reconnecting {
+            let (delivered, started_at) = {
+                let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.delivered, st.started_at)
+            };
+            let cur = explicit_cursor.unwrap_or(delivered);
+            let cur_str = format_cursor(cur.0, cur.1);
+            let env = JobResponseEnvelope {
+                status: "reconnecting",
+                job_id: Some(entry.job_id.clone()),
+                action_required: Some("retry_poll"),
+                mode: Some("detached"),
+                process_group_isolated: Some(isolated),
+                exit_code: None,
+                exit_signal: None,
+                killed_confirmed: None,
+                elapsed_ms: Some(started_at.elapsed().as_millis() as u64),
+                duration_ms: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_dropped_bytes: 0,
+                stderr_dropped_bytes: 0,
+                has_more: false,
+                cursor: Some(cur_str.clone()),
+                next_cursor: Some(cur_str),
+                error: None,
+                hint: Some(
+                    "SSH session is auto-reconnecting; the remote detached job continues running. Call poll_command again shortly."
+                        .into(),
+                ),
+            };
+            return Ok(serde_json::to_string(&env).unwrap_or_default());
+        }
+
+        let wait_ms = wait_ms.min(MAX_WAIT_MS);
+        let max_bytes = max_bytes.clamp(MIN_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        let backoffs_ms = [500u64, 1000, 2000, 3000];
+        let mut backoff_idx = 0usize;
+
+        loop {
+            if request_aborted.is_cancelled() {
+                return Err("poll aborted by client".into());
+            }
+
+            let (start_out, start_err, already_cancelled) = {
+                let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                let cur = explicit_cursor.unwrap_or(st.delivered);
+                (cur.0, cur.1, st.status == JobStatus::Cancelled)
+            };
+
+            // ① 轻量状态 + 大小探测（严格顺序：alive → exit.code/timed_out → wc -c）
+            let probe_cmd = build_detached_probe_script(&meta.remote_dir, meta.pid, None);
+            let probe_exec = run_structured_on_manager(
+                sessions,
+                &sid,
+                &probe_cmd,
+                ExecOptions {
+                    stdin: None,
+                    timeout: Some(Duration::from_secs(15)),
+                    max_bytes: 8 * 1024,
+                    on_progress: None,
+                },
+                request_aborted,
+            )
+            .await;
+
+            let probe = match probe_exec {
+                Ok(r) if r.status == ExecTermStatus::Completed => {
+                    parse_detached_probe_output(&r.stdout, None)?
+                }
+                Ok(r) => {
+                    if sessions
+                        .session_snapshot(&sid)
+                        .is_some_and(|s| s.health == SessionHealth::Reconnecting)
+                    {
+                        let cur_str = format_cursor(start_out, start_err);
+                        let started_at =
+                            entry.state.lock().unwrap_or_else(|e| e.into_inner()).started_at;
+                        let env = JobResponseEnvelope {
+                            status: "reconnecting",
+                            job_id: Some(entry.job_id.clone()),
+                            action_required: Some("retry_poll"),
+                            mode: Some("detached"),
+                            process_group_isolated: Some(isolated),
+                            exit_code: None,
+                            exit_signal: None,
+                            killed_confirmed: None,
+                            elapsed_ms: Some(started_at.elapsed().as_millis() as u64),
+                            duration_ms: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            stdout_dropped_bytes: 0,
+                            stderr_dropped_bytes: 0,
+                            has_more: false,
+                            cursor: Some(cur_str.clone()),
+                            next_cursor: Some(cur_str),
+                            error: None,
+                            hint: Some("SSH session is reconnecting; retry poll_command shortly.".into()),
+                        };
+                        return Ok(serde_json::to_string(&env).unwrap_or_default());
+                    }
+                    return Err(format!("detached probe failed: {:?}", r.status));
+                }
+                Err(SshError::Cancelled) => return Err("poll aborted by client".into()),
+                Err(e) => return Err(format!("detached probe error: {e}")),
+            };
+
+            // 更新最新文件大小记录供 list_commands 使用。
+            {
+                let mut rt = entry
+                    .detached
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                rt.last_stdout_size = probe.stdout_size;
+                rt.last_stderr_size = probe.stderr_size;
+            }
+
+            let effective_status = if already_cancelled {
+                JobStatus::Cancelled
+            } else {
+                probe.status
+            };
+            let is_term = effective_status.is_terminal();
+            let avail_out = probe.stdout_size.saturating_sub(start_out) as usize;
+            let avail_err = probe.stderr_size.saturating_sub(start_err) as usize;
+            let has_new_bytes = avail_out > 0 || avail_err > 0;
+
+            if let Some(ref slot) = progress_detail {
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(format!(
+                        "detached {} (stdout {} B, stderr {} B)",
+                        effective_status.as_wire_str(),
+                        probe.stdout_size,
+                        probe.stderr_size
+                    ));
+                }
+            }
+
+            if is_term || has_new_bytes || wait_ms == 0 || tokio::time::Instant::now() >= deadline {
+                let (out_budget, err_budget) =
+                    split_dual_budget(max_bytes, avail_out, avail_err);
+                let out_to_read = avail_out.min(out_budget);
+                let err_to_read = avail_err.min(err_budget);
+
+                let (raw_out, raw_err) = if out_to_read > 0 || err_to_read > 0 {
+                    // 优先 SFTP seek+read；失败则自动回退单条 exec `dd bs=4096 | base64`。
+                    let out_path = format!("{}/stdout.log", meta.remote_dir);
+                    let err_path = format!("{}/stderr.log", meta.remote_dir);
+                    let sftp_try = async {
+                        let o = if out_to_read > 0 {
+                            sftp_read_range_bounded(
+                                sessions,
+                                &sid,
+                                &out_path,
+                                start_out,
+                                out_to_read,
+                                request_aborted,
+                            )
+                            .await?
+                        } else {
+                            Vec::new()
+                        };
+                        let e = if err_to_read > 0 {
+                            sftp_read_range_bounded(
+                                sessions,
+                                &sid,
+                                &err_path,
+                                start_err,
+                                err_to_read,
+                                request_aborted,
+                            )
+                            .await?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok::<(Vec<u8>, Vec<u8>), SshError>((o, e))
+                    }
+                    .await;
+
+                    match sftp_try {
+                        Ok(pair) => pair,
+                        Err(SshError::Cancelled) => return Err("poll aborted by client".into()),
+                        Err(_) => {
+                            let dd_cmd = build_detached_probe_script(
+                                &meta.remote_dir,
+                                meta.pid,
+                                Some((start_out, out_to_read, start_err, err_to_read)),
+                            );
+                            let dd_exec = run_structured_on_manager(
+                                sessions,
+                                &sid,
+                                &dd_cmd,
+                                ExecOptions {
+                                    stdin: None,
+                                    timeout: Some(Duration::from_secs(20)),
+                                    max_bytes: (max_bytes * 2).max(16 * 1024),
+                                    on_progress: None,
+                                },
+                                request_aborted,
+                            )
+                            .await
+                            .map_err(|e| format!("detached dd fallback failed: {e}"))?;
+                            let parsed_dd = parse_detached_probe_output(
+                                &dd_exec.stdout,
+                                Some((
+                                    (start_out % 4096) as usize,
+                                    out_to_read,
+                                    (start_err % 4096) as usize,
+                                    err_to_read,
+                                )),
+                            )?;
+                            (
+                                parsed_dd.stdout_bytes.unwrap_or_default(),
+                                parsed_dd.stderr_bytes.unwrap_or_default(),
+                            )
+                        }
+                    }
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+
+                if request_aborted.is_cancelled() {
+                    return Err("poll aborted by client".into());
+                }
+
+                let (out_text, next_out, more_out) =
+                    align_detached_bytes(&raw_out, start_out, probe.stdout_size, is_term);
+                let (err_text, next_err, more_err) =
+                    align_detached_bytes(&raw_err, start_err, probe.stderr_size, is_term);
+                let has_more = more_out || more_err;
+
+                // 更新作业终态与单调推进 delivered 游标
+                let (elapsed_ms, duration_ms, killed_confirmed) = {
+                    let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.delivered = (st.delivered.0.max(next_out), st.delivered.1.max(next_err));
+                    if !already_cancelled {
+                        st.status = effective_status;
+                        if probe.exit_code.is_some() {
+                            st.exit_code = probe.exit_code;
+                        }
+                        if probe.exit_signal.is_some() {
+                            st.exit_signal = probe.exit_signal.clone();
+                        }
+                        if probe.error.is_some() {
+                            st.error = probe.error.clone();
+                        }
+                    }
+                    if is_term && st.finished_at.is_none() {
+                        st.finished_at = Some(Instant::now());
+                        st.duration_ms = Some(st.started_at.elapsed().as_millis() as u64);
+                    }
+                    if is_term {
+                        (
+                            None,
+                            st.duration_ms
+                                .or_else(|| Some(st.started_at.elapsed().as_millis() as u64)),
+                            st.killed_confirmed,
+                        )
+                    } else {
+                        (
+                            Some(st.started_at.elapsed().as_millis() as u64),
+                            None,
+                            st.killed_confirmed,
+                        )
+                    }
+                };
+
+                if is_term {
+                    self.release_detached_slot_once(entry);
+                }
+
+                let cur_str = format_cursor(start_out, start_err);
+                let next_str = format_cursor(next_out, next_err);
+                let env = JobResponseEnvelope {
+                    status: effective_status.as_wire_str(),
+                    job_id: Some(entry.job_id.clone()),
+                    action_required: if is_term { None } else { Some("poll_or_cancel") },
+                    mode: Some("detached"),
+                    process_group_isolated: Some(isolated),
+                    exit_code: probe.exit_code,
+                    exit_signal: probe.exit_signal,
+                    killed_confirmed,
+                    elapsed_ms,
+                    duration_ms,
+                    stdout: out_text,
+                    stderr: err_text,
+                    stdout_dropped_bytes: 0,
+                    stderr_dropped_bytes: 0,
+                    has_more,
+                    cursor: Some(cur_str),
+                    next_cursor: Some(next_str),
+                    error: probe.error,
+                    hint: if !is_term {
+                        Some(
+                            "Detached job is still running. Call poll_command again to stream output or cancel_command to stop it."
+                                .into(),
+                        )
+                    } else if has_more {
+                        Some(
+                            "Output exceeded maxBytes; call poll_command again to read remaining output."
+                                .into(),
+                        )
+                    } else {
+                        None
+                    },
+                };
+                return Ok(serde_json::to_string(&env).unwrap_or_default());
+            }
+
+            // 退避等待：500ms → 1s → 2s → 3s（不超过剩余 deadline）
+            let step = Duration::from_millis(backoffs_ms[backoff_idx.min(backoffs_ms.len() - 1)]);
+            backoff_idx = backoff_idx.saturating_add(1);
+            let now = tokio::time::Instant::now();
+            let sleep_until = (now + step).min(deadline);
+            tokio::select! {
+                biased;
+                _ = request_aborted.cancelled() => return Err("poll aborted by client".into()),
+                _ = tokio::time::sleep_until(sleep_until) => {}
+            }
+        }
+    }
+
+    /// 主动取消作业（保留供旧单测无 SessionManager 调用 Attached 作业）。
     pub async fn cancel_job(
         &self,
         owner: &McpOwner,
@@ -1189,7 +1912,44 @@ impl McpJobManager {
         force: bool,
         request_aborted: &CancellationToken,
     ) -> Result<String, String> {
+        self.cancel_job_with_session(owner, job_id, None, None, signal, force, request_aborted)
+            .await
+    }
+
+    /// 主动取消作业（`cancel_command`）：严格校验 `owner`，同时支持 Attached 与 Detached（含跨重连 `connectionName`）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cancel_job_with_session(
+        &self,
+        owner: &McpOwner,
+        job_id: &str,
+        sessions: Option<&SessionManager>,
+        override_session_id: Option<&str>,
+        signal: CancelSignal,
+        force: bool,
+        request_aborted: &CancellationToken,
+    ) -> Result<String, String> {
         let entry = self.get_owned_job(owner, job_id)?;
+        if entry.mode == JobMode::Detached {
+            let sessions = sessions
+                .ok_or_else(|| "session manager unavailable for detached job".to_string())?;
+            return self
+                .cancel_detached_entry(
+                    &entry,
+                    sessions,
+                    override_session_id,
+                    signal,
+                    force,
+                    request_aborted,
+                )
+                .await;
+        }
+        if let Some(ov) = override_session_id {
+            if ov != entry.session_id {
+                return Err(
+                    "connectionName override is only supported for detached jobs".into(),
+                );
+            }
+        }
         let already_terminal = entry
             .state
             .lock()
@@ -1208,6 +1968,87 @@ impl McpJobManager {
         }
 
         let env = build_envelope_and_advance(&entry, None, DEFAULT_MAX_OUTPUT_BYTES, false)?;
+        Ok(serde_json::to_string(&env).unwrap_or_default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn cancel_detached_entry(
+        &self,
+        entry: &JobEntry,
+        sessions: &SessionManager,
+        override_session_id: Option<&str>,
+        signal: CancelSignal,
+        force: bool,
+        request_aborted: &CancellationToken,
+    ) -> Result<String, String> {
+        let (sid, _health) = Self::resolve_detached_session(entry, sessions, override_session_id)?;
+        let meta = entry
+            .detached
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .meta
+            .clone();
+
+        let script = build_detached_cancel_script(&meta, signal, force)?;
+        let res = run_structured_on_manager(
+            sessions,
+            &sid,
+            &script,
+            ExecOptions {
+                stdin: None,
+                timeout: Some(Duration::from_secs(10)),
+                max_bytes: 4096,
+                on_progress: None,
+            },
+            request_aborted,
+        )
+        .await
+        .map_err(|e| format!("failed to cancel detached job: {e}"))?;
+
+        let killed_confirmed = parse_killed_confirmed(&res.stdout);
+        let (duration_ms, delivered) = {
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.status = JobStatus::Cancelled;
+            st.killed_confirmed = Some(killed_confirmed);
+            if st.finished_at.is_none() {
+                st.finished_at = Some(Instant::now());
+            }
+            let dur = st
+                .duration_ms
+                .unwrap_or_else(|| st.started_at.elapsed().as_millis() as u64);
+            st.duration_ms = Some(dur);
+            (dur, st.delivered)
+        };
+        self.release_detached_slot_once(entry);
+
+        let cur_str = format_cursor(delivered.0, delivered.1);
+        let env = JobResponseEnvelope {
+            status: "cancelled",
+            job_id: Some(entry.job_id.clone()),
+            action_required: None,
+            mode: Some("detached"),
+            process_group_isolated: Some(meta.process_group_isolated),
+            exit_code: None,
+            exit_signal: None,
+            killed_confirmed: Some(killed_confirmed),
+            elapsed_ms: None,
+            duration_ms: Some(duration_ms),
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_dropped_bytes: 0,
+            stderr_dropped_bytes: 0,
+            has_more: false,
+            cursor: Some(cur_str.clone()),
+            next_cursor: Some(cur_str),
+            error: None,
+            hint: if !killed_confirmed {
+                Some("Remote process still appeared alive after signal; verify on host.".into())
+            } else {
+                None
+            },
+        };
         Ok(serde_json::to_string(&env).unwrap_or_default())
     }
 
@@ -1240,9 +2081,23 @@ impl McpJobManager {
             let elapsed_ms = st
                 .duration_ms
                 .unwrap_or_else(|| st.started_at.elapsed().as_millis() as u64);
+            let (stdout_bytes, stderr_bytes, sid) = if let Some(ref d_lock) = entry.detached {
+                let rt = d_lock.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    rt.last_stdout_size,
+                    rt.last_stderr_size,
+                    rt.active_session_id.clone(),
+                )
+            } else {
+                (
+                    st.stdout.total_bytes(),
+                    st.stderr.total_bytes(),
+                    entry.session_id.clone(),
+                )
+            };
             items.push(JobSummaryItem {
                 job_id: entry.job_id.clone(),
-                session_id: entry.session_id.clone(),
+                session_id: sid,
                 host: entry.host.clone(),
                 status: st.status.as_wire_str(),
                 mode: entry.mode.as_str(),
@@ -1250,8 +2105,8 @@ impl McpJobManager {
                 exit_code: st.exit_code,
                 exit_signal: st.exit_signal.clone(),
                 elapsed_ms,
-                stdout_bytes: st.stdout.total_bytes(),
-                stderr_bytes: st.stderr.total_bytes(),
+                stdout_bytes,
+                stderr_bytes,
             });
         }
         items.sort_by(|a, b| a.job_id.cmp(&b.job_id));
@@ -1399,6 +2254,7 @@ fn build_envelope_and_advance(
         job_id,
         action_required,
         mode,
+        process_group_isolated: None,
         exit_code: st.exit_code,
         exit_signal: st.exit_signal.clone(),
         killed_confirmed: st.killed_confirmed,
