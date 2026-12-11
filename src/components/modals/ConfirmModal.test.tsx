@@ -36,4 +36,27 @@ describe('ConfirmModal', () => {
     fireEvent.click(screen.getByText('取消'))
     expect(onCancel).toHaveBeenCalledTimes(1)
   })
+
+  it('centers non-blocking approval modals horizontally and vertically without capturing backdrop clicks', () => {
+    const onCancel = vi.fn()
+    wrap(
+      <ConfirmModal nonBlocking title="允许本次工具调用？" message="web_search" confirmLabel="仅允许这次"
+        onConfirm={() => {}} onCancel={onCancel} />
+    )
+    const region = screen.getByRole('region', { name: '允许本次工具调用？' })
+    expect(region.style.position).toBe('absolute')
+    expect(region.style.display).toBe('grid')
+    expect(region.style.placeItems).toBe('center')
+    expect(region.style.pointerEvents).toBe('none')
+    expect(region.style.inset).toMatch(/^0(px)?$/)
+    expect(region.style.top).not.toBe('48px')
+    expect(region.style.left).not.toBe('12px')
+
+    const dialogCard = region.firstElementChild as HTMLElement
+    expect(dialogCard.style.pointerEvents).toBe('auto')
+
+    // Outside backdrop clicks must not dismiss a non-blocking modal.
+    fireEvent.click(region)
+    expect(onCancel).not.toHaveBeenCalled()
+  })
 })

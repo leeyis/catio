@@ -2114,6 +2114,30 @@ async fn external_tool_is_dispatched_by_backend_router() {
 }
 
 #[tokio::test]
+async fn external_tool_runs_without_approval_in_auto_mode() {
+    let router = Arc::new(ScriptedRouter::handle("web_search", "Ubuntu 26.10"));
+    let sink = RecordingSink::default();
+    run_turn_with_router(
+        tool_named_then_text("web_search", json!({ "query": "Ubuntu release" }), "done"),
+        sink.clone(),
+        ExecutionMode::Auto,
+        Some(router),
+    )
+    .await
+    .unwrap();
+    sink.wait_for_terminal().await;
+    assert_eq!(sink.tool_finished_statuses(), [ToolResultStatus::Succeeded]);
+    assert!(
+        !sink.event_types().contains(&"approvalRequested"),
+        "full access (auto) mode must not prompt for backend tool approval"
+    );
+    assert!(
+        !sink.event_types().contains(&"toolExecutionRequested"),
+        "frontend must not execute backend tools"
+    );
+}
+
+#[tokio::test]
 async fn unknown_external_tool_is_unsupported() {
     let router = Arc::new(ScriptedRouter::handle("read_file", "content"));
     let sink = RecordingSink::default();

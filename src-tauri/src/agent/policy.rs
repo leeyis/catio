@@ -47,8 +47,21 @@ pub struct ToolPolicy;
 
 impl ToolPolicy {
     pub fn authorize_backend(mode: ExecutionMode, unattended: bool) -> PolicyDecision {
-        if mode == ExecutionMode::Manual || unattended { return PolicyDecision::Hidden; }
-        PolicyDecision::ApprovalRequired { risk: ToolRisk { sensitive: true, reasons: vec!["externalAction".into()] }, reason: "externalAction".into() }
+        if mode == ExecutionMode::Manual || unattended {
+            return PolicyDecision::Hidden;
+        }
+        let risk = ToolRisk {
+            sensitive: true,
+            reasons: vec!["externalAction".into()],
+        };
+        match mode {
+            ExecutionMode::Manual => PolicyDecision::Hidden,
+            ExecutionMode::Ask => PolicyDecision::ApprovalRequired {
+                risk,
+                reason: "externalAction".into(),
+            },
+            ExecutionMode::Auto => PolicyDecision::Allowed { risk },
+        }
     }
 
     pub fn authorize_file(mode: ExecutionMode, replacing: bool) -> PolicyDecision {

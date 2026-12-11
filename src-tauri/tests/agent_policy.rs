@@ -50,10 +50,29 @@ fn manual_mode_hides_terminal_tool() {
 
 #[test]
 fn unattended_rules_never_grant_a_hidden_capability() {
-    for mode in [ExecutionMode::Ask, ExecutionMode::Auto] {
-        assert!(matches!(ToolPolicy::authorize_backend(mode, false), PolicyDecision::ApprovalRequired { .. }));
-        for policy in [UnattendedPolicy::Auto, UnattendedPolicy::Whitelist { commands: vec![String::new()] }] {
-            assert_eq!(apply_unattended(ToolPolicy::authorize_backend(mode, true), &policy, ""), PolicyDecision::Hidden);
+    assert!(matches!(
+        ToolPolicy::authorize_backend(ExecutionMode::Manual, false),
+        PolicyDecision::Hidden
+    ));
+    assert!(matches!(
+        ToolPolicy::authorize_backend(ExecutionMode::Ask, false),
+        PolicyDecision::ApprovalRequired { .. }
+    ));
+    assert!(matches!(
+        ToolPolicy::authorize_backend(ExecutionMode::Auto, false),
+        PolicyDecision::Allowed { .. }
+    ));
+    for mode in [ExecutionMode::Manual, ExecutionMode::Ask, ExecutionMode::Auto] {
+        for policy in [
+            UnattendedPolicy::Auto,
+            UnattendedPolicy::Whitelist {
+                commands: vec![String::new()],
+            },
+        ] {
+            assert_eq!(
+                apply_unattended(ToolPolicy::authorize_backend(mode, true), &policy, ""),
+                PolicyDecision::Hidden
+            );
         }
     }
 }

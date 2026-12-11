@@ -23,7 +23,15 @@ export function ConfirmModal({ nonBlocking = false, title, message, confirmLabel
     <div
       onClick={nonBlocking ? undefined : onCancel}
       role={nonBlocking ? 'region' : undefined} aria-label={nonBlocking ? title : undefined}
-      style={nonBlocking ? { position: 'absolute', top: 48, left: 12, zIndex: 60, maxWidth: 'min(380px, 48vw)' } : {
+      style={nonBlocking ? {
+        position: 'absolute',
+        inset: 0,
+        zIndex: 60,
+        display: 'grid',
+        placeItems: 'center',
+        padding: 16,
+        pointerEvents: 'none',
+      } : {
         position: 'absolute', inset: 0, zIndex: 70,
         background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)',
         backdropFilter: 'blur(3px)',
@@ -34,8 +42,9 @@ export function ConfirmModal({ nonBlocking = false, title, message, confirmLabel
         onClick={e => e.stopPropagation()}
         className="pop-in"
         style={{
-          width: nonBlocking ? '100%' : 380,
-          maxHeight: nonBlocking ? '60vh' : undefined,
+          width: nonBlocking ? 'min(380px, 100%)' : 380,
+          maxHeight: nonBlocking ? 'min(70vh, 100%)' : undefined,
+          pointerEvents: nonBlocking ? 'auto' : undefined,
           background: 'var(--surface-card)',
           borderRadius: 18,
           border: '1px solid var(--border-hairline)',
