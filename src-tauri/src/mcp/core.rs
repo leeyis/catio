@@ -317,6 +317,70 @@ pub fn tools_list_for(policy: LocalFsPolicy) -> Value {
                 }
             }
         }),
+        json!({
+            "name": "read_remote_file",
+            "description": "Read a UTF-8 text file on a connected SSH host with optional line range (1-based startLine/endLine) and byte cap. Rejects directories, special files, and binary files.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Remote file path" },
+                    "connectionName": { "type": "string", "description": "SSH connection name (optional; defaults to the only active host)" },
+                    "startLine": { "type": "number", "description": "Optional 1-based starting line number" },
+                    "endLine": { "type": "number", "description": "Optional 1-based inclusive ending line number (>= startLine)" },
+                    "maxBytes": { "type": "number", "description": "Maximum bytes to return (default 65536, range 512..=524288)" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "edit_remote_file",
+            "description": "Atomically find-and-replace exact UTF-8 text in a remote file (<=2 MiB) with automatic (mtime, size) optimistic locking, symlink preservation, and mode inheritance.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Remote file path" },
+                    "oldText": { "type": "string", "description": "Exact non-empty text to find" },
+                    "newText": { "type": "string", "description": "Replacement text" },
+                    "expectedMtime": { "type": "number", "description": "Optional expected Unix mtime seconds for optimistic concurrency check" },
+                    "replaceAll": { "type": "boolean", "description": "Replace all occurrences instead of requiring a unique match (default false)" },
+                    "connectionName": { "type": "string", "description": "SSH connection name (optional)" }
+                },
+                "required": ["path", "oldText", "newText"]
+            }
+        }),
+        json!({
+            "name": "write_remote_file",
+            "description": "Atomically create or overwrite a UTF-8 text file (<=512 KiB) on a connected SSH host with 0600 staging, optional mode/expectedMtime/createParents, and symlink preservation.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Remote file path" },
+                    "content": { "type": "string", "description": "UTF-8 text content (max 512 KiB)" },
+                    "connectionName": { "type": "string", "description": "SSH connection name (optional)" },
+                    "expectedMtime": { "type": "number", "description": "Optional expected Unix mtime seconds (fails with conflict if file changed or vanished)" },
+                    "mode": { "type": ["string", "number"], "description": "Optional Unix permissions, e.g. '0644' or 420 (defaults to existing mode or 0600)" },
+                    "createParents": { "type": "boolean", "description": "Create missing parent directories via mkdir -p (default false)" }
+                },
+                "required": ["path", "content"]
+            }
+        }),
+        json!({
+            "name": "list_directory",
+            "description": "List files and subdirectories in a remote directory on a connected SSH host (sorted dirs-first, bounded by limit).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Remote directory path" },
+                    "connectionName": { "type": "string", "description": "SSH connection name (optional)" },
+                    "limit": { "type": "number", "description": "Maximum entries to return (default 200, range 1..=1000)" }
+                },
+                "required": ["path"]
+            }
+        }),
     ];
 
     if policy == LocalFsPolicy::Unrestricted {
@@ -435,6 +499,10 @@ pub async fn call_tool_with_ctx(
         "poll_command" => tool_poll_command(ctx, args).await,
         "cancel_command" => tool_cancel_command(ctx, args).await,
         "list_commands" => tool_list_commands(ctx, args),
+        "read_remote_file" => tool_read_remote_file(ctx, args).await,
+        "edit_remote_file" => tool_edit_remote_file(ctx, args).await,
+        "write_remote_file" => tool_write_remote_file(ctx, args).await,
+        "list_directory" => tool_list_directory(ctx, args).await,
         "upload_file" => tool_upload_file(ctx, args).await,
         "download_file" => tool_download_file(ctx, args).await,
         other => Err(format!("unknown tool: {other}")),
@@ -1001,6 +1069,171 @@ fn tool_list_commands(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, 
     Ok(serde_json::to_string_pretty(&json!({ "jobs": jobs })).unwrap_or_default())
 }
 
+async fn tool_read_remote_file(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("missing 'path'")?;
+    let conn = args.get("connectionName").and_then(Value::as_str);
+    let start_line = match args.get("startLine") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "'startLine' must be an integer >= 1".to_string())?,
+        ),
+    };
+    let end_line = match args.get("endLine") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "'endLine' must be an integer >= 1".to_string())?,
+        ),
+    };
+    let max_bytes = match args.get("maxBytes") {
+        None | Some(Value::Null) => crate::ssh::sftp::MCP_READ_DEFAULT_MAX_BYTES,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "'maxBytes' must be a positive integer".to_string())?;
+            let n = usize::try_from(n).map_err(|_| "'maxBytes' is out of range".to_string())?;
+            if !(crate::ssh::sftp::MCP_READ_MIN_MAX_BYTES..=crate::ssh::sftp::MCP_READ_HARD_MAX_BYTES)
+                .contains(&n)
+            {
+                return Err(format!(
+                    "'maxBytes' must be between {} and {}",
+                    crate::ssh::sftp::MCP_READ_MIN_MAX_BYTES,
+                    crate::ssh::sftp::MCP_READ_HARD_MAX_BYTES
+                ));
+            }
+            n
+        }
+    };
+    let sid = ctx.targets.resolve_host(conn)?;
+    let res = crate::ssh::sftp::read_remote_file_mcp(
+        ctx.sessions,
+        &sid,
+        path,
+        start_line,
+        end_line,
+        max_bytes,
+        &ctx.request_aborted,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string(&res).unwrap_or_default())
+}
+
+async fn tool_edit_remote_file(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("missing 'path'")?;
+    let old_text = args
+        .get("oldText")
+        .and_then(Value::as_str)
+        .ok_or("missing 'oldText'")?;
+    let new_text = args
+        .get("newText")
+        .and_then(Value::as_str)
+        .ok_or("missing 'newText'")?;
+    let expected_mtime = match args.get("expectedMtime") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| "'expectedMtime' must be an integer Unix timestamp".to_string())?,
+        ),
+    };
+    let replace_all = args
+        .get("replaceAll")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let conn = args.get("connectionName").and_then(Value::as_str);
+    let sid = ctx.targets.resolve_host(conn)?;
+    let res = crate::ssh::sftp::edit_remote_file_mcp(
+        ctx.sessions,
+        &sid,
+        path,
+        old_text,
+        new_text,
+        expected_mtime,
+        replace_all,
+        &ctx.request_aborted,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string(&res).unwrap_or_default())
+}
+
+async fn tool_write_remote_file(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("missing 'path'")?;
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or("missing 'content'")?;
+    let expected_mtime = match args.get("expectedMtime") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| "'expectedMtime' must be an integer Unix timestamp".to_string())?,
+        ),
+    };
+    let mode = match args.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(crate::ssh::sftp::parse_remote_mode_value(v)?),
+    };
+    let create_parents = args
+        .get("createParents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let conn = args.get("connectionName").and_then(Value::as_str);
+    let sid = ctx.targets.resolve_host(conn)?;
+    let res = crate::ssh::sftp::write_remote_file_mcp(
+        ctx.sessions,
+        &sid,
+        path,
+        content,
+        expected_mtime,
+        mode,
+        create_parents,
+        &ctx.request_aborted,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string(&res).unwrap_or_default())
+}
+
+async fn tool_list_directory(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("missing 'path'")?;
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => crate::ssh::sftp::MCP_LIST_DEFAULT_LIMIT,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "'limit' must be a positive integer".to_string())?;
+            let n = usize::try_from(n).map_err(|_| "'limit' is out of range".to_string())?;
+            if !(1..=crate::ssh::sftp::MCP_LIST_HARD_LIMIT).contains(&n) {
+                return Err(format!(
+                    "'limit' must be between 1 and {}",
+                    crate::ssh::sftp::MCP_LIST_HARD_LIMIT
+                ));
+            }
+            n
+        }
+    };
+    let conn = args.get("connectionName").and_then(Value::as_str);
+    let sid = ctx.targets.resolve_host(conn)?;
+    let res = crate::ssh::sftp::list_directory_mcp(ctx.sessions, &sid, path, limit)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string(&res).unwrap_or_default())
+}
+
 // → ssh::sftp::upload_blocking_with_outcome. Disabled in Server mode (`LocalFsPolicy::Disabled`).
 async fn tool_upload_file(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
     if ctx.targets.local_fs_policy() == LocalFsPolicy::Disabled {
@@ -1217,7 +1450,16 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        for expected in ["execute_command", "poll_command", "cancel_command", "list_commands"] {
+        for expected in [
+            "execute_command",
+            "poll_command",
+            "cancel_command",
+            "list_commands",
+            "read_remote_file",
+            "edit_remote_file",
+            "write_remote_file",
+            "list_directory",
+        ] {
             assert!(names.contains(&expected), "missing tool: {expected}");
         }
     }

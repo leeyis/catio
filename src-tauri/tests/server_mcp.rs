@@ -623,3 +623,216 @@ async fn m2_async_job_lifecycle_poll_cancel_isolation_and_revocation() {
         "禁用 MCP Token 必须联动终止运行中的 Attached 作业: {after_revoke}"
     );
 }
+
+// ─── M3 端到端集成测试：read_remote_file / edit_remote_file / write_remote_file / list_directory ─
+
+#[tokio::test]
+async fn m3_remote_file_tools_write_read_edit_and_list_end_to_end() {
+    let root = tempfile::tempdir().unwrap();
+    let ssh_addr = test_server::start_with_root(root.path().to_path_buf()).await;
+    let (base, _addr) = start().await;
+
+    let admin = jar();
+    invoke(&admin, &base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
+    let (st, conn_res) = invoke(
+        &admin,
+        &base,
+        "ssh_connect",
+        json!({
+            "name": "app-host",
+            "args": {
+                "host": ssh_addr.ip().to_string(),
+                "port": ssh_addr.port(),
+                "user": test_server::TEST_USER,
+                "auth": { "method": "password" },
+                "secret": test_server::TEST_PW
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "ssh_connect failed: {conn_res}");
+    let (_, tok) = invoke(&admin, &base, "mcp_token_get", json!({})).await;
+    let token = tok["token"].as_str().unwrap().to_string();
+
+    // 1) write_remote_file(createParents: true, mode: "0644")
+    let cfg_path = root.path().join("nested/sub/app.conf");
+    let cfg_str = cfg_path.to_str().unwrap().to_string();
+    let w1 = mcp_tool_call(
+        &base,
+        &token,
+        "write_remote_file",
+        json!({
+            "path": cfg_str,
+            "content": "line1=alpha\nline2=beta\nline3=beta\nline4=delta\n",
+            "createParents": true,
+            "mode": "0644"
+        }),
+    )
+    .await;
+    assert_eq!(w1["atomic"], true);
+    let mtime1 = w1["modified"].as_i64().unwrap();
+    assert!(mtime1 > 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m, 0o644);
+    }
+
+    // 错误 expectedMtime 必须报 conflict 且不改写文件
+    let (_, w_conflict) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+        "params": {
+            "name": "write_remote_file",
+            "arguments": { "path": cfg_str, "content": "BROKEN", "expectedMtime": 12345 }
+        }
+    }))
+    .await;
+    assert_eq!(w_conflict["result"]["isError"], true);
+
+    // 2) read_remote_file：整读 + 行范围 [2..=3] + 二进制拒读 + 目录拒读
+    let r_full = mcp_tool_call(&base, &token, "read_remote_file", json!({ "path": cfg_str })).await;
+    assert_eq!(r_full["startLine"], 1);
+    assert_eq!(r_full["endLine"], 4);
+    assert_eq!(r_full["truncated"], false);
+    assert!(r_full["content"].as_str().unwrap().contains("line4=delta"));
+
+    let r_range = mcp_tool_call(
+        &base,
+        &token,
+        "read_remote_file",
+        json!({ "path": cfg_str, "startLine": 2, "endLine": 3 }),
+    )
+    .await;
+    assert_eq!(r_range["startLine"], 2);
+    assert_eq!(r_range["endLine"], 3);
+    assert_eq!(r_range["content"], "line2=beta\nline3=beta\n");
+
+    let bin_path = root.path().join("binary.dat");
+    std::fs::write(&bin_path, b"PNG\x00\x01\x02binary").unwrap();
+    let (_, r_bin) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+        "params": { "name": "read_remote_file", "arguments": { "path": bin_path.to_str().unwrap() } }
+    }))
+    .await;
+    assert_eq!(r_bin["result"]["isError"], true);
+    assert!(r_bin["result"]["content"][0]["text"].as_str().unwrap().contains("binary"));
+
+    // 3) edit_remote_file：多处匹配报错带行号、replaceAll 生效、相同文本跳过写、CRLF 提示、非 UTF-8 拒编
+    let (_, e_multi) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+        "params": {
+            "name": "edit_remote_file",
+            "arguments": { "path": cfg_str, "oldText": "beta", "newText": "BETA" }
+        }
+    }))
+    .await;
+    assert_eq!(e_multi["result"]["isError"], true);
+    let multi_msg = e_multi["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(multi_msg.contains("matched 2 times") && multi_msg.contains("2, 3"), "{multi_msg}");
+
+    let e_all = mcp_tool_call(
+        &base,
+        &token,
+        "edit_remote_file",
+        json!({ "path": cfg_str, "oldText": "beta", "newText": "BETA", "replaceAll": true }),
+    )
+    .await;
+    assert_eq!(e_all["changed"], true);
+    assert_eq!(e_all["replacements"], 2);
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        "line1=alpha\nline2=BETA\nline3=BETA\nline4=delta\n"
+    );
+
+    let e_noop = mcp_tool_call(
+        &base,
+        &token,
+        "edit_remote_file",
+        json!({ "path": cfg_str, "oldText": "BETA", "newText": "BETA" }),
+    )
+    .await;
+    assert_eq!(e_noop["changed"], false);
+
+    // CRLF 提示
+    let crlf_path = root.path().join("win.ini");
+    std::fs::write(&crlf_path, "a=1\r\nb=2\r\n").unwrap();
+    let (_, e_crlf) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 33, "method": "tools/call",
+        "params": {
+            "name": "edit_remote_file",
+            "arguments": { "path": crlf_path.to_str().unwrap(), "oldText": "a=1\nb=2", "newText": "x" }
+        }
+    }))
+    .await;
+    assert_eq!(e_crlf["result"]["isError"], true);
+    assert!(e_crlf["result"]["content"][0]["text"].as_str().unwrap().contains("CRLF"));
+
+    // 非 UTF-8 文件严禁 lossy 破坏
+    let latin_path = root.path().join("latin1.txt");
+    std::fs::write(&latin_path, &[0x61, 0xFF, 0xFE, 0x0A]).unwrap();
+    let (_, e_utf8) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 34, "method": "tools/call",
+        "params": {
+            "name": "edit_remote_file",
+            "arguments": { "path": latin_path.to_str().unwrap(), "oldText": "a", "newText": "b" }
+        }
+    }))
+    .await;
+    assert_eq!(e_utf8["result"]["isError"], true);
+    assert!(e_utf8["result"]["content"][0]["text"].as_str().unwrap().contains("UTF-8"));
+    assert_eq!(std::fs::read(&latin_path).unwrap(), &[0x61, 0xFF, 0xFE, 0x0A]);
+
+    // Unix 软链接保活
+    #[cfg(unix)]
+    {
+        let link_path = root.path().join("app-link.conf");
+        std::os::unix::fs::symlink(&cfg_path, &link_path).unwrap();
+        let e_sym = mcp_tool_call(
+            &base,
+            &token,
+            "edit_remote_file",
+            json!({
+                "path": link_path.to_str().unwrap(),
+                "oldText": "line4=delta",
+                "newText": "line4=EPSILON"
+            }),
+        )
+        .await;
+        assert_eq!(e_sym["changed"], true);
+        assert!(std::fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&cfg_path).unwrap().contains("line4=EPSILON"));
+    }
+
+    // 4) list_directory：返回条目、支持 limit 截断、不存在目录必须报错
+    let list_all = mcp_tool_call(
+        &base,
+        &token,
+        "list_directory",
+        json!({ "path": root.path().to_str().unwrap() }),
+    )
+    .await;
+    let total_entries = list_all["totalEntries"].as_u64().unwrap();
+    assert!(total_entries >= 4, "list_all={list_all}");
+    assert_eq!(list_all["truncated"], false);
+
+    let list_lim = mcp_tool_call(
+        &base,
+        &token,
+        "list_directory",
+        json!({ "path": root.path().to_str().unwrap(), "limit": 2 }),
+    )
+    .await;
+    assert_eq!(list_lim["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(list_lim["truncated"], true);
+
+    let (_, list_missing) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 35, "method": "tools/call",
+        "params": {
+            "name": "list_directory",
+            "arguments": { "path": root.path().join("does-not-exist").to_str().unwrap() }
+        }
+    }))
+    .await;
+    assert_eq!(list_missing["result"]["isError"], true, "不存在目录必须报错而非返回 []");
+}

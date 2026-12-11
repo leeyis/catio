@@ -457,6 +457,56 @@ impl Handler for TestHandler {
                     return Ok(());
                 }
             }
+            if let Some(rest) = cmd.strip_prefix("ls -lA --time-style=+%s -- ") {
+                let target_tok = rest.split(" 2>/dev/null").next().unwrap_or(rest).trim();
+                let dir_path = resolve_under(&root, &unquote(target_tok));
+                match std::fs::read_dir(&dir_path) {
+                    Ok(rd) => {
+                        let mut lines = String::from("total 0\n");
+                        for entry in rd.flatten() {
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            let meta = entry.metadata();
+                            let (perm, size, mtime) = match meta {
+                                Ok(m) => {
+                                    let p = if m.is_dir() {
+                                        "drwxr-xr-x"
+                                    } else if m.file_type().is_symlink() {
+                                        "lrwxrwxrwx"
+                                    } else {
+                                        "-rw-r--r--"
+                                    };
+                                    let mt = m
+                                        .modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(1_700_000_000);
+                                    (p, m.len(), mt)
+                                }
+                                Err(_) => ("-rw-r--r--", 0, 1_700_000_000),
+                            };
+                            lines.push_str(&format!(
+                                "{perm} 1 tester tester {size} {mtime} {name}\n"
+                            ));
+                        }
+                        session.data(channel, lines.into_bytes())?;
+                        session.exit_status_request(channel, 0)?;
+                        session.eof(channel)?;
+                        session.close(channel)?;
+                    }
+                    Err(e) => {
+                        session.extended_data(
+                            channel,
+                            1,
+                            format!("ls: cannot access '{}': {e}\n", dir_path.display()).into_bytes(),
+                        )?;
+                        session.exit_status_request(channel, 2)?;
+                        session.eof(channel)?;
+                        session.close(channel)?;
+                    }
+                }
+                return Ok(());
+            }
         }
 
         // ── exec + base64 传输回退（仅 no_sftp 模式真正执行 base64）──────────────

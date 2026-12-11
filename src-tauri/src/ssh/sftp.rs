@@ -2175,6 +2175,654 @@ where
     Ok(total)
 }
 
+// ─── MCP 结构化远端文件工具核心（M3：read / edit / write / list_directory）───
+
+pub const MCP_READ_DEFAULT_MAX_BYTES: usize = 64 * 1024;
+pub const MCP_READ_HARD_MAX_BYTES: usize = 512 * 1024;
+pub const MCP_READ_MIN_MAX_BYTES: usize = 512;
+const MCP_READ_LARGE_THRESHOLD: u64 = 2 * 1024 * 1024;
+const MCP_READ_STREAM_SCAN_CAP: usize = 16 * 1024 * 1024;
+pub const MCP_EDIT_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const MCP_WRITE_MAX_BYTES: usize = 512 * 1024;
+pub const MCP_LIST_DEFAULT_LIMIT: usize = 200;
+pub const MCP_LIST_HARD_LIMIT: usize = 1000;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileReadResult {
+    pub path: String,
+    pub content: String,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub bytes_returned: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileEditResult {
+    pub path: String,
+    pub changed: bool,
+    pub replacements: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<i64>,
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileWriteResult {
+    pub path: String,
+    pub bytes: u64,
+    pub modified: i64,
+    pub atomic: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteListDirResult {
+    pub path: String,
+    pub entries: Vec<SftpItem>,
+    pub total_entries: usize,
+    pub truncated: bool,
+}
+
+fn contains_binary_nul(bytes: &[u8]) -> bool {
+    let check_len = bytes.len().min(8 * 1024);
+    bytes[..check_len].contains(&0)
+}
+
+async fn sftp_read_chunk_bounded(
+    file: &mut russh_sftp::client::fs::File,
+    buf: &mut [u8],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<usize, SshError> {
+    use tokio::io::AsyncReadExt;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(SshError::Cancelled),
+        res = tokio::time::timeout(
+            std::time::Duration::from_secs(READ_TIMEOUT_SECS),
+            file.read(buf),
+        ) => {
+            res.map_err(|_| SshError::Io("remote file read timed out (possible FIFO or special file)".into()))?
+               .map_err(|e| SshError::Sftp(e.to_string()))
+        }
+    }
+}
+
+/// 构造大文件（>2 MiB）行范围读取的 `LC_ALL=C awk` 命令：
+/// 脚本内部按字节计数，触达 `lim` 后裁剪并**主动 `exit 0`**，避免下游关闭管道引起 `SIGPIPE`
+/// 误报错，也防止超长单行打爆内存。
+fn build_awk_range_cmd(path: &str, start_line: u64, end_line: Option<u64>, limit: usize) -> String {
+    let e = end_line.unwrap_or(0);
+    format!(
+        "LC_ALL=C awk -v s={start_line} -v e={e} -v lim={limit} 'NR < s {{ next }} e > 0 && NR > e {{ exit 0 }} {{ line = $0 ORS; n = length(line); if (tot + n >= lim) {{ rem = lim - tot; if (rem > 0) printf \"%s\", substr(line, 1, rem); exit 0 }} printf \"%s\", line; tot += n }}' {}",
+        shell_escape(path)
+    )
+}
+
+fn compute_end_line(start_line: u64, content: &str) -> u64 {
+    if content.is_empty() {
+        return start_line.saturating_sub(1);
+    }
+    let newlines = content.bytes().filter(|&b| b == b'\n').count() as u64;
+    if content.ends_with('\n') {
+        start_line + newlines.saturating_sub(1)
+    } else {
+        start_line + newlines
+    }
+}
+
+fn find_match_line_numbers(content: &str, needle: &str, max_samples: usize) -> (usize, Vec<usize>) {
+    let mut total = 0usize;
+    let mut lines = Vec::new();
+    let mut line_no = 1usize;
+    let mut prev_pos = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(rel) = content[search_from..].find(needle) {
+        let abs = search_from + rel;
+        line_no += content[prev_pos..abs].bytes().filter(|&b| b == b'\n').count();
+        prev_pos = abs;
+        total += 1;
+        if lines.len() < max_samples {
+            lines.push(line_no);
+        }
+        // 不重叠推进（与 Rust `str::replace` 语义一致）
+        search_from = abs + needle.len();
+    }
+    (total, lines)
+}
+
+/// 解析 Unix 权限参数：同时接受整数（如 `420` / `0o644`）或八进制字符串（如 `"0644"` / `"644"`）。
+pub fn parse_remote_mode_value(val: &serde_json::Value) -> Result<u32, String> {
+    if let Some(n) = val.as_u64() {
+        if n > 0o7777 {
+            return Err(format!("invalid mode {n}: must be <= 0o7777 (4095)"));
+        }
+        return Ok(n as u32);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim().trim_start_matches("0o").trim_start_matches("0O");
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return Err(format!("invalid octal mode '{s}': expected e.g. '0644' or '0600'"));
+        }
+        let n = u32::from_str_radix(trimmed, 8)
+            .map_err(|_| format!("invalid octal mode '{s}'"))?;
+        if n > 0o7777 {
+            return Err(format!("invalid mode '{s}': must be <= 07777"));
+        }
+        return Ok(n);
+    }
+    Err("'mode' must be an octal string (e.g. '0644') or integer".into())
+}
+
+/// MCP `read_remote_file`：支持按行范围与字节上限安全读远端文本文件。
+pub async fn read_remote_file_mcp(
+    mgr: &SessionManager,
+    session_id: &str,
+    path: &str,
+    start_line: Option<u64>,
+    end_line: Option<u64>,
+    max_bytes: usize,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<RemoteFileReadResult, SshError> {
+    use russh_sftp::protocol::OpenFlags;
+
+    reject_nul(path, "path")?;
+    if path.trim().is_empty() {
+        return Err(SshError::Sftp("'path' must not be empty".into()));
+    }
+    if let Some(s) = start_line {
+        if s < 1 {
+            return Err(SshError::Sftp("'startLine' must be >= 1".into()));
+        }
+    }
+    let eff_start = start_line.unwrap_or(1);
+    if let Some(e) = end_line {
+        if e < eff_start {
+            return Err(SshError::Sftp(format!(
+                "'endLine' ({e}) must be >= 'startLine' ({eff_start})"
+            )));
+        }
+    }
+    let cap = max_bytes.clamp(MCP_READ_MIN_MAX_BYTES, MCP_READ_HARD_MAX_BYTES);
+
+    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
+    let attrs = sftp
+        .metadata(path)
+        .await
+        .map_err(|e| SshError::Sftp(format!("cannot stat '{path}': {e}")))?;
+    match classify_sftp_attrs(&attrs) {
+        SftpFileKind::Dir => {
+            return Err(SshError::Sftp(format!(
+                "remote path is a directory, not a file: '{path}' (use list_directory instead)"
+            )));
+        }
+        SftpFileKind::Other => {
+            return Err(SshError::Sftp(format!(
+                "remote path is a special file (FIFO/socket/device) and cannot be read safely: '{path}'"
+            )));
+        }
+        SftpFileKind::Regular | SftpFileKind::Symlink | SftpFileKind::Unknown => {}
+    }
+
+    let total_size = attrs.size;
+    let modified = attrs.mtime.map(|m| m as i64);
+    let mode = attrs.permissions.map(|p| format!("{:04o}", p & 0o7777));
+
+    // 路径 1：未指定行范围 → 直接 SFTP 读至 `cap + 1`（最快且 100% 兼容 SFTP-only）。
+    if start_line.is_none() && end_line.is_none() {
+        let mut f = sftp
+            .open_with_flags(path, OpenFlags::READ)
+            .await
+            .map_err(|e| SshError::Sftp(format!("cannot open '{path}': {e}")))?;
+        let mut collected = Vec::with_capacity(cap.min(64 * 1024));
+        let mut chunk = vec![0u8; 32 * 1024];
+        let mut truncated = false;
+        while collected.len() <= cap {
+            let need = (cap + 1 - collected.len()).min(chunk.len());
+            let n = sftp_read_chunk_bounded(&mut f, &mut chunk[..need], cancel).await?;
+            if n == 0 {
+                break;
+            }
+            collected.extend_from_slice(&chunk[..n]);
+        }
+        if contains_binary_nul(&collected) {
+            return Err(SshError::Sftp(format!(
+                "'{path}' appears to be a binary file (contains NUL bytes); cannot read as text"
+            )));
+        }
+        if collected.len() > cap {
+            truncated = true;
+            collected.truncate(cap);
+            let safe = crate::ssh::exec::utf8_safe_prefix_len(&collected);
+            collected.truncate(safe);
+        }
+        let content = String::from_utf8_lossy(&collected).into_owned();
+        let bytes_returned = content.len();
+        let end_l = compute_end_line(1, &content);
+        return Ok(RemoteFileReadResult {
+            path: path.to_string(),
+            content,
+            start_line: 1,
+            end_line: end_l,
+            bytes_returned,
+            truncated,
+            total_size,
+            modified,
+            mode,
+        });
+    }
+
+    // 路径 2：指定了行范围，且文件 > 2 MiB → 先 SFTP 采样前 8 KiB 判二进制，再优先有界 awk，
+    // 不可用时无缝回退 SFTP 流式行扫描（上限扫 16 MiB）。
+    if total_size.is_some_and(|sz| sz > MCP_READ_LARGE_THRESHOLD) {
+        let mut probe_f = sftp
+            .open_with_flags(path, OpenFlags::READ)
+            .await
+            .map_err(|e| SshError::Sftp(format!("cannot open '{path}': {e}")))?;
+        let mut head = vec![0u8; 8 * 1024];
+        let n = sftp_read_chunk_bounded(&mut probe_f, &mut head, cancel).await?;
+        if contains_binary_nul(&head[..n]) {
+            return Err(SshError::Sftp(format!(
+                "'{path}' appears to be a binary file (contains NUL bytes); cannot read as text"
+            )));
+        }
+        drop(probe_f);
+
+        let awk_cmd = build_awk_range_cmd(path, eff_start, end_line, cap + 1);
+        let exec_res = crate::ssh::exec::run_structured_on_manager(
+            mgr,
+            session_id,
+            &awk_cmd,
+            crate::ssh::exec::ExecOptions {
+                stdin: None,
+                timeout: Some(std::time::Duration::from_secs(READ_TIMEOUT_SECS)),
+                max_bytes: cap + 1024,
+                on_progress: None,
+            },
+            cancel,
+        )
+        .await;
+
+        if let Ok(r) = exec_res {
+            if r.status == crate::ssh::exec::ExecTermStatus::Completed && r.exit_code == Some(0) {
+                let mut bytes = r.stdout.into_bytes();
+                let mut truncated = r.stdout_truncated;
+                if bytes.len() > cap {
+                    truncated = true;
+                    bytes.truncate(cap);
+                    let safe = crate::ssh::exec::utf8_safe_prefix_len(&bytes);
+                    bytes.truncate(safe);
+                }
+                let content = String::from_utf8_lossy(&bytes).into_owned();
+                let bytes_returned = content.len();
+                let end_l = compute_end_line(eff_start, &content);
+                return Ok(RemoteFileReadResult {
+                    path: path.to_string(),
+                    content,
+                    start_line: eff_start,
+                    end_line: end_l,
+                    bytes_returned,
+                    truncated,
+                    total_size,
+                    modified,
+                    mode,
+                });
+            }
+        }
+    }
+
+    // 路径 3：<= 2 MiB（或 awk 不可用时的安全回退）→ SFTP 流式跳行读取（最多扫 16 MiB）。
+    let mut f = sftp
+        .open_with_flags(path, OpenFlags::READ)
+        .await
+        .map_err(|e| SshError::Sftp(format!("cannot open '{path}': {e}")))?;
+    let mut chunk = vec![0u8; 32 * 1024];
+    let mut collected = Vec::with_capacity(cap.min(64 * 1024));
+    let mut scanned = 0usize;
+    let mut cur_line = 1u64;
+    let mut truncated = false;
+    let mut checked_binary = false;
+
+    'outer: loop {
+        let n = sftp_read_chunk_bounded(&mut f, &mut chunk, cancel).await?;
+        if n == 0 {
+            break;
+        }
+        if !checked_binary {
+            checked_binary = true;
+            if contains_binary_nul(&chunk[..n]) {
+                return Err(SshError::Sftp(format!(
+                    "'{path}' appears to be a binary file (contains NUL bytes); cannot read as text"
+                )));
+            }
+        }
+
+        let mut i = 0usize;
+        while i < n {
+            if let Some(e) = end_line {
+                if cur_line > e {
+                    break 'outer;
+                }
+            }
+            let b = chunk[i];
+            if cur_line >= eff_start {
+                if collected.len() >= cap + 1 {
+                    truncated = true;
+                    break 'outer;
+                }
+                collected.push(b);
+            }
+            if b == b'\n' {
+                cur_line += 1;
+            }
+            i += 1;
+        }
+
+        scanned += n;
+        if scanned >= MCP_READ_STREAM_SCAN_CAP {
+            truncated = true;
+            break;
+        }
+    }
+
+    if collected.len() > cap {
+        truncated = true;
+        collected.truncate(cap);
+        let safe = crate::ssh::exec::utf8_safe_prefix_len(&collected);
+        collected.truncate(safe);
+    }
+
+    let content = String::from_utf8_lossy(&collected).into_owned();
+    let bytes_returned = content.len();
+    let end_l = compute_end_line(eff_start, &content);
+    Ok(RemoteFileReadResult {
+        path: path.to_string(),
+        content,
+        start_line: eff_start,
+        end_line: end_l,
+        bytes_returned,
+        truncated,
+        total_size,
+        modified,
+        mode,
+    })
+}
+
+/// MCP `edit_remote_file`：精确子串查找替换，强制严格 UTF-8、2 MiB 硬上限、软链保活与
+/// `(mtime, size)` 自动双字段乐观锁，底层复用 `sftp_write_file_strict`。
+#[allow(clippy::too_many_arguments)]
+pub async fn edit_remote_file_mcp(
+    mgr: &SessionManager,
+    session_id: &str,
+    path: &str,
+    old_text: &str,
+    new_text: &str,
+    expected_mtime: Option<i64>,
+    replace_all: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<RemoteFileEditResult, SshError> {
+    use russh_sftp::protocol::OpenFlags;
+
+    reject_nul(path, "path")?;
+    if path.trim().is_empty() || path.ends_with('/') {
+        return Err(SshError::Sftp(format!(
+            "path must be a file path, not a directory: '{path}'"
+        )));
+    }
+    if old_text.is_empty() {
+        return Err(SshError::Sftp("'oldText' must not be empty".into()));
+    }
+    if old_text == new_text {
+        return Ok(RemoteFileEditResult {
+            path: path.to_string(),
+            changed: false,
+            replacements: 0,
+            modified: None,
+            bytes: 0,
+            hint: Some("oldText and newText are identical; no write performed".into()),
+        });
+    }
+
+    let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
+    let sym_attrs = sftp
+        .symlink_metadata(path)
+        .await
+        .map_err(|e| SshError::Sftp(format!("cannot stat '{path}': {e}")))?;
+
+    let (real_path, attrs) = match classify_sftp_attrs(&sym_attrs) {
+        SftpFileKind::Dir => {
+            return Err(SshError::Sftp(format!("remote path is a directory: '{path}'")));
+        }
+        SftpFileKind::Other => {
+            return Err(SshError::Sftp(format!(
+                "remote path is a special file and cannot be edited: '{path}'"
+            )));
+        }
+        SftpFileKind::Symlink => {
+            let resolved = sftp
+                .canonicalize(path)
+                .await
+                .map_err(|e| SshError::Sftp(format!("cannot resolve symlink '{path}': {e}")))?;
+            let real_attrs = sftp.metadata(resolved.as_str()).await.map_err(|e| {
+                SshError::Sftp(format!("dangling or unreadable symlink target '{path}': {e}"))
+            })?;
+            if matches!(
+                classify_sftp_attrs(&real_attrs),
+                SftpFileKind::Dir | SftpFileKind::Other
+            ) {
+                return Err(SshError::Sftp(format!(
+                    "symlink target is not a regular file: '{path}'"
+                )));
+            }
+            (resolved, real_attrs)
+        }
+        SftpFileKind::Regular | SftpFileKind::Unknown => (path.to_string(), sym_attrs),
+    };
+
+    if let Some(sz) = attrs.size {
+        if sz > MCP_EDIT_MAX_FILE_BYTES as u64 {
+            return Err(SshError::Sftp(format!(
+                "file '{path}' is {sz} bytes, exceeding edit_remote_file limit of {MCP_EDIT_MAX_FILE_BYTES} bytes"
+            )));
+        }
+    }
+
+    let orig_mtime = attrs.mtime.map(|m| m as i64);
+    let orig_size = attrs.size;
+    if let Some(exp) = expected_mtime {
+        if orig_mtime != Some(exp) {
+            return Err(SshError::Conflict);
+        }
+    }
+
+    // 流式读取至多 `2 MiB + 1`，防 stat 省略 size 或文件并发增长致 OOM。
+    let mut f = sftp
+        .open_with_flags(real_path.as_str(), OpenFlags::READ)
+        .await
+        .map_err(|e| SshError::Sftp(format!("cannot open '{path}': {e}")))?;
+    let mut raw = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = sftp_read_chunk_bounded(&mut f, &mut chunk, cancel).await?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > MCP_EDIT_MAX_FILE_BYTES {
+            return Err(SshError::Sftp(format!(
+                "file '{path}' exceeds edit_remote_file limit of {MCP_EDIT_MAX_FILE_BYTES} bytes"
+            )));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    drop(f);
+    drop(sftp);
+
+    if raw.contains(&0) {
+        return Err(SshError::Sftp(format!(
+            "'{path}' appears to be a binary file (contains NUL bytes); cannot edit as text"
+        )));
+    }
+    // 强制严格 UTF-8（严禁 `from_utf8_lossy` 静默破坏 GBK/Latin-1 等非 UTF-8 文件）。
+    let text = std::str::from_utf8(&raw).map_err(|e| {
+        SshError::Sftp(format!(
+            "'{path}' is not valid UTF-8 ({e}); refusing to edit to avoid corrupting file encoding"
+        ))
+    })?;
+
+    let (count, sample_lines) = find_match_line_numbers(text, old_text, 5);
+    if count == 0 {
+        let crlf_hint = if text.contains("\r\n") && !old_text.contains("\r\n") && old_text.contains('\n') {
+            " (hint: remote file uses CRLF '\\r\\n' line endings while oldText uses LF '\\n')"
+        } else {
+            ""
+        };
+        return Err(SshError::Sftp(format!(
+            "oldText not found in '{path}'{crlf_hint}"
+        )));
+    }
+    if count > 1 && !replace_all {
+        let lines_str = sample_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SshError::Sftp(format!(
+            "oldText matched {count} times in '{path}' (first occurrences at lines: {lines_str}); provide more surrounding context or set replaceAll=true"
+        )));
+    }
+
+    let (updated, replacements) = if replace_all {
+        (text.replace(old_text, new_text), count)
+    } else {
+        (text.replacen(old_text, new_text, 1), 1)
+    };
+
+    // 复用 sftp_write_file_strict，传入自动捕获的 `(orig_mtime, orig_size)` 双字段乐观锁！
+    let new_mtime = sftp_write_file_strict(
+        mgr,
+        session_id,
+        path,
+        &updated,
+        orig_mtime,
+        orig_size,
+        None,
+    )
+    .await?;
+
+    Ok(RemoteFileEditResult {
+        path: path.to_string(),
+        changed: true,
+        replacements,
+        modified: Some(new_mtime),
+        bytes: updated.len() as u64,
+        hint: None,
+    })
+}
+
+/// MCP `write_remote_file`：受控文本写入（≤512 KiB），支持 `createParents`（跳过 `""`/`"/"`）、
+/// `expectedMtime` 与显式/继承权限，底层复用 `sftp_write_file_strict`。
+#[allow(clippy::too_many_arguments)]
+pub async fn write_remote_file_mcp(
+    mgr: &SessionManager,
+    session_id: &str,
+    path: &str,
+    content: &str,
+    expected_mtime: Option<i64>,
+    mode: Option<u32>,
+    create_parents: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<RemoteFileWriteResult, SshError> {
+    reject_nul(path, "path")?;
+    if path.trim().is_empty() || path.ends_with('/') {
+        return Err(SshError::Sftp(format!(
+            "path must be a file path, not a directory: '{path}'"
+        )));
+    }
+    if content.len() > MCP_WRITE_MAX_BYTES {
+        return Err(SshError::Sftp(format!(
+            "'content' is {} bytes, exceeding write_remote_file limit of {MCP_WRITE_MAX_BYTES} bytes",
+            content.len()
+        )));
+    }
+
+    if create_parents {
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            let parent_trimmed = parent.trim_end_matches('/');
+            if !parent_trimmed.is_empty() {
+                let cmd = format!("mkdir -p -- {}", shell_escape(parent_trimmed));
+                if let Err(e) =
+                    crate::ssh::exec::run_checked_on_manager(mgr, session_id, &cmd, Some(cancel))
+                        .await
+                {
+                    // 仅在 exec 被拒时尝试 SFTP 单级 mkdir 兜底
+                    if matches!(e, SshError::ChannelOpenFailed(_)) {
+                        let sftp = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await?;
+                        let _ = sftp.create_dir(parent_trimmed).await;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    let new_mtime = sftp_write_file_strict(
+        mgr,
+        session_id,
+        path,
+        content,
+        expected_mtime,
+        None,
+        mode,
+    )
+    .await?;
+
+    Ok(RemoteFileWriteResult {
+        path: path.to_string(),
+        bytes: content.len() as u64,
+        modified: new_mtime,
+        atomic: true,
+    })
+}
+
+/// MCP `list_directory`：复用 M1-A 已加固的 `list_directory` 并按 `limit`（默认 200，上限 1000）分页截断。
+pub async fn list_directory_mcp(
+    mgr: &SessionManager,
+    session_id: &str,
+    path: &str,
+    limit: usize,
+) -> Result<RemoteListDirResult, SshError> {
+    reject_nul(path, "path")?;
+    if path.trim().is_empty() {
+        return Err(SshError::Sftp("'path' must not be empty".into()));
+    }
+    let cap = limit.clamp(1, MCP_LIST_HARD_LIMIT);
+    let mut entries = list_directory(mgr, session_id, path).await?;
+    let total_entries = entries.len();
+    let truncated = total_entries > cap;
+    if truncated {
+        entries.truncate(cap);
+    }
+    Ok(RemoteListDirResult {
+        path: path.to_string(),
+        entries,
+        total_entries,
+        truncated,
+    })
+}
+
 // ─── 单元测试（纯函数 parse_ls_output）────────────────────────────────────────
 
 #[cfg(test)]
@@ -2280,6 +2928,29 @@ mod tests {
         assert_eq!(basename("/a/b/c.txt"), "c.txt");
         assert_eq!(basename("/a/b/"), "b");
         assert_eq!(basename("plain"), "plain");
+    }
+
+    #[test]
+    fn m3_helpers_parse_mode_locate_match_lines_and_build_safe_awk() {
+        assert_eq!(parse_remote_mode_value(&serde_json::json!("0644")).unwrap(), 0o644);
+        assert_eq!(parse_remote_mode_value(&serde_json::json!("600")).unwrap(), 0o600);
+        assert_eq!(parse_remote_mode_value(&serde_json::json!(0o755)).unwrap(), 0o755);
+        assert!(parse_remote_mode_value(&serde_json::json!("0888")).is_err());
+        assert!(parse_remote_mode_value(&serde_json::json!(99999)).is_err());
+
+        let doc = "alpha\nfoo\nbeta\nfoo\ngamma\nfoo\nfoo\nfoo\nfoo\n";
+        let (total, lines) = find_match_line_numbers(doc, "foo", 5);
+        assert_eq!(total, 6);
+        assert_eq!(lines, vec![2, 4, 6, 7, 8]);
+
+        assert_eq!(compute_end_line(1, "a\nb\n"), 2);
+        assert_eq!(compute_end_line(5, "a\nb"), 6);
+        assert_eq!(compute_end_line(1, ""), 0);
+
+        let cmd = build_awk_range_cmd("/tmp/it's.log", 10, Some(20), 65537);
+        assert!(cmd.starts_with("LC_ALL=C awk -v s=10 -v e=20 -v lim=65537 "));
+        assert!(cmd.contains("exit 0"));
+        assert!(cmd.contains("'/tmp/it'\\''s.log'"));
     }
 
     #[tokio::test]
