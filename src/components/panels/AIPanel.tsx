@@ -46,6 +46,7 @@ export interface AIPanelProps {
   onInsert?: (code: string) => void
   canInsert?: boolean
   onOpenSettings?: () => void
+  onOpenWorkspaceSettings?: () => void
   /** The active tab's current conversation (controlled by App). */
   conversation?: Conversation
   /** True while a send is streaming for the active conversation. */
@@ -500,7 +501,7 @@ interface MentionTable {
   kind: 'table' | 'view'
 }
 
-export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', conn, connId, engine, attachment, onClearAttachment, onInsert, canInsert, onOpenSettings, conversation, busy = false, skills = [], queued = [], onEditQueue, onSaveQueued, onSample, queuePaused, onRemoveQueued, onResumeQueue, history = [], onSend, onAbort, onNewConversation, onRestoreConversation, onDeleteConversation, fileActivity = [], toolCalls }: AIPanelProps) {
+export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', conn, connId, engine, attachment, onClearAttachment, onInsert, canInsert, onOpenSettings, onOpenWorkspaceSettings, conversation, busy = false, skills = [], queued = [], onEditQueue, onSaveQueued, onSample, queuePaused, onRemoveQueued, onResumeQueue, history = [], onSend, onAbort, onNewConversation, onRestoreConversation, onDeleteConversation, fileActivity = [], toolCalls }: AIPanelProps) {
   const workspace = useAgentWorkspace()
   const { t } = useTranslation()
   const { config: cfg, update: updateAgentConfig } = useAgentConfig()
@@ -789,11 +790,33 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
         </span>
       </div>
       {/* message area */}
-      {isTauri() && <button className="row gap6" onClick={() => onOpenSettings?.()} title={workspace || t('settings.workspacePlaceholder')}
-        style={{ padding: '8px 12px', textAlign: 'left', background: 'var(--surface-subtle)', border: 'none', borderBottom: '1px solid var(--border-hairline)', color: 'var(--text-tertiary)', fontSize: 11.5 }}>
-        <Icon name="folder" size={13} />
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('settings.workspaceTitle')}：{workspace || t('panels.workspaceNotSet')}</span>
-      </button>}
+      {isTauri() && !workspace && (
+        <button
+          type="button"
+          className="row gap6"
+          onClick={() => (onOpenWorkspaceSettings ?? onOpenSettings)?.()}
+          title={t('settings.workspacePlaceholder')}
+          style={{
+            width: '100%',
+            padding: '8px 12px',
+            textAlign: 'left',
+            background: 'var(--surface-subtle)',
+            border: 'none',
+            borderBottom: '1px solid var(--border-hairline)',
+            color: 'var(--text-tertiary)',
+            fontSize: 11.5,
+            cursor: 'pointer',
+          }}
+          onMouseEnter={e => (e.currentTarget.style.background = 'var(--surface-sunken)')}
+          onMouseLeave={e => (e.currentTarget.style.background = 'var(--surface-subtle)')}
+        >
+          <Icon name="folder" size={13} style={{ flex: 'none' }} />
+          <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {t('settings.workspaceTitle')}：{t('panels.workspaceNotSet')}
+          </span>
+          <Icon name="chevron-right" size={12} style={{ flex: 'none', color: 'var(--text-faint)' }} />
+        </button>
+      )}
       {fileActivity.length > 0 && <div aria-label={t('panels.fileActivity')} style={{ maxHeight: 140, overflowY: 'auto', padding: '8px 12px', borderBottom: '1px solid var(--border-hairline)' }}>
         {fileActivity.map(file => <div key={file.id} className="col gap4" style={{ padding: '4px 0', fontSize: 11.5 }}>
           <span style={{ color: file.status === 'succeeded' ? 'var(--signal-green)' : 'var(--text-secondary)' }}>{t(`panels.fileAction_${file.action}`)} · {t(`panels.fileStatus_${file.status}`)}</span>

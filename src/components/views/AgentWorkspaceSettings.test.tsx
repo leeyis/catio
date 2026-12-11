@@ -77,4 +77,18 @@ describe('Agent workspace settings', () => {
     expect((screen.getByText('保存目录') as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByText(/指定本机目录读写需要使用桌面版/)).toBeTruthy()
   })
+  it('strips Windows verbatim \\\\?\\ prefix when loading legacy saved paths or saving', async () => {
+    localStorage.setItem('catio-agent-workspace:__open', '\\\\?\\M:\\catio-workspace')
+    setAgentWorkspaceScope('__open', true)
+    const view = mount()
+    expect((screen.getByLabelText('本机工作目录') as HTMLInputElement).value).toBe('M:\\catio-workspace')
+    expect(localStorage.getItem('catio-agent-workspace:__open')).toBe('M:\\catio-workspace')
+
+    mocks.configure.mockResolvedValueOnce('\\\\?\\UNC\\fileserver\\share\\reports')
+    fireEvent.change(screen.getByLabelText('本机工作目录'), { target: { value: '\\\\fileserver\\share\\reports' } })
+    fireEvent.click(screen.getByText('保存目录'))
+    await waitFor(() => expect((screen.getByLabelText('本机工作目录') as HTMLInputElement).value).toBe('\\\\fileserver\\share\\reports'))
+    expect(localStorage.getItem('catio-agent-workspace:__open')).toBe('\\\\fileserver\\share\\reports')
+    view.unmount()
+  })
 })

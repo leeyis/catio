@@ -147,6 +147,33 @@ fn relative_path(value: &str) -> Result<&Path, String> {
 fn io_error(e: std::io::Error) -> String {
     format!("fileIo: {}", e.kind())
 }
+/// `std::fs::canonicalize` on Windows returns verbatim extended-length paths (`\\?\M:\...` or
+/// `\\?\UNC\server\share\...`). Keep the raw canonical path for OS directory opening, and strip
+/// only standard drive/UNC verbatim prefixes for user-facing display and persistence.
+fn strip_windows_verbatim(raw: &str) -> String {
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return raw.to_string();
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() > 4 && bytes[..4].eq_ignore_ascii_case(br"UNC\") {
+        return format!(r"\\{}", &rest[4..]);
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return rest.to_string();
+    }
+    raw.to_string()
+}
+fn join_display_path(root: &Path, relative: &Path) -> String {
+    let mut full = root.to_path_buf();
+    for component in relative.components() {
+        full.push(component);
+    }
+    full.to_string_lossy().into_owned()
+}
 fn version(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes)
         .as_ref()
@@ -202,17 +229,18 @@ impl LocalWorkspaces {
         if !Path::new(&path).is_absolute() {
             return Err("workspaceAbsolutePathRequired".into());
         }
-        let path = std::fs::canonicalize(path).map_err(|_| "workspaceUnavailable")?;
-        let dir = Dir::open_ambient_dir(&path, ambient_authority())
+        let canonical = std::fs::canonicalize(path).map_err(|_| "workspaceUnavailable")?;
+        let dir = Dir::open_ambient_dir(&canonical, ambient_authority())
             .map_err(|_| "workspaceUnavailable")?;
         dir.entries().map_err(|_| "workspaceNotReadable")?;
         let probe = temp_name();
         drop(new_temp(&dir, &probe).map_err(|_| "workspaceNotWritable")?);
         dir.remove_file(&probe)
             .map_err(|_| "workspaceNotWritable")?;
-        let display = path.to_str().ok_or("workspaceInvalidEncoding")?.to_string();
+        let display =
+            strip_windows_verbatim(canonical.to_str().ok_or("workspaceInvalidEncoding")?);
         let grant = Arc::new(Grant {
-            path,
+            path: PathBuf::from(&display),
             dir,
             active: Mutex::new(true),
             operations: self.operations.clone(),
@@ -252,7 +280,7 @@ impl FileSession {
             return Err("workspaceRevoked".into());
         }
         let path = relative_path(input.path())?;
-        let mut result = json!({"resolvedPath": self.grant.path.join(path).to_string_lossy()});
+        let mut result = json!({"resolvedPath": join_display_path(&self.grant.path, path)});
         if input.replaces() {
             let bytes = read_bounded(&self.grant.dir, path, WRITE_LIMIT)?;
             let text = String::from_utf8(bytes).map_err(|_| "textFilesOnly")?;
@@ -304,7 +332,7 @@ impl FileSession {
             return Err("fileOperationCancelled".into());
         }
         let path = relative_path(input.path())?;
-        let absolute = self.grant.path.join(path).to_string_lossy().into_owned();
+        let absolute = join_display_path(&self.grant.path, path);
         match &input {
             FileInput::Read(_) => {
                 let bytes = read_bounded(&self.grant.dir, path, READ_LIMIT)?;
@@ -603,5 +631,31 @@ mod tests {
             )
             .is_err());
         assert!(!outside.path().join("report.md").exists());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_cleans_drive_and_unc_prefixes_safely() {
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\M:\catio-workspace"),
+            r"M:\catio-workspace"
+        );
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\"), r"C:\");
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\UNC\fileserver\share\reports"),
+            r"\\fileserver\share\reports"
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\unc\fileserver\share"),
+            r"\\fileserver\share"
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\Volume{1234}\catio"),
+            r"\\?\Volume{1234}\catio"
+        );
+        assert_eq!(strip_windows_verbatim(r"\\?\中文"), r"\\?\中文");
+        assert_eq!(
+            strip_windows_verbatim("/Users/eason/workspace"),
+            "/Users/eason/workspace"
+        );
     }
 }

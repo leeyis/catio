@@ -2528,7 +2528,7 @@ export default function App() {
           {/* panel slot */}
           {panelOpen && (aiForm === 'side' || activePanel !== 'ai') && (
             <div className="fade-in" style={{ display: 'flex' }}>
-              {activePanel === 'ai' && <AIPanel contextKey={cur?.id} visible={panelOpen} onClose={() => setPanelOpen(false)} mode={aiMode} conn={curConn ?? undefined} connId={aiConnId} engine={curConn?.engine} attachment={aiAttachment} onClearAttachment={() => setAiAttachment(null)} onInsert={insertToTerminal} canInsert={canInsert} onOpenSettings={() => goSettings('ai')}
+              {activePanel === 'ai' && <AIPanel contextKey={cur?.id} visible={panelOpen} onClose={() => setPanelOpen(false)} mode={aiMode} conn={curConn ?? undefined} connId={aiConnId} engine={curConn?.engine} attachment={aiAttachment} onClearAttachment={() => setAiAttachment(null)} onInsert={insertToTerminal} canInsert={canInsert} onOpenSettings={() => goSettings('ai')} onOpenWorkspaceSettings={() => goSettings('ai:workspace')}
                 conversation={activeConversation} busy={activeConvBusy || activeTabBusy} history={agentHistory}
                 fileActivity={activeConversation ? agentFileActivity[activeConversation.id] : undefined}
                 toolCalls={activeConversation ? Object.values(toolCalls[activeConversation.id] ?? {}) : undefined}

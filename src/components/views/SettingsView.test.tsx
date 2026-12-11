@@ -343,4 +343,14 @@ describe('SettingsView Agent model', () => {
     expect(getAgentConfig()).toMatchObject({ provider: 'zhipu', model: '' })
     expect(screen.queryByRole('option', { name: 'stale-deepseek-model' })).toBeNull()
   })
+
+  it('opens the AI section and focuses the workspace input when navigated via ai:workspace', () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
+    render(
+      <LanguageProvider>
+        <SettingsView theme="dawn" onTheme={vi.fn()} onClose={vi.fn()} initialSection="ai:workspace" />
+      </LanguageProvider>,
+    )
+    expect(screen.getByLabelText('本机工作目录')).toHaveFocus()
+  })
 })

@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { chooseLocalWorkspace } from '../../services/localFiles'
 import { isTauri } from '../../services/transport'
 import { saveAgentWorkspace, useAgentWorkspace } from '../../state/agentWorkspace'
 import { Icon } from '../Icon'
 
-export function AgentWorkspaceSettings() {
+export function AgentWorkspaceSettings({ autoFocus = false }: { autoFocus?: boolean }) {
   const { t } = useTranslation()
   const path = useAgentWorkspace()
   const [draft, setDraft] = useState(path)
@@ -13,7 +13,14 @@ export function AgentWorkspaceSettings() {
   const [message, setMessage] = useState('')
   const [failed, setFailed] = useState(false)
   const desktop = isTauri()
+  const sectionRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
   useEffect(() => { setDraft(path) }, [path])
+  useEffect(() => {
+    if (!autoFocus) return
+    sectionRef.current?.scrollIntoView?.({ block: 'center' })
+    if (desktop) inputRef.current?.focus()
+  }, [autoFocus, desktop])
 
   function showError(error: unknown) {
     const code = String(error instanceof Error ? error.message : error).split(':')[0]
@@ -37,7 +44,7 @@ export function AgentWorkspaceSettings() {
     finally { setBusy(false) }
   }
   return (
-    <div className="col gap8" style={{ padding: '16px 0', borderBottom: '1px solid var(--border-hairline)' }}>
+    <div ref={sectionRef} className="col gap8" style={{ padding: '16px 0', borderBottom: '1px solid var(--border-hairline)' }}>
       <label htmlFor="agent-workspace-path" className="row gap8" style={{ fontWeight: 600 }}>
         <Icon name="folder" size={16} /> {t('settings.workspaceTitle')}
       </label>
@@ -45,7 +52,7 @@ export function AgentWorkspaceSettings() {
         {t(desktop ? 'settings.workspaceHint' : 'settings.workspaceDesktopOnly')}
       </span>
       <div className="row gap8" style={{ flexWrap: 'wrap' }}>
-        <input id="agent-workspace-path" value={draft} disabled={!desktop || busy}
+        <input ref={inputRef} id="agent-workspace-path" value={draft} disabled={!desktop || busy}
           placeholder={t('settings.workspacePlaceholder')}
           onChange={event => { setDraft(event.target.value); setMessage('') }}
           style={{ flex: '1 1 240px', minWidth: 0, height: 36, padding: '0 10px', borderRadius: 8, border: '1px solid var(--border-hairline)', background: 'var(--surface-sunken)', color: 'var(--text-primary)' }} />

@@ -1,5 +1,5 @@
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { LanguageProvider } from '../../state/LanguageContext'
 import type { AgentConfig } from '../../state/agentConfig'
 import type { Conversation } from '../../state/conversations'
@@ -38,6 +38,7 @@ vi.mock('../../services/db', () => ({
 
 import { AIPanel } from './AIPanel'
 import { getSchema, tableStructure } from '../../services/db'
+import { setAgentWorkspaceScope } from '../../state/agentWorkspace'
 
 // A connected DB tab — required for the SQL-mode @ feature.
 const dbConn: Connection = { id: 'd1', group: '', kind: 'db', name: 'prod-orders', sub: 'pg', icon: 'database', status: 'up', engine: 'postgres' }
@@ -51,6 +52,12 @@ function conv(messages: Conversation['messages'], id = 'c1'): Conversation {
 beforeEach(() => {
   mockConfig = baseConfig()
   mockUpdate.mockReset()
+})
+
+afterEach(() => {
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+  localStorage.clear()
+  setAgentWorkspaceScope('__open', true)
 })
 
 describe('AIPanel controlled conversation view', () => {
@@ -461,5 +468,32 @@ describe('AIPanel controlled conversation view', () => {
     expect(screen.getByText(/未配置模型/)).toBeTruthy()
     fireEvent.click(screen.getByText('去配置模型'))
     expect(onOpenSettings).toHaveBeenCalled()
+  })
+
+  it('shows a clickable workspace setup prompt only when workspace is unset on desktop', () => {
+    Object.assign(window, { __TAURI_INTERNALS__: {} })
+    localStorage.clear()
+    setAgentWorkspaceScope('__open', true)
+    const onOpenWorkspaceSettings = vi.fn()
+    const { rerender } = wrap(
+      <AIPanel onClose={() => {}} mode="shell" conn={hostConn} attachment={null} onClearAttachment={() => {}}
+        conversation={conv([])} onOpenWorkspaceSettings={onOpenWorkspaceSettings} />,
+    )
+
+    const promptBtn = screen.getByRole('button', { name: /本机工作目录：未设置 · 前往设置/ })
+    expect(promptBtn).toBeTruthy()
+    fireEvent.click(promptBtn)
+    expect(onOpenWorkspaceSettings).toHaveBeenCalledTimes(1)
+
+    // Once configured, the top workspace banner is no longer shown in the chat panel.
+    localStorage.setItem('catio-agent-workspace:__open', 'M:\\catio-workspace')
+    setAgentWorkspaceScope('__open', true)
+    rerender(
+      <LanguageProvider>
+        <AIPanel onClose={() => {}} mode="shell" conn={hostConn} attachment={null} onClearAttachment={() => {}}
+          conversation={conv([])} onOpenWorkspaceSettings={onOpenWorkspaceSettings} />
+      </LanguageProvider>,
+    )
+    expect(screen.queryByText(/本机工作目录/)).toBeNull()
   })
 })

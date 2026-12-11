@@ -769,7 +769,7 @@ function SearchSettings() {
   </div>} />
 }
 
-function AISettings() {
+function AISettings({ focusWorkspace = false }: { focusWorkspace?: boolean }) {
   const { t } = useTranslation()
   const { prefs, update } = usePrefs()
   const { config: agentConfig, update: updateAgentConfig } = useAgentConfig()
@@ -782,7 +782,7 @@ function AISettings() {
   return (
     <Block title={t('settings.aiSettingsTitle')} hint={t('settings.aiSettingsHint')}>
       <AgentConfigBlock />
-      <AgentWorkspaceSettings />
+      <AgentWorkspaceSettings autoFocus={focusWorkspace} />
       {isTauri() && <SearchSettings />}
       <SettingRow icon="terminal" title={t('settings.aiTermBuffer')} desc={t('settings.aiTermBufferDesc', { count: prefs.termBufferLines })}
         control={
@@ -1672,7 +1672,10 @@ export function SettingsView({ theme, onTheme, onClose, authEnabled, users, curr
   const { t } = useTranslation()
   const serverAuth = useServerAuth()
   // 'theme' is folded into 'appearance' — normalise any legacy section id.
-  const [nav, setNav] = React.useState(initialSection === 'theme' ? 'appearance' : (initialSection || 'appearance'))
+  // Optional ':workspace' suffix opens AI settings and scrolls directly to the local workspace block.
+  const [rawSection, sectionFocus] = (initialSection || 'appearance').split(':')
+  const [nav, setNav] = React.useState(rawSection === 'theme' ? 'appearance' : (rawSection || 'appearance'))
+  const [focusWorkspace, setFocusWorkspace] = React.useState(sectionFocus === 'workspace')
   // Server mode: connection-defaults stay admin-only, but MCP access is per-user — every logged-in
   // user gets their own token-bearing endpoint, so the `mcp` item is shown to all of them.
   const [experimentalVisible, setExperimentalVisible] = React.useState(false)
@@ -1698,7 +1701,7 @@ export function SettingsView({ theme, onTheme, onClose, authEnabled, users, curr
           {navItems.map(n => {
             const active = effectiveNav === n.id
             return (
-              <button key={n.id} onClick={() => setNav(n.id)}
+              <button key={n.id} onClick={() => { setFocusWorkspace(false); setNav(n.id) }}
                 style={{ display: 'flex', alignItems: 'center', gap: 11, padding: '10px 14px', borderRadius: 10, color: active ? 'var(--accent-primary)' : 'var(--text-secondary)', background: active ? 'var(--accent-soft)' : 'transparent', fontWeight: active ? 600 : 500, fontSize: 13.5 }}>
                 <Icon name={n.icon} size={16} style={{ color: active ? 'var(--accent-primary)' : 'var(--text-tertiary)' }} />
                 {t(n.labelKey)}
@@ -1713,7 +1716,7 @@ export function SettingsView({ theme, onTheme, onClose, authEnabled, users, curr
         <div style={{ padding: '24px 40px 40px', maxWidth: 760 }}>
           {effectiveNav === 'appearance' && <><ThemeSettings theme={theme} onTheme={onTheme} /><AppearanceSettings /></>}
           {effectiveNav === 'security' && <SecuritySettings authEnabled={authEnabled} users={users} currentUser={currentUser} ownerUser={ownerUser} onEnableAuth={onEnableAuth} onDisableAuth={onDisableAuth} onLock={onLock} onRemoveUser={onRemoveUser} />}
-          {effectiveNav === 'ai' && <AISettings />}
+          {effectiveNav === 'ai' && <AISettings focusWorkspace={focusWorkspace} />}
           {effectiveNav === 'connections' && <><ConnDefaults onImportSshConfig={onImportSshConfig} /><ConfigSyncBlock /></>}
           {effectiveNav === 'mcp' && <MCPSettings />}
           {effectiveNav === 'experimental' && <ExperimentalSettings />}

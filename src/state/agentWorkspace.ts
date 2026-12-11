@@ -5,9 +5,26 @@ import { isTauri } from '../services/transport'
 // Device-local and account-scoped; absent from configSync's allowlist.
 const key = (owner: string) => `catio-agent-workspace:${encodeURIComponent(owner)}`
 let scope: string | null = typeof localStorage !== 'undefined' && localStorage.getItem('catio-auth') === '1' ? null : '__open'
+export function normalizeWorkspaceDisplayPath(raw: string): string {
+  if (!raw.startsWith('\\\\?\\')) return raw
+  const rest = raw.slice(4)
+  if (rest.slice(0, 4).toUpperCase() === 'UNC\\' && rest.length > 4) {
+    return `\\\\${rest.slice(4)}`
+  }
+  if (/^[A-Za-z]:[\\/]/.test(rest)) return rest
+  return raw
+}
+
 function readPath(): string {
   if (!scope || typeof localStorage === 'undefined') return ''
-  try { return localStorage.getItem(key(scope)) ?? '' } catch { return '' }
+  try {
+    const stored = localStorage.getItem(key(scope)) ?? ''
+    const normalized = normalizeWorkspaceDisplayPath(stored)
+    if (normalized !== stored && normalized) {
+      try { localStorage.setItem(key(scope), normalized) } catch { /* ignore storage write errors on read */ }
+    }
+    return normalized
+  } catch { return '' }
 }
 let path = readPath()
 let activePath: string | null = null
@@ -41,7 +58,8 @@ export async function saveAgentWorkspace(value: string): Promise<void> {
   await serial(async () => {
     if (scope !== owner || epoch !== generation) throw new Error('workspaceLocked')
     const previous = path
-    const normalized = await configureLocalWorkspace(value.trim() || null)
+    const raw = await configureLocalWorkspace(value.trim() || null)
+    const normalized = raw ? normalizeWorkspaceDisplayPath(raw) : null
     if (scope !== owner || epoch !== generation) throw new Error('workspaceLocked')
     try {
       if (normalized) localStorage.setItem(key(owner), normalized)
@@ -64,7 +82,10 @@ export async function prepareAgentWorkspace(): Promise<string | null> {
   return serial(async () => {
     if (!owner || scope !== owner || epoch !== generation) throw new Error('workspaceLocked')
     if (!path) return null
-    if (activePath !== path) activePath = await configureLocalWorkspace(path)
+    if (activePath !== path) {
+      const raw = await configureLocalWorkspace(path)
+      activePath = raw ? normalizeWorkspaceDisplayPath(raw) : null
+    }
     if (scope !== owner || epoch !== generation) throw new Error('workspaceLocked')
     return activePath
   })
