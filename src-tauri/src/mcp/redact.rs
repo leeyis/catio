@@ -43,23 +43,28 @@ fn patterns() -> &'static RedactPatterns {
             .expect("auth header regex"),
         api_key_header: Regex::new(r"(?i)(X-Api-Key\s*:\s*)[^\s\x22'\r\n]+")
             .expect("api key header regex"),
-        // 环境变量赋值（覆盖 PASSWORD/PGPASSWORD/MYSQL_PWD/TOKEN/SECRET/API_KEY/ACCESS_KEY/PRIVATE_KEY/PASSPHRASE）
+        // 环境变量赋值（覆盖 PASSWORD/PGPASSWORD/MYSQL_PWD/TOKEN/SECRET/API_KEY/ACCESS_KEY/PRIVATE_KEY/PASSPHRASE），
+        // 引号同时允许匹配结尾 `$`，防止长输出在引号闭合前被截断导致密文漏网。
         env_assign: Regex::new(
-            r#"(?i)\b((?:[A-Z0-9_]*(?:PASSWORD|PASSWD|MYSQL_PWD|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|PASSPHRASE))\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;&|"'`]+)"#,
+            r#"(?i)\b((?:[A-Z0-9_]*(?:PASSWORD|PASSWD|MYSQL_PWD|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|PASSPHRASE))\s*=\s*)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s;&|"'`]+)"#,
         )
         .expect("env assign regex"),
-        curl_user: Regex::new(r#"(?i)((?:\s|^)(?:-u|--user)(?:\s+|=))(?:"[^"]*"|'[^']*'|[^\s]+)"#)
-            .expect("curl user regex"),
-        sshpass: Regex::new(r#"(?i)(sshpass\s+-p\s*)(?:"[^"]*"|'[^']*'|[^\s]+)"#)
-            .expect("sshpass regex"),
-        url_creds: Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)[^/\s]+(@)")
+        curl_user: Regex::new(
+            r#"(?i)((?:\s|^)(?:-u|--user)(?:\s+|=))(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s]+)"#,
+        )
+        .expect("curl user regex"),
+        sshpass: Regex::new(
+            r#"(?i)(sshpass\s+-p\s*)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s]+)"#,
+        )
+        .expect("sshpass regex"),
+        url_creds: Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:)[^/\s]+(@)")
             .expect("url creds regex"),
         query_secret: Regex::new(
             r"(?i)([?&](?:token|api_key|apikey|access_token|secret|password|passphrase)=)[^&#\s\x22']+",
         )
         .expect("query secret regex"),
         json_secret: Regex::new(
-            r#"(?i)("(?:password|passwd|secret|token|apiKey|api_key|accessToken|access_token|privateKey|private_key|passphrase)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")"#,
+            r#"(?i)("(?:password|passwd|secret|token|apiKey|api_key|accessToken|access_token|privateKey|private_key|passphrase)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)("|$)"#,
         )
         .expect("json secret regex"),
     })
@@ -140,7 +145,27 @@ pub fn sanitize_tool_args(tool: &str, args: &Value) -> Value {
             }
         }
     }
-    Value::Object(out)
+    let result = Value::Object(out);
+    cap_sanitized_args_value(result)
+}
+
+/// 整对象序列化大小封顶（≤ `MAX_LOG_OUTPUT_BYTES` = 8 KiB），防止如 50k 行 `insert_rows`
+/// 这类合法大数组参数一次冲毁 2 MiB 滚动审计日志。
+fn cap_sanitized_args_value(val: Value) -> Value {
+    let Ok(serialized) = serde_json::to_string(&val) else {
+        return val;
+    };
+    if serialized.len() <= MAX_LOG_OUTPUT_BYTES {
+        return val;
+    }
+    let original_bytes = serialized.len();
+    // 预留包装字段与 JSON 转义开销，保证最终 JSON 序列化总长 <= MAX_LOG_OUTPUT_BYTES。
+    let preview_cap = (MAX_LOG_OUTPUT_BYTES.saturating_sub(128)) / 2;
+    json!({
+        "_truncated": true,
+        "_originalBytes": original_bytes,
+        "preview": truncate_utf8(&serialized, preview_cap),
+    })
 }
 
 fn sanitize_generic_value(v: &Value) -> Value {
@@ -286,6 +311,7 @@ mod tests {
     #[test]
     fn redacts_common_secret_patterns_and_unclosed_pem() {
         let raw = "PGPASSWORD=supersecret psql postgres://admin:p@ssw0rd@db.internal/app?token=xyz123\n\
+                   redis-cli -u redis://:redisPass99@127.0.0.1:6379/0\n\
                    Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n\
                    X-Api-Key: sk-live-123456\n\
                    curl -u root:myPass https://example.com\n\
@@ -296,6 +322,7 @@ mod tests {
         for leak in [
             "supersecret",
             "p@ssw0rd",
+            "redisPass99",
             "xyz123",
             "eyJhbGciOiJIUzI1NiJ9",
             "sk-live-123456",
@@ -308,6 +335,30 @@ mod tests {
         }
         assert!(red.contains("[REDACTED PRIVATE KEY]"));
         assert!(red.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_truncated_unclosed_quoted_secrets_and_caps_huge_args() {
+        // 截断导致闭合引号缺失的环境变量/JSON 密钥也必须被脱敏。
+        assert!(!redact_text("API_KEY=\"truncatedSecretValue").contains("truncatedSecretValue"));
+        assert!(!redact_text("{\"token\":\"unclosedJsonSecret").contains("unclosedJsonSecret"));
+        assert!(!redact_text("sshpass -p 'unclosedSshPass").contains("unclosedSshPass"));
+
+        // 超大数组参数（如 5000 行 insert_rows）整对象封顶 ≤ 8 KiB，且先脱敏再截断。
+        let rows: Vec<Value> = (0..2000)
+            .map(|i| json!({ "id": i, "password": format!("row-secret-{i}"), "note": "x".repeat(20) }))
+            .collect();
+        let huge = json!({ "table": "users", "rows": rows });
+        let sanitized = sanitize_tool_args("insert_rows", &huge);
+        let serialized = serde_json::to_string(&sanitized).unwrap();
+        assert!(
+            serialized.len() <= MAX_LOG_OUTPUT_BYTES,
+            "sanitized huge args len={} must be <= {}",
+            serialized.len(),
+            MAX_LOG_OUTPUT_BYTES
+        );
+        assert!(!serialized.contains("row-secret-"));
+        assert_eq!(sanitized["_truncated"], true);
     }
 
     #[test]

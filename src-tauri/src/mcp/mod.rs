@@ -31,7 +31,7 @@ pub mod redact;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
@@ -152,13 +152,16 @@ struct ServerCtx<R: tauri::Runtime = tauri::Wry> {
     whitelist: Arc<StdMutex<Vec<WhitelistRule>>>,
     /// Shared with McpState; events are serialized only while at least one listener exists.
     live_log_subscribers: Arc<AtomicUsize>,
-    /// JSON-RPC request id → `explicit_cancelled` token (child of `server_shutdown`).
-    /// `notifications/cancelled` triggers this token and automatically cascades to `request_aborted`.
-    inflight: Arc<StdMutex<HashMap<String, Arc<CancellationToken>>>>,
+    /// JSON-RPC request id → active `explicit_cancelled` tokens (children of `server_shutdown`).
+    /// Stored as a `Vec` so concurrent calls reusing the same JSON-RPC `id` never overwrite and
+    /// orphan an earlier token; `notifications/cancelled` cancels every matching in-flight token.
+    inflight: Arc<StdMutex<HashMap<String, Vec<Arc<CancellationToken>>>>>,
     /// Root token cancelled on `mcp_stop`.
     server_shutdown: CancellationToken,
     /// Streamable HTTP SSE upgrade and heartbeat timings (production defaults; overridable in tests).
     stream_cfg: http::StreamConfig,
+    /// Rate-limit timestamp (epoch seconds) for pre-accept IP-denied audit logs.
+    last_ip_deny_log: Arc<AtomicI64>,
 }
 
 // AppHandle is cloneable without requiring the runtime itself to implement Clone.
@@ -174,6 +177,7 @@ impl<R: tauri::Runtime> Clone for ServerCtx<R> {
             inflight: self.inflight.clone(),
             server_shutdown: self.server_shutdown.clone(),
             stream_cfg: self.stream_cfg,
+            last_ip_deny_log: self.last_ip_deny_log.clone(),
         }
     }
 }
@@ -188,8 +192,35 @@ fn request_key(id: &Value) -> Option<String> {
 
 fn cancel_request<R: tauri::Runtime>(ctx: &ServerCtx<R>, id: &Value) {
     let Some(key) = request_key(id) else { return };
-    if let Some(tok) = ctx.inflight.lock().unwrap().get(&key) {
+    let tokens: Vec<Arc<CancellationToken>> = ctx
+        .inflight
+        .lock()
+        .unwrap()
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+    for tok in tokens {
         tok.cancel();
+    }
+}
+
+struct DesktopInflightGuard {
+    map: Arc<StdMutex<HashMap<String, Vec<Arc<CancellationToken>>>>>,
+    key: Option<String>,
+    token: Arc<CancellationToken>,
+}
+
+impl Drop for DesktopInflightGuard {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.key {
+            let mut inflight = self.map.lock().unwrap();
+            if let Some(list) = inflight.get_mut(key) {
+                list.retain(|current| !Arc::ptr_eq(current, &self.token));
+                if list.is_empty() {
+                    inflight.remove(key);
+                }
+            }
+        }
     }
 }
 
@@ -405,12 +436,38 @@ async fn serve<R: tauri::Runtime>(
             _ = shutdown.changed() => break,
             accept = listener.accept() => match accept {
                 Ok((mut stream, peer)) => {
+                    let client_ip = peer.ip().to_string();
+                    // Fail-closed IP gate BEFORE acquiring the concurrency semaphore or reading any
+                    // HTTP bytes, so non-whitelisted LAN hosts cannot exhaust MAX_CONCURRENT_CONNS
+                    // with slowloris connections or probe `/health` and `OPTIONS`.
+                    let ip_ok = {
+                        let rules = ctx.whitelist.lock().unwrap();
+                        ip_allowed(&client_ip, &rules)
+                    };
+                    if !ip_ok {
+                        drop(stream);
+                        let now = now_epoch();
+                        let prev = ctx.last_ip_deny_log.load(Ordering::Relaxed);
+                        if now > prev
+                            && ctx
+                                .last_ip_deny_log
+                                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                                .is_ok()
+                        {
+                            let c = ctx.clone();
+                            tokio::spawn(async move {
+                                let detail = json!({ "path": "<tcp>" });
+                                record_mcp_log(&c, "denied", &client_ip, &detail, detail.clone());
+                            });
+                        }
+                        continue;
+                    }
                     match sem.clone().try_acquire_owned() {
                         Ok(permit) => {
                             let c = ctx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                handle_conn(stream, c, peer.ip().to_string()).await;
+                                handle_conn(stream, c, client_ip).await;
                             });
                         }
                         Err(_) => {
@@ -476,6 +533,7 @@ async fn handle_conn<R: tauri::Runtime>(mut stream: TcpStream, ctx: ServerCtx<R>
     let mut content_length: Option<usize> = None;
     let mut framing_error = false;
     let mut origin: Option<String> = None;
+    let mut origin_duplicate = false;
     let mut accept: Option<String> = None;
     let mut chunked = false;
     let mut has_te = false;
@@ -487,16 +545,29 @@ async fn handle_conn<R: tauri::Runtime>(mut stream: TcpStream, ctx: ServerCtx<R>
                 if content_length.is_some() {
                     // 拒绝重复 Content-Length（防请求走私）
                     framing_error = true;
-                } else {
+                } else if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
                     match v.parse::<usize>() {
                         Ok(n) => content_length = Some(n),
                         Err(_) => framing_error = true,
                     }
+                } else {
+                    framing_error = true;
                 }
             } else if k.eq_ignore_ascii_case("origin") {
-                origin = Some(v.to_string());
+                if origin.is_some() {
+                    // 拒绝重复 Origin 头（防止前置合法 loopback Origin + 后置恶意 Origin 混淆）
+                    origin_duplicate = true;
+                } else {
+                    origin = Some(v.to_string());
+                }
             } else if k.eq_ignore_ascii_case("accept") {
-                accept = Some(v.to_string());
+                match accept.as_mut() {
+                    Some(existing) => {
+                        existing.push_str(", ");
+                        existing.push_str(v);
+                    }
+                    None => accept = Some(v.to_string()),
+                }
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
                 has_te = true;
                 if v.eq_ignore_ascii_case("chunked") {
@@ -512,12 +583,17 @@ async fn handle_conn<R: tauri::Runtime>(mut stream: TcpStream, ctx: ServerCtx<R>
         framing_error = true;
     }
 
-    let cors_origin = allowed_cors_origin(origin.as_deref());
+    let origin_ok = !origin_duplicate && http::origin_allowed(origin.as_deref());
+    let cors_origin = if origin_ok {
+        allowed_cors_origin(origin.as_deref())
+    } else {
+        None
+    };
 
     // 2. 先路由与鉴权，全部通过后才读取请求体（根治无认证 OOM DoS）。
     match (method.as_str(), path.as_str()) {
         ("OPTIONS", _) => {
-            if !http::origin_allowed(origin.as_deref()) {
+            if !origin_ok {
                 let _ = write_simple(&mut stream, 403, "Forbidden", "text/plain", "origin not allowed", None).await;
                 return;
             }
@@ -548,7 +624,7 @@ async fn handle_conn<R: tauri::Runtime>(mut stream: TcpStream, ctx: ServerCtx<R>
         }
     }
 
-    // 3. POST /mcp 鉴权链：IP 白名单 → 常量时间 Token → Origin → Accept → Framing 预检。
+    // 3. POST /mcp 鉴权链：二次 IP 白名单（应对运行期收紧）→ 常量时间 Token → Origin → Accept → Framing 预检。
     let ip_ok = {
         let rules = ctx.whitelist.lock().unwrap();
         ip_allowed(&client_ip, &rules)
@@ -570,7 +646,7 @@ async fn handle_conn<R: tauri::Runtime>(mut stream: TcpStream, ctx: ServerCtx<R>
         return;
     }
 
-    if !http::origin_allowed(origin.as_deref()) {
+    if !origin_ok {
         let detail = json!({ "path": "/mcp", "origin": origin.as_deref().unwrap_or("") });
         record_mcp_log(&ctx, "denied", &client_ip, &detail, detail.clone());
         let body = http::error_body(http::CODE_PARSE_ERROR, "origin not allowed").to_string();
@@ -1066,14 +1142,30 @@ async fn dispatch<R: tauri::Runtime>(
         }
         "tools/call" => {
             let id = id?;
+            if ctx.server_shutdown.is_cancelled() {
+                return Some(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": "MCP server is shutting down" }],
+                        "isError": true
+                    }
+                }));
+            }
             let inflight_key = request_key(&id);
             let explicit_handle = Arc::new(explicit_cancelled.clone());
             if let Some(key) = inflight_key.as_ref() {
                 ctx.inflight
                     .lock()
                     .unwrap()
-                    .insert(key.clone(), explicit_handle.clone());
+                    .entry(key.clone())
+                    .or_default()
+                    .push(explicit_handle.clone());
             }
+            let _inflight_guard = DesktopInflightGuard {
+                map: ctx.inflight.clone(),
+                key: inflight_key,
+                token: explicit_handle,
+            };
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let sanitized_args = redact::sanitize_tool_args(&name, &args);
@@ -1095,15 +1187,6 @@ async fn dispatch<R: tauri::Runtime>(
                 progress_detail,
             )
             .await;
-            if let Some(key) = inflight_key.as_ref() {
-                let mut inflight = ctx.inflight.lock().unwrap();
-                if inflight
-                    .get(key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &explicit_handle))
-                {
-                    inflight.remove(key);
-                }
-            }
             let (text, is_error) = match result {
                 Ok(t) => (t, false),
                 Err(t) => (t, true),
@@ -1242,7 +1325,17 @@ fn load_persisted_token() -> Option<String> {
     })
 }
 
-/// Restrict sensitive files (token & audit logs) to owner-only read/write on Unix.
+/// Restrict sensitive directories (logs/) to owner-only access (`0o700`) on Unix.
+fn ensure_private_dir(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Restrict sensitive files (token & audit logs) to owner-only read/write (`0o600`) on Unix.
 fn set_owner_only_perms(path: &std::path::Path) {
     #[cfg(unix)]
     {
@@ -1253,13 +1346,43 @@ fn set_owner_only_perms(path: &std::path::Path) {
     let _ = path;
 }
 
+/// Atomically create/overwrite a sensitive file with `0o600` initial mode on Unix so there is
+/// no `0o644 → chmod 0o600` visibility race window.
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    set_owner_only_perms(path);
+    f.write_all(data)
+}
+
+/// Open a sensitive log file for append with `0o600` initial mode on Unix.
+fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
+    set_owner_only_perms(path);
+    Ok(f)
+}
+
 /// Persist the token to disk (best-effort; failure is silent).
 fn save_token(token: &str) {
     let path = token_file();
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    if std::fs::write(&path, token).is_ok() {
-        set_owner_only_perms(&path);
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent);
     }
+    let _ = write_private_file(&path, token.as_bytes());
 }
 
 /// (year, month, day) from days since the Unix epoch (Howard Hinnant's algorithm).
@@ -1364,7 +1487,7 @@ fn record_mcp_log<R: tauri::Runtime>(
 fn log_event_at(now: i64, ts: &str, kind: &str, client_ip: &str, detail: &Value) {
     let date = fmt_date(now);
     let dir = log_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    ensure_private_dir(&dir);
     let file = dir.join(format!("mcp-{date}.log"));
     let line = format!(
         "{ts} [{kind}] ip={client_ip} {}\n",
@@ -1417,9 +1540,8 @@ fn append_capped(path: &std::path::Path, line: &[u8]) {
     let existing = std::fs::read(path).unwrap_or_default();
     if existing.len() + line.len() <= MAX_LOG_BYTES {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = open_private_append(path) {
             let _ = f.write_all(line);
-            set_owner_only_perms(path);
         }
         return;
     }
@@ -1437,9 +1559,7 @@ fn append_capped(path: &std::path::Path, line: &[u8]) {
     let mut out = Vec::with_capacity(existing.len() - start + line.len());
     out.extend_from_slice(&existing[start..]);
     out.extend_from_slice(line);
-    if std::fs::write(path, &out).is_ok() {
-        set_owner_only_perms(path);
-    }
+    let _ = write_private_file(path, &out);
 }
 
 fn prune_old(dir: &std::path::Path, now: i64) {
@@ -1528,6 +1648,7 @@ pub async fn mcp_start(app: AppHandle, state: State<'_, McpState>) -> Result<Mcp
         inflight: Arc::new(StdMutex::new(HashMap::new())),
         server_shutdown: server_shutdown.clone(),
         stream_cfg: http::StreamConfig::default(),
+        last_ip_deny_log: Arc::new(AtomicI64::new(0)),
     };
     let task = tokio::spawn(serve(listener, ctx, sh_rx));
 
@@ -1541,22 +1662,22 @@ pub async fn mcp_start(app: AppHandle, state: State<'_, McpState>) -> Result<Mcp
     Ok(McpInfo::running(addr, &token))
 }
 
-/// 停止服务。触发停机令牌与桌面 Attached 作业清理（有界 ≤500ms），再 **等 serve 任务真正结束**
-/// 才返回，使端口立即可重绑——「更新 Token」的 stop→start 依赖这一点（详见 [`RunningServer::task`]）。
+/// 停止服务。先取消根令牌并立刻关闭监听端口（让 `stop→start` 旋转 Token 时端口马上可重绑且
+/// 拒绝新连接），随后异步/有界清理桌面 Attached 作业（≤500ms）。
 #[tauri::command]
 pub async fn mcp_stop(app: AppHandle, state: State<'_, McpState>) -> Result<McpInfo, String> {
     // 先在锁内取出，再在锁外 await：StdMutex 的 guard 不可跨 await 持有。
     let running = state.running.lock().unwrap().take();
     if let Some(rs) = running {
         rs.server_shutdown.cancel();
+        let _ = rs.shutdown.send(true);
+        // accept() 正阻塞在 select! 上，收到信号即 break 并 drop listener，第一时间释放端口。
+        let _ = rs.task.await;
         if let Some(jobs) = app.try_state::<Arc<crate::ssh::jobs::McpJobManager>>() {
             jobs.cancel_owner_attached_jobs(&core::McpOwner::Desktop);
             jobs.wait_owner_attached_cleanup(&core::McpOwner::Desktop, Duration::from_millis(500))
                 .await;
         }
-        let _ = rs.shutdown.send(true);
-        // accept() 正阻塞在 select! 上，收到信号即 break 并 drop listener。
-        let _ = rs.task.await;
     }
     Ok(McpInfo::stopped())
 }
@@ -1662,6 +1783,7 @@ mod tests {
             inflight: Arc::new(StdMutex::new(HashMap::new())),
             server_shutdown: CancellationToken::new(),
             stream_cfg: http::StreamConfig::default(),
+            last_ip_deny_log: Arc::new(AtomicI64::new(0)),
         };
 
         // Repeat calls on the same desktop context, as an external deployment Agent does.
@@ -2203,5 +2325,27 @@ mod tests {
             !explicit_cancelled.is_cancelled(),
             "HTTP 真断连绝不能触发 explicit_cancelled（避免杀死已托管后台作业）"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_and_file_helpers_enforce_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("logs");
+        ensure_private_dir(&sub);
+        assert_eq!(std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let tok = sub.join("mcp_token");
+        write_private_file(&tok, b"0123456789abcdef0123456789abcdef").unwrap();
+        assert_eq!(std::fs::metadata(&tok).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let log = sub.join("mcp.log");
+        {
+            use std::io::Write;
+            let mut f = open_private_append(&log).unwrap();
+            f.write_all(b"line\n").unwrap();
+        }
+        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

@@ -1045,7 +1045,10 @@ export function McpLogPanel({ subscribe, showUser }: { subscribe: (cb: (e: McpLo
       else if (typeof obj.elapsedMs === 'number') parts.push(`${obj.elapsedMs}ms`)
       const streams: string[] = []
       if (typeof obj.stdout === 'string' && obj.stdout.length > 0) streams.push(obj.stdout)
-      if (typeof obj.stderr === 'string' && obj.stderr.length > 0) streams.push(`[stderr]\n${obj.stderr}`)
+      if (typeof obj.stderr === 'string' && obj.stderr.length > 0) {
+        const prefix = streams.length > 0 ? '\x1b[0m[stderr]\n' : '[stderr]\n'
+        streams.push(`${prefix}${obj.stderr}`)
+      }
       if (typeof obj.error === 'string' && obj.error.length > 0) streams.push(obj.error)
       if (typeof obj.hint === 'string' && obj.hint.length > 0) streams.push(obj.hint)
       return { summary: `[${parts.join(' · ')}]`, body: streams.join('\n') || raw }

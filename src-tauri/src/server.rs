@@ -120,13 +120,19 @@ pub struct AppState {
     /// existing `build_router`-based test — which never sets the env — is unaffected. Loopback is
     /// always allowed by `ip_allowed`.
     pub mcp_ip_allowlist: Arc<Vec<crate::netmatch::WhitelistRule>>,
-    /// When true (`CATIO_TRUST_PROXY` truthy), the `/mcp` IP gate trusts the leftmost
-    /// `X-Forwarded-For` entry as the client IP (reverse-proxy deployments); otherwise it uses the
-    /// raw peer IP from `ConnectInfo`.
+    /// When true (`CATIO_TRUST_PROXY` truthy), the `/mcp` IP gate trusts the rightmost
+    /// `X-Forwarded-For` entry when the direct peer is a trusted loopback/private proxy
+    /// (reverse-proxy deployments); otherwise it uses the raw peer IP from `ConnectInfo`.
     pub mcp_trust_proxy: bool,
+    /// Per-user root cancellation token for server-mode MCP. Every authenticated `/mcp` request
+    /// derives its cancellation hierarchy from this token right after initial token validation, so
+    /// token revocation / regeneration / user deletion cancels even body-reading requests,
+    /// `"id": null` calls, and concurrent duplicate-id calls immediately.
+    pub mcp_user_tokens: Arc<std::sync::Mutex<HashMap<i64, tokio_util::sync::CancellationToken>>>,
     /// Server-mode MCP in-flight `tools/call` explicit cancellation tokens, scoped by `(user_id, request_key)`
-    /// so `notifications/cancelled` / token revocation only cancels the calling user's own requests.
-    pub mcp_inflight: Arc<std::sync::Mutex<HashMap<(i64, String), Arc<tokio_util::sync::CancellationToken>>>>,
+    /// so `notifications/cancelled` only cancels the calling user's own matching requests without
+    /// overwriting concurrent calls sharing an id.
+    pub mcp_inflight: Arc<std::sync::Mutex<HashMap<(i64, String), Vec<Arc<tokio_util::sync::CancellationToken>>>>>,
     /// Shared MCP SSH async job manager (Attached + Detached).
     pub jobs: Arc<crate::ssh::jobs::McpJobManager>,
     /// Streamable HTTP SSE upgrade/heartbeat timings (defaults to 2s/15s; overridable in tests).
@@ -203,6 +209,7 @@ impl AppState {
             mcp_trust_proxy: std::env::var("CATIO_TRUST_PROXY")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+            mcp_user_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mcp_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             jobs,
             mcp_stream_cfg: crate::mcp::http::StreamConfig::default(),
@@ -516,15 +523,19 @@ fn user_create(st: &AppState, args: &Value, actor: &User) -> Response {
     json_or_err(st.auth.create_user(username, password, is_admin))
 }
 
-/// Synchronously cancel all in-flight MCP requests and attached SSH jobs owned by `user_id`.
+/// Synchronously cancel all in-flight MCP requests (including those still reading request bodies,
+/// using `"id": null`, or sharing duplicate ids) and attached SSH jobs owned by `user_id`.
 /// Non-blocking so it can be called directly inside synchronous admin/token handlers.
 fn revoke_user_mcp(st: &AppState, user_id: i64) {
+    if let Some(root) = st.mcp_user_tokens.lock().unwrap().remove(&user_id) {
+        root.cancel();
+    }
     let tokens: Vec<Arc<tokio_util::sync::CancellationToken>> = {
         let inflight = st.mcp_inflight.lock().unwrap();
         inflight
             .iter()
             .filter(|((uid, _), _)| *uid == user_id)
-            .map(|(_, tok)| tok.clone())
+            .flat_map(|(_, list)| list.iter().cloned())
             .collect()
     };
     for tok in tokens {

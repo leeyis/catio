@@ -1019,3 +1019,145 @@ async fn m4_detached_job_survives_ssh_disconnect_and_resumes_on_new_session() {
     assert_eq!(canceled["status"], "cancelled");
     assert_eq!(canceled["killedConfirmed"], true);
 }
+
+#[tokio::test]
+async fn token_revocation_aborts_slow_body_read_null_id_and_rejects_malformed_headers() {
+    let (base, _addr) = start().await;
+    let admin = jar();
+    invoke(&admin, &base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
+    let (_, tok_body) = invoke(&admin, &base, "mcp_token_get", json!({})).await;
+    let token = tok_body["token"].as_str().unwrap().to_string();
+
+    // 1) 重复 Origin 头（首条合法 + 次条恶意）必须 403；前导 '+' 的 Content-Length 必须 400。
+    let host_port = base.strip_prefix("http://").unwrap();
+    {
+        let mut s = TcpStream::connect(host_port).await.unwrap();
+        let req = format!(
+            "POST /mcp?token={token} HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Origin: http://localhost:5173\r\n\
+             Origin: http://evil.example.com\r\n\
+             Accept: application/json\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 403"), "duplicate Origin must 403:\n{text}");
+    }
+    {
+        let mut s = TcpStream::connect(host_port).await.unwrap();
+        let req = format!(
+            "POST /mcp?token={token} HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Accept: application/json\r\n\
+             Content-Length: +2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 400"),
+            "signed Content-Length '+2' must 400:\n{text}"
+        );
+    }
+
+    // 2) 30s 读体窗口 TOCTOU 防护：发送完整请求头 + 半截请求体，等待服务端进入 to_bytes 后吊销 Token，
+    //    服务端必须立即中止读体返回 401（绝不等到读完体后再执行命令）。
+    let mut slow_sock = TcpStream::connect(host_port).await.unwrap();
+    let payload = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let half = &payload[..10];
+    let slow_head = format!(
+        "POST /mcp?token={token} HTTP/1.1\r\n\
+         Host: {host_port}\r\n\
+         Content-Type: application/json\r\n\
+         Accept: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{half}",
+        payload.len()
+    );
+    slow_sock.write_all(slow_head.as_bytes()).await.unwrap();
+    slow_sock.flush().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let (st_off, _) = invoke(&admin, &base, "mcp_token_set_enabled", json!({ "enabled": false })).await;
+    assert_eq!(st_off, 200);
+
+    let mut slow_resp = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        slow_sock.read_to_end(&mut slow_resp),
+    )
+    .await
+    .expect("revoking token must immediately abort slow body read instead of waiting 30s")
+    .unwrap();
+    let slow_text = String::from_utf8_lossy(&slow_resp);
+    assert!(
+        slow_text.starts_with("HTTP/1.1 401"),
+        "revoked slow body read must return 401:\n{slow_text}"
+    );
+
+    // 3) `"id": null` 的长耗时 tools/call 同样被用户根令牌覆盖，轮换 Token 时立即取消。
+    let (st_on, _) = invoke(&admin, &base, "mcp_token_set_enabled", json!({ "enabled": true })).await;
+    assert_eq!(st_on, 200);
+    let ssh_addr = test_server::start().await;
+    let (st_ssh, _) = invoke(
+        &admin,
+        &base,
+        "ssh_connect",
+        json!({
+            "name": "null-id-box",
+            "args": {
+                "host": ssh_addr.ip().to_string(),
+                "port": ssh_addr.port(),
+                "user": test_server::TEST_USER,
+                "auth": { "method": "password" },
+                "secret": test_server::TEST_PW
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_ssh, 200);
+
+    let base_clone = base.clone();
+    let token_clone = token.clone();
+    let null_id_call = tokio::spawn(async move {
+        post_mcp(
+            &base_clone,
+            &token_clone,
+            json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "method": "tools/call",
+                "params": {
+                    "name": "execute_command",
+                    "arguments": {
+                        "connectionName": "null-id-box",
+                        "cmdString": "catio-test-stream",
+                        "waitMs": 20000
+                    }
+                }
+            }),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let (st_rot, _) = invoke(&admin, &base, "mcp_token_regenerate", json!({})).await;
+    assert_eq!(st_rot, 200);
+
+    let (status, resp) = tokio::time::timeout(std::time::Duration::from_secs(5), null_id_call)
+        .await
+        .expect("token regeneration must cancel even id:null in-flight tools/call")
+        .unwrap();
+    assert_eq!(status, 200);
+    let inner: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+        .unwrap_or(Value::Null);
+    assert!(
+        inner["status"] == "cancelled" || resp["result"]["isError"] == true,
+        "id:null call must be cancelled upon token revocation, got: {resp}"
+    );
+}

@@ -296,7 +296,10 @@ pub fn origin_allowed(origin: Option<&str>) -> bool {
             let Some(port) = tail.strip_prefix(':') else {
                 return false;
             };
-            if port.is_empty() || port.parse::<u16>().is_err() {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
                 return false;
             }
         }
@@ -304,7 +307,10 @@ pub fn origin_allowed(origin: Option<&str>) -> bool {
     }
 
     let host = if let Some((h, port)) = rest.rsplit_once(':') {
-        if port.is_empty() || port.parse::<u16>().is_err() {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
             return false;
         }
         h
@@ -401,7 +407,9 @@ mod tests {
         assert!(!origin_allowed(Some("http://127.0.0.1@evil.com")));
         assert!(!origin_allowed(Some("http://127.0.0.1/path")));
         assert!(!origin_allowed(Some("http://127.0.0.1:99999")));
+        assert!(!origin_allowed(Some("http://127.0.0.1:+8765")));
         assert!(!origin_allowed(Some("http://[::1]:99999")));
+        assert!(!origin_allowed(Some("http://[::1]:+8765")));
         assert!(!origin_allowed(Some("http://[::1]:")));
         assert!(!origin_allowed(Some("http://::1:8765")));
         assert!(!origin_allowed(Some("http://127.0.0.1:8765 extra")));

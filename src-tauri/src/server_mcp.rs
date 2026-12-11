@@ -257,9 +257,14 @@ fn emit_mcp_log(st: &AppState, user_id: i64, username: &str, kind: &str, ip: &st
 // ---- IP allowlist gate (network-layer, additive to the token) ----
 
 /// Resolve the client IP for the `/mcp` routes (gate + log `ip` field).
-/// When `CATIO_TRUST_PROXY=1`, trusts the RIGHTMOST non-empty `X-Forwarded-For` entry (the hop
-/// appended by our trusted reverse proxy, stopping leftmost client spoofing), and when
-/// `ConnectInfo` is available only honours XFF if the direct peer is loopback/private.
+/// When `CATIO_TRUST_PROXY=1`, trusts the RIGHTMOST non-empty `X-Forwarded-For` entry across ALL
+/// `X-Forwarded-For` header lines (the hop appended by our trusted reverse proxy, stopping leftmost
+/// and multi-header client spoofing), and when `ConnectInfo` is available only honours XFF if the
+/// direct peer is loopback/private.
+///
+/// Fail-closed rule: if XFF is trusted and the request carries ANY `X-Forwarded-For` header that
+/// contains non-ASCII bytes or no non-empty hop value, returns `None` rather than falling back to
+/// the trusted proxy's own loopback/private `peer` address.
 fn client_ip(st: &AppState, peer: Option<&ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> Option<String> {
     let can_trust_xff = st.mcp_trust_proxy
         && match peer {
@@ -267,19 +272,58 @@ fn client_ip(st: &AppState, peer: Option<&ConnectInfo<SocketAddr>>, headers: &He
             None => true,
         };
     if can_trust_xff {
-        if let Some(rightmost) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|xff| {
-                xff.rsplit(',')
-                    .map(str::trim)
-                    .find(|s| !s.is_empty())
-            })
-        {
-            return Some(rightmost.to_string());
+        let mut saw_xff = false;
+        let mut rightmost: Option<String> = None;
+        for val in headers.get_all("x-forwarded-for") {
+            saw_xff = true;
+            let Ok(xff) = val.to_str() else {
+                // Non-ASCII obs-text in XFF: fail closed instead of falling back to peer!
+                return None;
+            };
+            for part in xff.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                rightmost = Some(part.to_string());
+            }
+        }
+        if saw_xff {
+            return rightmost;
         }
     }
     peer.map(|ci| ci.0.ip().to_string())
+}
+
+/// Extract a header that must appear at most once and contain valid ASCII/UTF-8 text.
+/// Returns `Err` on duplicate headers or non-ASCII bytes so security gates fail closed.
+fn single_ascii_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, &'static str> {
+    let mut found: Option<&'a str> = None;
+    for val in headers.get_all(name) {
+        if found.is_some() {
+            return Err("duplicate header");
+        }
+        let s = val.to_str().map_err(|_| "non-ascii header")?;
+        found = Some(s);
+    }
+    Ok(found)
+}
+
+/// Extract all occurrences of a combinable header (e.g. `Accept`), failing on non-ASCII bytes.
+fn joined_ascii_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, &'static str> {
+    let mut parts: Vec<&str> = Vec::new();
+    for val in headers.get_all(name) {
+        parts.push(val.to_str().map_err(|_| "non-ascii header")?);
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join(", ")))
+    }
+}
+
+/// Obtain (or lazily create) the current root cancellation token for `user_id`.
+fn user_mcp_root_token(st: &AppState, user_id: i64) -> CancellationToken {
+    let mut map = st.mcp_user_tokens.lock().unwrap();
+    map.entry(user_id)
+        .or_insert_with(CancellationToken::new)
+        .clone()
 }
 
 /// IP allowlist gate. EMPTY allowlist ⇒ disabled (token stays the sole gate, always true). Else the
@@ -317,6 +361,7 @@ pub async fn mcp_streamable_handler(
         Ok(Some((uid, true, name))) => (uid, name),
         _ => return (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
     };
+    let user_root = user_mcp_root_token(&st, user_id);
 
     let cip = client_ip(&st, connect_info.as_ref(), &headers);
     if !ip_gate_ok(&st, cip.as_deref()) {
@@ -325,18 +370,41 @@ pub async fn mcp_streamable_handler(
     }
     let ip = cip.unwrap_or_default();
 
-    let hdr = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    // Origin 校验（spec MUST）。server 模式虽多绑在 LAN/反代后，同一条规则仍要执行：
-    // 浏览器里的第三方页面不得借用户的 cookie-less token 端点驱动其资源。
-    if !crate::mcp::http::origin_allowed(hdr("origin")) {
-        emit_mcp_log(&st, user_id, &username, "denied", &ip, json!({ "path": "/mcp", "origin": hdr("origin").unwrap_or("") }));
+    // Origin 校验（spec MUST，fail-closed）：非 ASCII 或重复 Origin 一律拒绝。
+    let origin = match single_ascii_header(&headers, "origin") {
+        Ok(o) => o,
+        Err(_) => {
+            emit_mcp_log(&st, user_id, &username, "denied", &ip, json!({ "path": "/mcp", "origin": "<invalid>" }));
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(crate::mcp::http::error_body(crate::mcp::http::CODE_PARSE_ERROR, "origin not allowed")),
+            )
+                .into_response();
+        }
+    };
+    if !crate::mcp::http::origin_allowed(origin) {
+        emit_mcp_log(&st, user_id, &username, "denied", &ip, json!({ "path": "/mcp", "origin": origin.unwrap_or("") }));
         return (
             StatusCode::FORBIDDEN,
             axum::Json(crate::mcp::http::error_body(crate::mcp::http::CODE_PARSE_ERROR, "origin not allowed")),
         )
             .into_response();
     }
-    if !crate::mcp::http::accepts_json(hdr("accept")) {
+
+    let accept = match joined_ascii_header(&headers, "accept") {
+        Ok(a) => a,
+        Err(_) => {
+            return (
+                StatusCode::NOT_ACCEPTABLE,
+                axum::Json(crate::mcp::http::error_body(
+                    crate::mcp::http::CODE_PARSE_ERROR,
+                    "client must accept application/json",
+                )),
+            )
+                .into_response();
+        }
+    };
+    if !crate::mcp::http::accepts_json(accept.as_deref()) {
         return (
             StatusCode::NOT_ACCEPTABLE,
             axum::Json(crate::mcp::http::error_body(
@@ -347,12 +415,10 @@ pub async fn mcp_streamable_handler(
             .into_response();
     }
 
-    if let Some(cl_raw) = hdr("content-length") {
-        match cl_raw.trim().parse::<usize>() {
-            Ok(cl) if cl > MCP_MAX_BODY_BYTES => {
-                return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
-            }
-            Err(_) => {
+    match single_ascii_header(&headers, "content-length") {
+        Ok(Some(cl_raw)) => {
+            let trimmed = cl_raw.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
                 return (
                     StatusCode::BAD_REQUEST,
                     axum::Json(crate::mcp::http::error_body(
@@ -362,35 +428,73 @@ pub async fn mcp_streamable_handler(
                 )
                     .into_response();
             }
-            Ok(_) => {}
-        }
-    }
-
-    let body_bytes = match tokio::time::timeout(
-        MCP_BODY_READ_TIMEOUT,
-        axum::body::to_bytes(body, MCP_MAX_BODY_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => {
-            let msg = e.to_string();
-            if msg.to_ascii_lowercase().contains("length limit") {
-                return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
+            match trimmed.parse::<usize>() {
+                Ok(cl) if cl > MCP_MAX_BODY_BYTES => {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(crate::mcp::http::error_body(
+                            crate::mcp::http::CODE_PARSE_ERROR,
+                            "invalid content-length",
+                        )),
+                    )
+                        .into_response();
+                }
+                Ok(_) => {}
             }
+        }
+        Ok(None) => {}
+        Err(_) => {
             return (
                 StatusCode::BAD_REQUEST,
                 axum::Json(crate::mcp::http::error_body(
                     crate::mcp::http::CODE_PARSE_ERROR,
-                    &format!("failed to read request body: {msg}"),
+                    "invalid content-length",
                 )),
             )
                 .into_response();
         }
-        Err(_) => {
-            return (StatusCode::REQUEST_TIMEOUT, "body read timed out").into_response();
+    }
+
+    // 有界读体期间同步监听用户根取消令牌，关闭 30s 读体窗口内 Token 吊销的 TOCTOU 漏洞。
+    let body_bytes = tokio::select! {
+        biased;
+        _ = user_root.cancelled() => {
+            return (StatusCode::UNAUTHORIZED, "token revoked").into_response();
+        }
+        res = tokio::time::timeout(
+            MCP_BODY_READ_TIMEOUT,
+            axum::body::to_bytes(body, MCP_MAX_BODY_BYTES),
+        ) => match res {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                if msg.to_ascii_lowercase().contains("length limit") {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
+                }
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(crate::mcp::http::error_body(
+                        crate::mcp::http::CODE_PARSE_ERROR,
+                        &format!("failed to read request body: {msg}"),
+                    )),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (StatusCode::REQUEST_TIMEOUT, "body read timed out").into_response();
+            }
         }
     };
+
+    // 读体完成后二次复验 Token 状态与用户根令牌，彻底杜绝「首轮通过后、分发前被吊销」竞态。
+    if user_root.is_cancelled()
+        || !matches!(st.auth.mcp_token_resolve(&q.token), Ok(Some((uid, true, _))) if uid == user_id)
+    {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
 
     let req: Value = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
@@ -407,7 +511,7 @@ pub async fn mcp_streamable_handler(
     };
 
     if mcp_http::is_tools_call(&req) {
-        return handle_tools_call(st, user_id, username, ip, hdr("accept"), req).await;
+        return handle_tools_call(st, user_id, username, ip, accept.as_deref(), user_root, req).await;
     }
 
     match dispatch_non_tool(&st, user_id, &username, &ip, &req).await {
@@ -435,13 +539,20 @@ fn request_key(id: &Value) -> Option<String> {
 
 fn cancel_request(st: &AppState, user_id: i64, id: &Value) {
     let Some(key) = request_key(id) else { return };
-    if let Some(tok) = st.mcp_inflight.lock().unwrap().get(&(user_id, key)) {
+    let tokens: Vec<Arc<CancellationToken>> = st
+        .mcp_inflight
+        .lock()
+        .unwrap()
+        .get(&(user_id, key))
+        .cloned()
+        .unwrap_or_default();
+    for tok in tokens {
         tok.cancel();
     }
 }
 
 struct InflightGuard {
-    map: Arc<Mutex<HashMap<(i64, String), Arc<CancellationToken>>>>,
+    map: Arc<Mutex<HashMap<(i64, String), Vec<Arc<CancellationToken>>>>>,
     key: Option<(i64, String)>,
     explicit_cancelled: Arc<CancellationToken>,
 }
@@ -450,11 +561,11 @@ impl Drop for InflightGuard {
     fn drop(&mut self) {
         if let Some(ref key) = self.key {
             let mut inflight = self.map.lock().unwrap();
-            if inflight
-                .get(key)
-                .is_some_and(|current| Arc::ptr_eq(current, &self.explicit_cancelled))
-            {
-                inflight.remove(key);
+            if let Some(list) = inflight.get_mut(key) {
+                list.retain(|current| !Arc::ptr_eq(current, &self.explicit_cancelled));
+                if list.is_empty() {
+                    inflight.remove(key);
+                }
             }
         }
     }
@@ -484,6 +595,7 @@ async fn handle_tools_call(
     username: String,
     ip: String,
     accept: Option<&str>,
+    user_root: CancellationToken,
     req: Value,
 ) -> Response {
     let Some(id) = req.get("id").cloned() else {
@@ -496,16 +608,19 @@ async fn handle_tools_call(
     let can_sse = mcp_http::accepts_sse(accept);
     let cfg = st.mcp_stream_cfg;
 
-    // 正交双取消令牌：explicit_cancelled 归 inflight 表（notifications/cancelled / 吊销触发），
-    // request_aborted 派生自它（HTTP/SSE 断连仅触发 request_aborted，绝不杀已注册后台作业）。
-    let explicit_cancelled = Arc::new(CancellationToken::new());
+    // 正交双取消令牌：explicit_cancelled 派生自 user_root（token 吊销/用户删除时无条件级联，
+    // 即使 `"id": null` 也逃不掉），并登记进 inflight 列表（供 notifications/cancelled 定点取消）；
+    // request_aborted 派生自 explicit_cancelled（HTTP/SSE 断连仅触发 request_aborted，绝不杀已注册后台作业）。
+    let explicit_cancelled = Arc::new(user_root.child_token());
     let request_aborted = explicit_cancelled.child_token();
     let inflight_key = request_key(&id).map(|k| (user_id, k));
     if let Some(ref key) = inflight_key {
         st.mcp_inflight
             .lock()
             .unwrap()
-            .insert(key.clone(), explicit_cancelled.clone());
+            .entry(key.clone())
+            .or_default()
+            .push(explicit_cancelled.clone());
     }
     let progress_detail: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -855,18 +970,61 @@ mod tests {
     }
 
     #[test]
-    fn cancel_request_is_scoped_by_user_id() {
+    fn cancel_request_is_scoped_by_user_id_and_handles_duplicate_ids() {
         let tmp = tempfile::tempdir().unwrap();
         let st = AppState::new(tmp.path().join("static"), tmp.path().join("data")).unwrap();
         let f1 = Arc::new(CancellationToken::new());
-        let f2 = Arc::new(CancellationToken::new());
+        let f2a = Arc::new(CancellationToken::new());
+        let f2b = Arc::new(CancellationToken::new());
         {
             let mut map = st.mcp_inflight.lock().unwrap();
-            map.insert((1, "7".into()), f1.clone());
-            map.insert((2, "7".into()), f2.clone());
+            map.insert((1, "7".into()), vec![f1.clone()]);
+            map.insert((2, "7".into()), vec![f2a.clone(), f2b.clone()]);
         }
         cancel_request(&st, 2, &json!(7));
         assert!(!f1.is_cancelled(), "用户 2 的取消通知不得影响用户 1 的同 id 请求");
-        assert!(f2.is_cancelled(), "用户 2 自己的请求应被置位取消");
+        assert!(f2a.is_cancelled(), "同 id 并发请求的第一个令牌必须被取消");
+        assert!(f2b.is_cancelled(), "同 id 并发请求的第二个令牌必须被取消");
+    }
+
+    #[test]
+    fn client_ip_xff_fails_closed_on_multi_header_spoof_and_non_ascii() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = AppState::new(tmp.path().join("static"), tmp.path().join("data")).unwrap();
+        st.mcp_trust_proxy = true;
+        st.mcp_ip_allowlist = Arc::new(crate::netmatch::parse_allowlist_strict("10.0.0.0/8").unwrap());
+        let proxy_peer = ConnectInfo("127.0.0.1:40000".parse::<SocketAddr>().unwrap());
+
+        // 1) 多条 XFF 头：客户端伪造第一条为白名单 IP，反代追加第二条真实公网 IP → 必须取最右侧公网 IP 并拒绝！
+        let mut multi = HeaderMap::new();
+        multi.append("x-forwarded-for", HeaderValue::from_static("10.0.0.5"));
+        multi.append("x-forwarded-for", HeaderValue::from_static("203.0.113.99"));
+        let cip = client_ip(&st, Some(&proxy_peer), &multi);
+        assert_eq!(cip.as_deref(), Some("203.0.113.99"));
+        assert!(!ip_gate_ok(&st, cip.as_deref()));
+
+        // 2) 非 ASCII obs-text XFF 头：必须 fail-closed 返回 None（绝不回落到 127.0.0.1）！
+        let mut non_ascii = HeaderMap::new();
+        non_ascii.insert("x-forwarded-for", HeaderValue::from_bytes(b"10.0.0.1, \xff").unwrap());
+        let cip = client_ip(&st, Some(&proxy_peer), &non_ascii);
+        assert_eq!(cip, None, "non-ASCII XFF must fail closed instead of falling back to peer");
+        assert!(!ip_gate_ok(&st, cip.as_deref()));
+
+        // 3) 纯逗号/空白 XFF 头：必须 fail-closed 返回 None（绝不回落到 127.0.0.1）！
+        let mut commas = HeaderMap::new();
+        commas.insert("x-forwarded-for", HeaderValue::from_static(" , , "));
+        let cip = client_ip(&st, Some(&proxy_peer), &commas);
+        assert_eq!(cip, None);
+        assert!(!ip_gate_ok(&st, cip.as_deref()));
+
+        // 4) single_ascii_header 拒绝重复 Origin 与非 ASCII Origin！
+        let mut dup_origin = HeaderMap::new();
+        dup_origin.append("origin", HeaderValue::from_static("http://localhost:5173"));
+        dup_origin.append("origin", HeaderValue::from_static("http://evil.example.com"));
+        assert!(single_ascii_header(&dup_origin, "origin").is_err());
+
+        let mut bad_origin = HeaderMap::new();
+        bad_origin.insert("origin", HeaderValue::from_bytes(b"http://evil.\xff.com").unwrap());
+        assert!(single_ascii_header(&bad_origin, "origin").is_err());
     }
 }

@@ -59,9 +59,14 @@ pub fn ip_allowed(client_ip: &str, rules: &[WhitelistRule]) -> bool {
     }
 }
 
-/// Strictly parse a comma-separated IPv4/CIDR allowlist. Any non-empty invalid entry causes an
-/// error (fail-closed) rather than being silently dropped into an empty allow-all list.
+/// Strictly parse a comma-separated IPv4/CIDR allowlist.
+/// Empty or whitespace-only input disables the allowlist (empty Vec); any non-empty invalid entry
+/// or punctuation-only input like `",,,"` fails closed with an error rather than collapsing to an
+/// empty allow-all list.
 pub fn parse_allowlist_strict(raw: &str) -> Result<Vec<WhitelistRule>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
     let mut rules = Vec::new();
     for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match WhitelistRule::parse(item) {
@@ -72,6 +77,11 @@ pub fn parse_allowlist_strict(raw: &str) -> Result<Vec<WhitelistRule>, String> {
                 ));
             }
         }
+    }
+    if rules.is_empty() {
+        return Err(format!(
+            "CATIO_MCP_IP_ALLOWLIST contains no valid IP/CIDR entries: '{raw}'"
+        ));
     }
     Ok(rules)
 }
@@ -119,10 +129,13 @@ mod tests {
     #[test]
     fn parse_allowlist_strict_fails_closed_on_invalid_entries() {
         assert!(parse_allowlist_strict("").unwrap().is_empty());
+        assert!(parse_allowlist_strict("   ").unwrap().is_empty());
         assert_eq!(parse_allowlist_strict("10.0.0.0/8, 192.168.1.5").unwrap().len(), 2);
         let err = parse_allowlist_strict("10.0.0.0/8, not-an-ip").err().unwrap();
         assert!(err.contains("not-an-ip"), "{err}");
         assert!(parse_allowlist_strict("10.0.0.0/33").is_err());
+        assert!(parse_allowlist_strict(",,,").is_err());
+        assert!(parse_allowlist_strict(" , , ").is_err());
     }
 
     #[test]
