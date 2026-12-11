@@ -1,19 +1,56 @@
 //! MCP Streamable HTTP 传输的共享判定逻辑（transport-agnostic，两个 head 共用）。
 //!
 //! 背景：MCP 在 `2025-03-26` 用 **Streamable HTTP** 取代了 `2024-11-05` 的 HTTP+SSE
-//! （catio 此前只实现后者）。Streamable HTTP 只需**一个** endpoint，`POST` 的响应
-//! 直接是 `application/json`——不必为每次调用先开一条 SSE 流，省掉服务端为长连接
-//! 维持的 per-session 任务与 keep-alive 心跳。
+//! （catio 此前只实现后者）。Streamable HTTP 只需**一个** endpoint：`POST /mcp` 的短请求
+//! 直接回 `application/json`；当 `tools/call` 超过 [`SSE_UPGRADE_DELAY`] 仍未结束且客户端
+//! 声明接受 `text/event-stream` 时，自动升级为 SSE 流并周期性发送保活注释与
+//! `notifications/progress`，避免外部客户端/反代在 60~120s 静默期超时切断长耗时命令或传输。
 //!
-//! 本模块只放**纯函数**：协商协议版本、判定 Accept、校验 Origin、构造错误体。
-//! HTTP 收发留在各 head（桌面手写 tokio，server 用 axum），故这些规则只写一遍、
+//! 本模块只放**纯函数与轻量传输助手**：协商协议版本、判定 Accept、校验 Origin、构造错误体
+//! 与 SSE/进度帧。HTTP 收发留在各 head（桌面手写 tokio，server 用 axum），故这些规则只写一遍、
 //! 单测直接覆盖，不需要起监听器。
 //!
 //! 版本策略：`SUPPORTED` 覆盖 Streamable HTTP 的各修订版；服务端**响应**客户端在
 //! `initialize` 里声明的版本（若受支持），否则回落到 [`DEFAULT_VERSION`]。旧客户端
 //! （Claude Code / Cursor 目前多为 `2024-11-05`）继续走保留的 SSE 端点，不受影响。
 
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
 use serde_json::{json, Value};
+
+use crate::events::EventSink;
+
+/// `tools/call` 超过此时长且客户端接受 SSE 时，把 `POST /mcp` 升级为 `text/event-stream`。
+/// 低于此时长的快调用仍直接回 `application/json`，零额外开销并保持既有调用方兼容。
+pub const SSE_UPGRADE_DELAY: Duration = Duration::from_secs(2);
+
+/// SSE 流建立后的保活与进度推送间隔，远低于常见 60s/120s HTTP/反代/MCP 客户端超时。
+pub const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// 客户端读端收到 EOF 后，探测其是真断连（会回 RST）还是半关闭 `SHUT_WR` 的间隔。
+pub const DISCONNECT_PROBE_DELAY: Duration = Duration::from_millis(200);
+
+/// WHATWG SSE 注释心跳帧：不触发客户端 JSON-RPC 解析，仅刷新 TCP/HTTP 活跃度。
+pub const SSE_KEEPALIVE: &str = ": keepalive\n\n";
+
+/// Streamable HTTP 长调用 SSE 升级与心跳配置（生产取默认常量，测试可注入毫秒级时序）。
+#[derive(Clone, Copy, Debug)]
+pub struct StreamConfig {
+    pub sse_upgrade_delay: Duration,
+    pub heartbeat_interval: Duration,
+    pub disconnect_probe_delay: Duration,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            sse_upgrade_delay: SSE_UPGRADE_DELAY,
+            heartbeat_interval: SSE_HEARTBEAT_INTERVAL,
+            disconnect_probe_delay: DISCONNECT_PROBE_DELAY,
+        }
+    }
+}
 
 /// 服务端支持的协议版本，新→旧。`2024-11-05` 仍在内：保留的 SSE 端点用它。
 pub const SUPPORTED: &[&str] = &[
@@ -64,6 +101,158 @@ pub fn accepts_json(accept: Option<&str>) -> bool {
             let a = a.to_ascii_lowercase();
             a.contains("application/json") || a.contains("*/*") || a.trim().is_empty()
         }
+    }
+}
+
+/// 客户端是否显式接受 `text/event-stream`（Streamable HTTP 长调用升级为 SSE 的前提）。
+///
+/// 刻意不把 `*/*` 或缺省 `Accept` 当成接受 SSE：普通 `curl`/脚本期望拿到纯 JSON，
+/// 只有显式声明 `text/event-stream`（且 `q` 非 0）的 MCP 客户端才走 SSE 升级。
+pub fn accepts_sse(accept: Option<&str>) -> bool {
+    let Some(accept) = accept else { return false };
+    accept.split(',').any(|entry| {
+        let mut parts = entry.split(';');
+        let Some(media) = parts.next().map(str::trim) else { return false };
+        if !media.eq_ignore_ascii_case("text/event-stream") {
+            return false;
+        }
+        for param in parts {
+            let Some((k, v)) = param.split_once('=') else { continue };
+            if k.trim().eq_ignore_ascii_case("q") {
+                if let Ok(q) = v.trim().parse::<f32>() {
+                    if q <= 0.0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    })
+}
+
+/// 请求是否是带 `id` 的 `tools/call`（需要长耗时保活与进度通知的路径）。
+pub fn is_tools_call(req: &Value) -> bool {
+    !is_notification(req) && req.get("method").and_then(Value::as_str) == Some("tools/call")
+}
+
+/// 读取 MCP 客户端在 `params._meta.progressToken` 中传入的进度令牌（spec 规定为 string 或 number）。
+pub fn extract_progress_token(req: &Value) -> Option<Value> {
+    let token = req.get("params")?.get("_meta")?.get("progressToken")?;
+    if token.is_string() || token.is_number() {
+        Some(token.clone())
+    } else {
+        None
+    }
+}
+
+/// 构造标准 MCP `notifications/progress` JSON-RPC 通知体。
+///
+/// `total` 未知时省略该字段（不写 `null`），兼容严格 schema 校验的客户端。
+pub fn progress_notification(
+    token: &Value,
+    progress: u64,
+    total: Option<u64>,
+    message: &str,
+) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("progressToken".into(), token.clone());
+    params.insert("progress".into(), json!(progress));
+    if let Some(total) = total {
+        params.insert("total".into(), json!(total));
+    }
+    params.insert("message".into(), json!(message));
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": Value::Object(params),
+    })
+}
+
+/// 把一条 JSON-RPC 消息编码为标准 MCP Streamable HTTP SSE 事件帧。
+pub fn format_sse_message(payload: &Value) -> String {
+    format!(
+        "event: message\ndata: {}\n\n",
+        serde_json::to_string(payload).unwrap_or_default()
+    )
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 把 SFTP `TransferProgress` 载荷格式化成简短人类可读进度，用于 SSE `notifications/progress`。
+pub fn format_transfer_progress_detail(payload: &Value) -> Option<String> {
+    let done = payload.get("bytesTransferred")?.as_u64()?;
+    let total = payload.get("totalBytes")?.as_u64()?;
+    let filename = payload.get("filename").and_then(Value::as_str).unwrap_or("file");
+    let pct = payload
+        .get("percent")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| if total > 0 { (done as f64 / total as f64 * 100.0).min(100.0) } else { 100.0 });
+    Some(format!(
+        "{filename}: {:.0}% ({} / {})",
+        pct.clamp(0.0, 100.0),
+        format_bytes_human(done),
+        format_bytes_human(total),
+    ))
+}
+
+/// 生成一次保活心跳帧：始终包含 SSE 注释心跳；若客户端传了 `progressToken`，同时附带单调递增的
+/// `notifications/progress` 帧，触发 MCP 客户端的 `resetTimeoutOnProgress`。
+pub fn format_heartbeat_frame(
+    tool_name: &str,
+    elapsed_secs: u64,
+    progress_token: Option<&Value>,
+    progress_seq: u64,
+    detail: Option<&str>,
+) -> String {
+    let mut frame = String::from(SSE_KEEPALIVE);
+    if let Some(token) = progress_token {
+        let message = match detail {
+            Some(d) => format!("{tool_name}: {d} ({elapsed_secs}s elapsed)"),
+            None => format!("running {tool_name} ({elapsed_secs}s elapsed)"),
+        };
+        let notif = progress_notification(token, progress_seq, None, &message);
+        frame.push_str(&format_sse_message(&notif));
+    }
+    frame
+}
+
+/// 包装底层 `EventSink`：原样透传所有事件（桌面 `TauriSink` / server `WsSink`），同时捕获最新的
+/// SFTP 传输进度摘要供 SSE 心跳展示。
+pub struct ProgressCaptureSink {
+    inner: Arc<dyn EventSink>,
+    latest: Arc<StdMutex<Option<String>>>,
+}
+
+impl ProgressCaptureSink {
+    pub fn new(inner: Arc<dyn EventSink>, latest: Arc<StdMutex<Option<String>>>) -> Self {
+        Self { inner, latest }
+    }
+}
+
+impl EventSink for ProgressCaptureSink {
+    fn emit(&self, topic: &str, payload: Value) {
+        if topic.starts_with("transfer-progress-") {
+            if let Some(detail) = format_transfer_progress_detail(&payload) {
+                if let Ok(mut slot) = self.latest.lock() {
+                    *slot = Some(detail);
+                }
+            }
+        }
+        self.inner.emit(topic, payload);
     }
 }
 
@@ -191,5 +380,96 @@ mod tests {
         assert_eq!(e["error"]["code"], CODE_PARSE_ERROR);
         assert_eq!(e["error"]["message"], "bad json");
         assert!(e["id"].is_null(), "取不到 id 的场合必须回 null id");
+    }
+
+    // ── SSE 升级与进度通知 ────────────────────────────────────────────────
+
+    #[test]
+    fn accepts_sse_requires_explicit_event_stream_media_type() {
+        assert!(accepts_sse(Some("application/json, text/event-stream")));
+        assert!(accepts_sse(Some("text/event-stream")));
+        assert!(accepts_sse(Some("TEXT/EVENT-STREAM; charset=utf-8")));
+        assert!(accepts_sse(Some("application/json, text/event-stream;q=0.9")));
+        // 不把通配或缺失 Accept 升级成 SSE，避免破坏普通 JSON/curl 客户端。
+        assert!(!accepts_sse(None));
+        assert!(!accepts_sse(Some("")));
+        assert!(!accepts_sse(Some("*/*")));
+        assert!(!accepts_sse(Some("application/json")));
+        assert!(!accepts_sse(Some("application/json, text/event-stream;q=0")));
+    }
+
+    #[test]
+    fn extracts_only_string_or_number_progress_tokens() {
+        assert_eq!(
+            extract_progress_token(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "execute_command", "_meta": { "progressToken": "tok-1" } }
+            })),
+            Some(json!("tok-1"))
+        );
+        assert_eq!(
+            extract_progress_token(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "execute_command", "_meta": { "progressToken": 42 } }
+            })),
+            Some(json!(42))
+        );
+        assert_eq!(
+            extract_progress_token(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "execute_command", "_meta": { "progressToken": null } }
+            })),
+            None
+        );
+        assert_eq!(
+            extract_progress_token(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "execute_command" }
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn heartbeat_frame_includes_keepalive_and_optional_progress_notification() {
+        let plain = format_heartbeat_frame("execute_command", 15, None, 1, None);
+        assert_eq!(plain, SSE_KEEPALIVE);
+
+        let token = json!("prog-9");
+        let with_prog = format_heartbeat_frame(
+            "upload_file",
+            30,
+            Some(&token),
+            2,
+            Some("dump.sql: 50% (50.0 MiB / 100.0 MiB)"),
+        );
+        assert!(with_prog.starts_with(SSE_KEEPALIVE));
+        assert!(with_prog.contains("event: message\ndata: "));
+        let data_line = with_prog
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("SSE data line");
+        let parsed: Value = serde_json::from_str(data_line).unwrap();
+        assert_eq!(parsed["method"], "notifications/progress");
+        assert_eq!(parsed["params"]["progressToken"], "prog-9");
+        assert_eq!(parsed["params"]["progress"], 2);
+        assert!(parsed["params"].get("total").is_none());
+        assert_eq!(
+            parsed["params"]["message"],
+            "upload_file: dump.sql: 50% (50.0 MiB / 100.0 MiB) (30s elapsed)"
+        );
+    }
+
+    #[test]
+    fn formats_sftp_transfer_progress_detail() {
+        let detail = format_transfer_progress_detail(&json!({
+            "id": "xfer-1",
+            "filename": "archive.tar.gz",
+            "bytesTransferred": 5 * 1024 * 1024,
+            "totalBytes": 10 * 1024 * 1024,
+            "percent": 50.0
+        }))
+        .unwrap();
+        assert_eq!(detail, "archive.tar.gz: 50% (5.0 MiB / 10.0 MiB)");
     }
 }

@@ -347,3 +347,23 @@ async fn streamable_accepts_a_chunked_request_body() {
     assert_eq!(v["id"], 7);
     assert!(v["result"]["tools"].is_array(), "工具目录须与非 chunked 路径一致: {v}");
 }
+
+#[tokio::test]
+async fn streamable_accepts_cancelled_notification_with_202() {
+    let (base, _addr) = start().await;
+    let token = admin_token(&base).await;
+
+    let res = reqwest::Client::new()
+        .post(format!("{base}/mcp?token={token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 999, "reason": "client aborted" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 202);
+    assert!(res.text().await.unwrap().is_empty());
+}

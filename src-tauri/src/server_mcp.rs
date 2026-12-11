@@ -18,12 +18,13 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{ConnectInfo, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,7 @@ use serde_json::{json, Value};
 
 use crate::events::EventSink;
 use crate::mcp::core::{self, ConnEntry, HostEntry, McpTargets};
+use crate::mcp::http as mcp_http;
 use crate::netmatch::ip_allowed;
 use crate::server::AppState;
 use crate::server_ws::WsHub;
@@ -334,7 +336,11 @@ pub async fn mcp_streamable_handler(
         }
     };
 
-    match dispatch(&st, user_id, &username, &ip, &req).await {
+    if mcp_http::is_tools_call(&req) {
+        return handle_tools_call(st, user_id, username, ip, hdr("accept"), req).await;
+    }
+
+    match dispatch_non_tool(&st, user_id, &username, &ip, &req).await {
         Some(resp) => (StatusCode::OK, axum::Json(resp)).into_response(),
         // 通知（无 id）：spec 要求 202 且无 body。
         None => (StatusCode::ACCEPTED, "").into_response(),
@@ -347,13 +353,278 @@ pub async fn mcp_streamable_not_allowed() -> Response {
     (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response()
 }
 
-// ---- JSON-RPC dispatch (server-specific: realtime WS log, no file logging — spec §7 YAGNI) ----
+// ---- JSON-RPC dispatch & long-running SSE keepalive ----
 
-/// The JSON-RPC envelope. `tools/list`/`tools/call` delegate to the shared core; `tools/call`
-/// runs over a [`ServerTargets`] owner-scoped to `user_id` and a [`WsSink`] that streams SFTP
-/// progress to the user's realtime-log topic. `ip`/`username` come from the caller so every emit
-/// can attribute the activity. Emits mirror the desktop dispatch: tools/list, tools/call, tools/result.
-async fn dispatch(st: &AppState, user_id: i64, username: &str, ip: &str, req: &Value) -> Option<Value> {
+fn request_key(id: &Value) -> Option<String> {
+    if id.is_null() {
+        None
+    } else {
+        serde_json::to_string(id).ok()
+    }
+}
+
+fn cancel_request(st: &AppState, user_id: i64, id: &Value) {
+    let Some(key) = request_key(id) else { return };
+    if let Some(flag) = st.mcp_inflight.lock().unwrap().get(&(user_id, key)) {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+struct InflightGuard {
+    map: Arc<Mutex<HashMap<(i64, String), Arc<AtomicBool>>>>,
+    key: Option<(i64, String)>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.key {
+            let mut inflight = self.map.lock().unwrap();
+            if inflight
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+            {
+                inflight.remove(key);
+            }
+        }
+    }
+}
+
+/// 当 HTTP 请求被客户端提前断开、axum 取消 handler future 时，触发后台工具任务的协作取消。
+struct CancelOnDrop {
+    cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 执行 `tools/call`：短调用在宽限期内完成时直接回 `application/json`；若客户端声明支持
+/// `text/event-stream` 且超过宽限期仍未完成，则升级为 SSE 流并周期性发送 `: keepalive` 与
+/// `notifications/progress`，客户端断连时通过 `tx.closed()` 协作取消远端 SSH/SFTP 操作。
+async fn handle_tools_call(
+    st: AppState,
+    user_id: i64,
+    username: String,
+    ip: String,
+    accept: Option<&str>,
+    req: Value,
+) -> Response {
+    let Some(id) = req.get("id").cloned() else {
+        return (StatusCode::ACCEPTED, "").into_response();
+    };
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let progress_token = mcp_http::extract_progress_token(&req);
+    let can_sse = mcp_http::accepts_sse(accept);
+    let cfg = st.mcp_stream_cfg;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let inflight_key = request_key(&id).map(|k| (user_id, k));
+    if let Some(ref key) = inflight_key {
+        st.mcp_inflight.lock().unwrap().insert(key.clone(), cancel.clone());
+    }
+    let progress_detail: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let (result_tx, mut result_rx) = tokio::sync::oneshot::channel::<Value>();
+    {
+        let st = st.clone();
+        let username = username.clone();
+        let ip = ip.clone();
+        let name = name.clone();
+        let cancel = cancel.clone();
+        let progress_detail = progress_detail.clone();
+        let inflight_map = st.mcp_inflight.clone();
+        tokio::spawn(async move {
+            let _inflight_guard = InflightGuard {
+                map: inflight_map,
+                key: inflight_key,
+                cancel: cancel.clone(),
+            };
+            emit_mcp_log(&st, user_id, &username, "tools/call", &ip, json!({ "tool": name, "args": args }));
+            let targets = ServerTargets {
+                user_id,
+                conn_owners: &st.conn_owners,
+                ssh_owners: &st.ssh_owners,
+                conn_meta: &st.conn_meta,
+                ssh_meta: &st.ssh_meta,
+            };
+            // WsSink remaps SFTP `transfer-progress-{id}` events onto THIS user's realtime-log
+            // stream (gated on has_subscriber); ProgressCaptureSink additionally mirrors the latest
+            // transfer summary for SSE `notifications/progress` frames.
+            let base_sink: Arc<dyn EventSink> = Arc::new(WsSink {
+                ws: st.ws.clone(),
+                user_id,
+                username: username.clone(),
+            });
+            let sink: Arc<dyn EventSink> =
+                Arc::new(mcp_http::ProgressCaptureSink::new(base_sink, progress_detail));
+            let (text, is_error) = match core::call_tool_cancellable(
+                &targets,
+                st.conns.as_ref(),
+                st.ssh.as_ref(),
+                &sink,
+                &name,
+                &args,
+                Some(cancel),
+            )
+            .await
+            {
+                Ok(t) => (t, false),
+                Err(t) => (t, true),
+            };
+            emit_mcp_log(
+                &st,
+                user_id,
+                &username,
+                "tools/result",
+                &ip,
+                json!({ "tool": name, "isError": is_error, "output": text }),
+            );
+            let reply = json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": { "content": [{ "type": "text", "text": text }], "isError": is_error }
+            });
+            let _ = result_tx.send(reply);
+        });
+    }
+
+    let mut drop_guard = CancelOnDrop {
+        cancel: cancel.clone(),
+        armed: true,
+    };
+
+    if !can_sse {
+        return match result_rx.await {
+            Ok(resp) => {
+                drop_guard.armed = false;
+                (StatusCode::OK, axum::Json(resp)).into_response()
+            }
+            Err(_) => {
+                drop_guard.armed = false;
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(mcp_http::error_body(-32603, "tool execution aborted")),
+                )
+                    .into_response()
+            }
+        };
+    }
+
+    let started = std::time::Instant::now();
+    tokio::select! {
+        biased;
+        res = &mut result_rx => {
+            drop_guard.armed = false;
+            return match res {
+                Ok(resp) => (StatusCode::OK, axum::Json(resp)).into_response(),
+                Err(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(mcp_http::error_body(-32603, "tool execution aborted")),
+                )
+                    .into_response(),
+            };
+        }
+        _ = tokio::time::sleep(cfg.sse_upgrade_delay) => {}
+    }
+
+    // 超过短调用宽限期：升级为 SSE 流；将取消所有权从 handler 的 drop_guard 移交给
+    // 监听 `tx.closed()` 的流式写出任务。
+    drop_guard.armed = false;
+    build_sse_stream_response(
+        result_rx,
+        cancel,
+        name,
+        progress_token,
+        progress_detail,
+        started,
+        cfg,
+    )
+}
+
+/// 构造 `Content-Type: text/event-stream` 流式响应，定期刷出保活与进度通知，
+/// 并在工具完成后以 `event: message` 交付最终 JSON-RPC 响应。
+pub(crate) fn build_sse_stream_response(
+    mut result_rx: tokio::sync::oneshot::Receiver<Value>,
+    cancel: Arc<AtomicBool>,
+    tool_name: String,
+    progress_token: Option<Value>,
+    progress_detail: Arc<Mutex<Option<String>>>,
+    started: std::time::Instant,
+    cfg: mcp_http::StreamConfig,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    tokio::spawn(async move {
+        let mut progress_seq: u64 = 1;
+        let initial_detail = progress_detail.lock().ok().and_then(|g| g.clone());
+        let initial_frame = mcp_http::format_heartbeat_frame(
+            &tool_name,
+            started.elapsed().as_secs(),
+            progress_token.as_ref(),
+            progress_seq,
+            initial_detail.as_deref(),
+        );
+        if tx.send(Ok(Bytes::from(initial_frame))).await.is_err() {
+            cancel.store(true, Ordering::Relaxed);
+            return;
+        }
+
+        let mut heartbeat = tokio::time::interval(cfg.heartbeat_interval);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut result_rx => {
+                    if let Ok(resp) = res {
+                        let frame = mcp_http::format_sse_message(&resp);
+                        let _ = tx.send(Ok(Bytes::from(frame))).await;
+                    }
+                    return;
+                }
+                _ = tx.closed() => {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+                _ = heartbeat.tick() => {
+                    progress_seq = progress_seq.saturating_add(1);
+                    let detail = progress_detail.lock().ok().and_then(|g| g.clone());
+                    let frame = mcp_http::format_heartbeat_frame(
+                        &tool_name,
+                        started.elapsed().as_secs(),
+                        progress_token.as_ref(),
+                        progress_seq,
+                        detail.as_deref(),
+                    );
+                    if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                        cancel.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let mut resp = Response::new(Body::from_stream(stream));
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
+}
+
+/// Non-`tools/call` JSON-RPC envelope (`initialize`, `ping`, `tools/list`, notifications).
+async fn dispatch_non_tool(st: &AppState, user_id: i64, username: &str, ip: &str, req: &Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -371,43 +642,130 @@ async fn dispatch(st: &AppState, user_id: i64, username: &str, ip: &str, req: &V
                 }
             })
         }),
-        "notifications/initialized" | "notifications/cancelled" => None,
+        "notifications/initialized" => None,
+        "notifications/cancelled" => {
+            if let Some(request_id) = params.get("requestId") {
+                cancel_request(st, user_id, request_id);
+            }
+            None
+        }
         "ping" => id.map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
         "tools/list" => {
             emit_mcp_log(st, user_id, username, "tools/list", ip, json!({}));
             id.map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": core::tools_list() } }))
         }
-        "tools/call" => {
-            let id = id?;
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            emit_mcp_log(st, user_id, username, "tools/call", ip, json!({ "tool": name, "args": args }));
-            let targets = ServerTargets {
-                user_id,
-                conn_owners: &st.conn_owners,
-                ssh_owners: &st.ssh_owners,
-                conn_meta: &st.conn_meta,
-                ssh_meta: &st.ssh_meta,
-            };
-            // WsSink remaps SFTP `transfer-progress-{id}` events onto THIS user's realtime-log
-            // stream (gated on has_subscriber); scoped to the user, never another's topic.
-            let sink: Arc<dyn EventSink> = Arc::new(WsSink {
-                ws: st.ws.clone(),
-                user_id,
-                username: username.to_string(),
-            });
-            let (text, is_error) = match core::call_tool(&targets, st.conns.as_ref(), st.ssh.as_ref(), &sink, &name, &args).await {
-                Ok(t) => (t, false),
-                Err(t) => (t, true),
-            };
-            emit_mcp_log(st, user_id, username, "tools/result", ip, json!({ "tool": name, "isError": is_error, "output": text }));
-            Some(json!({
-                "jsonrpc": "2.0", "id": id,
-                "result": { "content": [{ "type": "text", "text": text }], "isError": is_error }
-            }))
-        }
         _ => id.map(|id| {
             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {method}") } })
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn sse_stream_response_emits_keepalive_progress_and_final_message() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let detail = Arc::new(Mutex::new(None));
+        let detail_writer = detail.clone();
+        let cfg = mcp_http::StreamConfig {
+            sse_upgrade_delay: std::time::Duration::from_millis(10),
+            heartbeat_interval: std::time::Duration::from_millis(20),
+            disconnect_probe_delay: std::time::Duration::from_millis(20),
+        };
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            *detail_writer.lock().unwrap() = Some("export.sql: 75% (75.0 MiB / 100.0 MiB)".into());
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let _ = tx.send(json!({
+                "jsonrpc": "2.0", "id": 5,
+                "result": { "content": [{ "type": "text", "text": "done" }], "isError": false }
+            }));
+        });
+
+        let resp = build_sse_stream_response(
+            rx,
+            cancel.clone(),
+            "execute_command".into(),
+            Some(json!("srv-tok")),
+            detail,
+            std::time::Instant::now(),
+            cfg,
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/event-stream");
+        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert_eq!(resp.headers().get("x-accel-buffering").unwrap(), "no");
+
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(text.contains(mcp_http::SSE_KEEPALIVE), "missing keepalive:\n{text}");
+        let events: Vec<Value> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|d| serde_json::from_str::<Value>(d).unwrap())
+            .collect();
+        let progress: Vec<&Value> = events
+            .iter()
+            .filter(|e| e.get("method").and_then(Value::as_str) == Some("notifications/progress"))
+            .collect();
+        assert!(progress.len() >= 2, "expected multiple progress ticks: {events:?}");
+        assert!(progress.iter().all(|e| e["params"]["progressToken"] == "srv-tok"));
+        assert_eq!(events.last().unwrap()["id"], 5);
+        assert_eq!(events.last().unwrap()["result"]["content"][0]["text"], "done");
+        assert!(!cancel.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn sse_stream_drop_triggers_cooperative_cancellation() {
+        let (_tx, rx) = tokio::sync::oneshot::channel::<Value>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let detail = Arc::new(Mutex::new(None));
+        let cfg = mcp_http::StreamConfig {
+            sse_upgrade_delay: std::time::Duration::from_millis(10),
+            heartbeat_interval: std::time::Duration::from_secs(60),
+            disconnect_probe_delay: std::time::Duration::from_millis(20),
+        };
+
+        let resp = build_sse_stream_response(
+            rx,
+            cancel.clone(),
+            "execute_command".into(),
+            None,
+            detail,
+            std::time::Instant::now(),
+            cfg,
+        );
+        let mut data_stream = resp.into_body().into_data_stream();
+        // 读取首帧保活后模拟客户端断连（drop body stream）。
+        let first = data_stream.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], mcp_http::SSE_KEEPALIVE.as_bytes());
+        drop(data_stream);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !cancel.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(cancel.load(Ordering::Relaxed), "dropping SSE stream must cancel in-flight tool");
+    }
+
+    #[test]
+    fn cancel_request_is_scoped_by_user_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::new(tmp.path().join("static"), tmp.path().join("data")).unwrap();
+        let f1 = Arc::new(AtomicBool::new(false));
+        let f2 = Arc::new(AtomicBool::new(false));
+        {
+            let mut map = st.mcp_inflight.lock().unwrap();
+            map.insert((1, "7".into()), f1.clone());
+            map.insert((2, "7".into()), f2.clone());
+        }
+        cancel_request(&st, 2, &json!(7));
+        assert!(!f1.load(Ordering::Relaxed), "用户 2 的取消通知不得影响用户 1 的同 id 请求");
+        assert!(f2.load(Ordering::Relaxed), "用户 2 自己的请求应被置位取消");
     }
 }

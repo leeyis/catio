@@ -122,6 +122,11 @@ pub struct AppState {
     /// `X-Forwarded-For` entry as the client IP (reverse-proxy deployments); otherwise it uses the
     /// raw peer IP from `ConnectInfo`.
     pub mcp_trust_proxy: bool,
+    /// Server-mode MCP in-flight `tools/call` cancellation flags, scoped by `(user_id, request_key)`
+    /// so `notifications/cancelled` can only cancel the calling user's own request.
+    pub mcp_inflight: Arc<std::sync::Mutex<HashMap<(i64, String), Arc<std::sync::atomic::AtomicBool>>>>,
+    /// Streamable HTTP SSE upgrade/heartbeat timings (defaults to 2s/15s; overridable in tests).
+    pub mcp_stream_cfg: crate::mcp::http::StreamConfig,
 }
 
 /// True if `actor` may use the live resource `id`: admins may use any; others only their own.
@@ -186,6 +191,8 @@ impl AppState {
             mcp_trust_proxy: std::env::var("CATIO_TRUST_PROXY")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+            mcp_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            mcp_stream_cfg: crate::mcp::http::StreamConfig::default(),
         })
     }
 }

@@ -2,8 +2,11 @@
 //!
 //! Exposes the user's *already-connected* databases and SSH hosts to external AI
 //! coding agents (Claude Code, Cursor, …) over MCP's **Streamable HTTP** transport:
-//! a single endpoint, `POST /mcp?token=…`, whose response body IS the JSON-RPC reply.
-//! No SSE stream, so no per-session task and no keep-alive heartbeat to maintain.
+//! a single endpoint, `POST /mcp?token=…`. Fast requests return a plain
+//! `application/json` response; long-running `tools/call` invocations automatically
+//! upgrade to `text/event-stream` (when the client advertises SSE in `Accept`) and
+//! emit periodic keepalive heartbeats + `notifications/progress` frames so external
+//! clients and proxies do not cut off long copies/exports around 60–120s.
 //!
 //! Security:
 //! * Bound to 127.0.0.1 only — never exposed off the machine.
@@ -141,6 +144,8 @@ struct ServerCtx<R: tauri::Runtime = tauri::Wry> {
     /// JSON-RPC request id → cooperative cancellation flag. A cancellation notification or
     /// vanished HTTP client sets the same flag consumed by SSH exec/SFTP cleanup paths.
     inflight: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Streamable HTTP SSE upgrade and heartbeat timings (production defaults; overridable in tests).
+    stream_cfg: http::StreamConfig,
 }
 
 // AppHandle is cloneable without requiring the runtime itself to implement Clone.
@@ -154,6 +159,7 @@ impl<R: tauri::Runtime> Clone for ServerCtx<R> {
             whitelist: self.whitelist.clone(),
             live_log_subscribers: self.live_log_subscribers.clone(),
             inflight: self.inflight.clone(),
+            stream_cfg: self.stream_cfg,
         }
     }
 }
@@ -394,9 +400,11 @@ async fn write_simple(
     stream.flush().await
 }
 
-/// `POST /mcp`：一次 POST → 一个 JSON 响应。
+/// `POST /mcp`：短请求回单个 JSON；长耗时 `tools/call`（且客户端接受 `text/event-stream`）
+/// 在超过 [`http::SSE_UPGRADE_DELAY`] 后自动升级为 chunked SSE 流，推送保活心跳与
+/// `notifications/progress`，最终以 `event: message` 帧交付 JSON-RPC 响应。
 ///
-/// 顺序：Origin（DNS rebinding，spec MUST）→ Accept → 解析 → dispatch。
+/// 顺序：Origin（DNS rebinding，spec MUST）→ Accept → 解析 → dispatch / 流式响应。
 /// 通知（无 `id`）按 spec 回 `202 Accepted` 且无 body。
 async fn handle_streamable<R: tauri::Runtime>(
     stream: &mut TcpStream,
@@ -417,7 +425,7 @@ async fn handle_streamable<R: tauri::Runtime>(
         return;
     }
     if !http::accepts_json(accept) {
-        // 我们只会用 JSON 回应；对方声明只收 SSE 就没有可用的交集。
+        // 短请求仍走 JSON 响应，spec 要求客户端 Accept 包含 application/json。
         let body = http::error_body(http::CODE_PARSE_ERROR, "client must accept application/json").to_string();
         let _ = write_json(stream, 406, "Not Acceptable", &body).await;
         return;
@@ -432,31 +440,211 @@ async fn handle_streamable<R: tauri::Runtime>(
         }
     };
 
-    // 同时观察客户端是否在长操作期间消失。连接断开不是“操作超时”，但继续留下无主
-    // 的 SSH channel 会占用 MaxSessions 并反压同一物理连接，因此要协作取消并给清理路径
-    // 足够时间发送 CHANNEL_CLOSE/删除半成品。
-    let mut dispatch_future = Box::pin(dispatch(ctx, &req, client_ip));
+    let progress_detail: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let dispatch_future = dispatch(ctx, &req, client_ip, Some(progress_detail.clone()));
+    let req_id = req.get("id").cloned();
+    stream_streamable_response(
+        stream,
+        &req,
+        accept,
+        ctx.stream_cfg,
+        || {
+            if let Some(id) = req_id.as_ref() {
+                cancel_request(ctx, id);
+            }
+        },
+        progress_detail,
+        dispatch_future,
+    )
+    .await;
+}
+
+/// 驱动单次 `POST /mcp` 的响应写出（JSON 快路径 vs 延迟升级 SSE 长连接路径）。
+///
+/// 同时处理真断连检测与半关闭（`SHUT_WR`）误判防护：
+/// - 在 SSE 模式下，收到对端读端 EOF（`Ok(0)`）并不立刻取消——可能是客户端发完 POST 后半关闭写端、
+///   但仍开着读端等响应。服务端立即发送一次保活探测块并在 [`http::StreamConfig::disconnect_probe_delay`]
+///   后再写一次：真关闭的客户端会回 RST 令后续写返回 `Err` 从而触发协作取消；半关闭客户端则正常接收
+///   全部心跳与最终结果。
+async fn stream_streamable_response<C, Fut>(
+    stream: &mut TcpStream,
+    req: &Value,
+    accept: Option<&str>,
+    cfg: http::StreamConfig,
+    on_cancel: C,
+    progress_detail: Arc<StdMutex<Option<String>>>,
+    dispatch_future: Fut,
+) where
+    C: FnOnce(),
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    let mut dispatch_future = Box::pin(dispatch_future);
     let mut disconnect_probe = [0u8; 1];
-    let response = tokio::select! {
-        biased;
-        // 先 poll dispatch 一次，让 tools/call 在检查 socket 前完成 inflight 注册。
-        response = &mut dispatch_future => response,
-        read = stream.read(&mut disconnect_probe) => {
-            match read {
-                Ok(0) | Err(_) => {
-                    if let Some(id) = req.get("id") {
-                        cancel_request(ctx, id);
+    let can_sse = http::is_tools_call(req) && http::accepts_sse(accept);
+
+    if !can_sse {
+        let response = tokio::select! {
+            biased;
+            // 先 poll dispatch 一次，让 tools/call 在检查 socket 前完成 inflight 注册。
+            response = &mut dispatch_future => response,
+            read = stream.read(&mut disconnect_probe) => {
+                match read {
+                    Ok(0) | Err(_) => {
+                        on_cancel();
+                        // 客户端已经离开，无需再返回响应；但必须等协作取消把 SSH channel
+                        // 和传输半成品真正收好。这里也不设置总时限，避免再次制造孤儿任务。
+                        let _ = dispatch_future.await;
+                        return;
                     }
-                    // 客户端已经离开，无需再返回响应；但必须等协作取消把 SSH channel
-                    // 和传输半成品真正收好。这里也不设置总时限，避免再次制造孤儿任务。
-                    let _ = dispatch_future.await;
-                    return;
+                    Ok(_) => dispatch_future.await,
                 }
-                Ok(_) => dispatch_future.await,
+            }
+        };
+        write_final_non_sse(stream, response).await;
+        return;
+    }
+
+    let started = std::time::Instant::now();
+    let progress_token = http::extract_progress_token(req);
+    let tool_name = req
+        .get("params")
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+
+    // 阶段 1：短宽限期内若工具已完成，直接回普通 `application/json`（快调用零额外开销）。
+    let mut read_eof = false;
+    let upgrade_sleep = tokio::time::sleep(cfg.sse_upgrade_delay);
+    tokio::pin!(upgrade_sleep);
+    let early_response: Option<Option<Value>> = loop {
+        tokio::select! {
+            biased;
+            response = &mut dispatch_future => break Some(response),
+            _ = &mut upgrade_sleep => break None,
+            read = stream.read(&mut disconnect_probe), if !read_eof => {
+                match read {
+                    Err(_) => {
+                        on_cancel();
+                        let _ = dispatch_future.await;
+                        return;
+                    }
+                    Ok(0) => {
+                        // 读端 EOF 可能是 SHUT_WR 半关闭，也可能是真 close()；留到 SSE 探测确认。
+                        read_eof = true;
+                    }
+                    Ok(_) => {}
+                }
             }
         }
     };
 
+    if let Some(response) = early_response {
+        write_final_non_sse(stream, response).await;
+        return;
+    }
+
+    // 阶段 2：长调用升级为 chunked `text/event-stream`，立即刷出响应头与首帧心跳/进度，
+    // 让客户端 HTTP headersTimeout / bodyTimeout 与 MCP progress 超时计时器立即刷新。
+    if write_sse_headers(stream).await.is_err() {
+        on_cancel();
+        let _ = dispatch_future.await;
+        return;
+    }
+
+    let mut progress_seq: u64 = 1;
+    let initial_detail = progress_detail.lock().ok().and_then(|g| g.clone());
+    let initial_frame = http::format_heartbeat_frame(
+        tool_name,
+        started.elapsed().as_secs(),
+        progress_token.as_ref(),
+        progress_seq,
+        initial_detail.as_deref(),
+    );
+    if write_http_chunk(stream, initial_frame.as_bytes()).await.is_err() {
+        on_cancel();
+        let _ = dispatch_future.await;
+        return;
+    }
+
+    let mut heartbeat = tokio::time::interval(cfg.heartbeat_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // 消费第 0 个立即可用的 tick，下一次心跳在 `heartbeat_interval` 后触发。
+    heartbeat.tick().await;
+
+    // 若阶段 1 已观察到读端 EOF，则刚写出的首帧充当探针 #1；等待 probe_delay 后写探针 #2 确认是否 RST。
+    let mut eof_probe_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = if read_eof {
+        Some(Box::pin(tokio::time::sleep(cfg.disconnect_probe_delay)))
+    } else {
+        None
+    };
+
+    loop {
+        tokio::select! {
+            biased;
+            response = &mut dispatch_future => {
+                if let Some(resp) = response {
+                    let frame = http::format_sse_message(&resp);
+                    let _ = write_http_chunk(stream, frame.as_bytes()).await;
+                }
+                let _ = finish_http_chunked(stream).await;
+                return;
+            }
+            _ = heartbeat.tick() => {
+                progress_seq = progress_seq.saturating_add(1);
+                let detail = progress_detail.lock().ok().and_then(|g| g.clone());
+                let frame = http::format_heartbeat_frame(
+                    tool_name,
+                    started.elapsed().as_secs(),
+                    progress_token.as_ref(),
+                    progress_seq,
+                    detail.as_deref(),
+                );
+                if write_http_chunk(stream, frame.as_bytes()).await.is_err() {
+                    on_cancel();
+                    let _ = dispatch_future.await;
+                    return;
+                }
+            }
+            _ = async {
+                if let Some(sleep) = eof_probe_sleep.as_mut() {
+                    sleep.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                eof_probe_sleep = None;
+                // 探针 #2：若对端已真正 close()，探针 #1 触发的 TCP RST 会让此次写返回 EPIPE/ECONNRESET。
+                if write_http_chunk(stream, http::SSE_KEEPALIVE.as_bytes()).await.is_err() {
+                    on_cancel();
+                    let _ = dispatch_future.await;
+                    return;
+                }
+            }
+            read = stream.read(&mut disconnect_probe), if !read_eof => {
+                match read {
+                    Err(_) => {
+                        on_cancel();
+                        let _ = dispatch_future.await;
+                        return;
+                    }
+                    Ok(0) => {
+                        read_eof = true;
+                        // 探针 #1：立即刷一次注释心跳；若写失败直接取消，否则稍后以探针 #2 确认非 RST。
+                        if write_http_chunk(stream, http::SSE_KEEPALIVE.as_bytes()).await.is_err() {
+                            on_cancel();
+                            let _ = dispatch_future.await;
+                            return;
+                        }
+                        eof_probe_sleep = Some(Box::pin(tokio::time::sleep(cfg.disconnect_probe_delay)));
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn write_final_non_sse(stream: &mut TcpStream, response: Option<Value>) {
     match response {
         Some(resp) => {
             let body = serde_json::to_string(&resp).unwrap_or_default();
@@ -479,9 +667,44 @@ async fn write_json(
     write_simple(stream, code, reason, "application/json", body).await
 }
 
+async fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
+    let headers = "HTTP/1.1 200 OK\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Headers: *\r\n\
+         Access-Control-Allow-Methods: *\r\n\
+         Content-Type: text/event-stream\r\n\
+         Cache-Control: no-cache\r\n\
+         X-Accel-Buffering: no\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n";
+    stream.write_all(headers.as_bytes()).await?;
+    stream.flush().await
+}
+
+async fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("{:x}\r\n", data.len());
+    stream.write_all(prefix.as_bytes()).await?;
+    stream.write_all(data).await?;
+    stream.write_all(b"\r\n").await?;
+    stream.flush().await
+}
+
+async fn finish_http_chunked(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(b"0\r\n\r\n").await?;
+    stream.flush().await
+}
+
 // ---- JSON-RPC dispatch (desktop-specific: file log + mcp://log emit gate) ----
 
-async fn dispatch<R: tauri::Runtime>(ctx: &ServerCtx<R>, req: &Value, client_ip: &str) -> Option<Value> {
+async fn dispatch<R: tauri::Runtime>(
+    ctx: &ServerCtx<R>,
+    req: &Value,
+    client_ip: &str,
+    progress_detail: Option<Arc<StdMutex<Option<String>>>>,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -527,7 +750,7 @@ async fn dispatch<R: tauri::Runtime>(ctx: &ServerCtx<R>, req: &Value, client_ip:
             log_event("tools/call", client_ip, &json!({ "tool": name, "arguments": args }));
             // Event payload uses `args` (per contract); the file log keeps `arguments`.
             emit_log(ctx, "tools/call", client_ip, json!({ "tool": name, "args": args }));
-            let result = call_tool(ctx, &name, &args, cancel.clone()).await;
+            let result = call_tool(ctx, &name, &args, cancel.clone(), progress_detail).await;
             if let Some(key) = inflight_key.as_ref() {
                 let mut inflight = ctx.inflight.lock().unwrap();
                 if inflight
@@ -612,11 +835,16 @@ async fn call_tool<R: tauri::Runtime>(
     name: &str,
     args: &Value,
     cancel: Arc<AtomicBool>,
+    progress_detail: Option<Arc<StdMutex<Option<String>>>>,
 ) -> Result<String, String> {
     let cm = ctx.app.state::<crate::db::manager::ConnManager>();
     let sm = ctx.app.state::<Arc<crate::ssh::manager::SessionManager>>();
     let targets = DesktopTargets { conns: ctx.conns.clone(), hosts: ctx.hosts.clone() };
-    let sink: Arc<dyn crate::events::EventSink> = Arc::new(crate::events::TauriSink(ctx.app.clone()));
+    let base_sink: Arc<dyn crate::events::EventSink> = Arc::new(crate::events::TauriSink(ctx.app.clone()));
+    let sink: Arc<dyn crate::events::EventSink> = match progress_detail {
+        Some(latest) => Arc::new(http::ProgressCaptureSink::new(base_sink, latest)),
+        None => base_sink,
+    };
     core::call_tool_cancellable(
         &targets,
         cm.inner(),
@@ -916,6 +1144,7 @@ pub async fn mcp_start(app: AppHandle, state: State<'_, McpState>) -> Result<Mcp
         whitelist: state.whitelist.clone(),
         live_log_subscribers: state.live_log_subscribers.clone(),
         inflight: Arc::new(StdMutex::new(HashMap::new())),
+        stream_cfg: http::StreamConfig::default(),
     };
     let task = tokio::spawn(serve(listener, ctx, sh_rx));
 
@@ -1036,6 +1265,7 @@ mod tests {
             whitelist: Arc::new(StdMutex::new(Vec::new())),
             live_log_subscribers: Arc::new(AtomicUsize::new(0)),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
+            stream_cfg: http::StreamConfig::default(),
         };
 
         // Repeat calls on the same desktop context, as an external deployment Agent does.
@@ -1043,7 +1273,7 @@ mod tests {
             let response = dispatch(&ctx, &json!({
                 "jsonrpc": "2.0", "id": id, "method": "tools/call",
                 "params": { "name": "list_hosts", "arguments": {} }
-            }), "127.0.0.1").await.unwrap();
+            }), "127.0.0.1", None).await.unwrap();
             assert_eq!(response["id"], id);
             assert_eq!(response["result"]["isError"], false);
             let hosts: Value = serde_json::from_str(
@@ -1227,5 +1457,277 @@ mod tests {
         // 还没收完就不能当作结束，否则会把半个 body 交给解析器。
         assert!(!ends_chunked_body(b"5\r\nhel"));
         assert!(!ends_chunked_body(b"5\r\nhello\r\n"));
+    }
+
+    // ── Streamable HTTP 延迟 SSE 升级、保活与断连区分 ─────────────────────
+
+    async fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (server_res, client_res) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+        (server_res.unwrap().0, client_res.unwrap())
+    }
+
+    fn fast_test_stream_cfg() -> http::StreamConfig {
+        http::StreamConfig {
+            sse_upgrade_delay: std::time::Duration::from_millis(25),
+            heartbeat_interval: std::time::Duration::from_millis(25),
+            disconnect_probe_delay: std::time::Duration::from_millis(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_tools_call_returns_plain_json_even_when_client_accepts_sse() {
+        let (mut server, mut client) = loopback_pair().await;
+        let req = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "execute_command", "arguments": { "cmdString": "echo ok" } }
+        });
+        let progress_detail = Arc::new(StdMutex::new(None));
+        let cfg = fast_test_stream_cfg();
+
+        let srv = tokio::spawn(async move {
+            stream_streamable_response(
+                &mut server,
+                &req,
+                Some("application/json, text/event-stream"),
+                cfg,
+                || {},
+                progress_detail,
+                async {
+                    Some(json!({
+                        "jsonrpc": "2.0", "id": 1,
+                        "result": { "content": [{ "type": "text", "text": "ok\n" }], "isError": false }
+                    }))
+                },
+            )
+            .await;
+        });
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        srv.await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("Content-Type: application/json\r\n"), "快调用应直出 JSON:\n{text}");
+        let body = text.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["id"], 1);
+        assert_eq!(parsed["result"]["content"][0]["text"], "ok\n");
+    }
+
+    #[tokio::test]
+    async fn slow_tools_call_upgrades_to_sse_with_keepalive_and_progress_notifications() {
+        let (mut server, mut client) = loopback_pair().await;
+        let req = json!({
+            "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+            "params": {
+                "name": "upload_file",
+                "arguments": {},
+                "_meta": { "progressToken": "tok-42" }
+            }
+        });
+        let progress_detail = Arc::new(StdMutex::new(None));
+        let detail_writer = progress_detail.clone();
+        let cfg = fast_test_stream_cfg();
+
+        let srv = tokio::spawn(async move {
+            stream_streamable_response(
+                &mut server,
+                &req,
+                Some("application/json, text/event-stream"),
+                cfg,
+                || {},
+                progress_detail,
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    *detail_writer.lock().unwrap() =
+                        Some("backup.tar.gz: 60% (60.0 MiB / 100.0 MiB)".to_string());
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    Some(json!({
+                        "jsonrpc": "2.0", "id": 42,
+                        "result": { "content": [{ "type": "text", "text": "Uploaded 100 bytes" }], "isError": false }
+                    }))
+                },
+            )
+            .await;
+        });
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        srv.await.unwrap();
+
+        let text = String::from_utf8_lossy(&raw);
+        let (headers, chunked_body) = text.split_once("\r\n\r\n").expect("HTTP response");
+        assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+        assert!(headers.contains("Content-Type: text/event-stream"), "{headers}");
+        assert!(headers.contains("Transfer-Encoding: chunked"), "{headers}");
+        assert!(headers.contains("X-Accel-Buffering: no"), "{headers}");
+
+        let decoded = String::from_utf8(decode_chunked(chunked_body.as_bytes())).unwrap();
+        assert!(decoded.contains(http::SSE_KEEPALIVE), "SSE 流必须含保活注释:\n{decoded}");
+
+        let events: Vec<Value> = decoded
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|d| serde_json::from_str::<Value>(d).unwrap())
+            .collect();
+        let progress_events: Vec<&Value> = events
+            .iter()
+            .filter(|e| e.get("method").and_then(Value::as_str) == Some("notifications/progress"))
+            .collect();
+        assert!(progress_events.len() >= 2, "长调用期间应发出多条进度通知: {events:?}");
+        for pair in progress_events.windows(2) {
+            let p0 = pair[0]["params"]["progress"].as_u64().unwrap();
+            let p1 = pair[1]["params"]["progress"].as_u64().unwrap();
+            assert!(p1 > p0, "progress 必须严格递增: {p0} -> {p1}");
+        }
+        assert!(
+            progress_events.iter().all(|e| e["params"]["progressToken"] == "tok-42"),
+            "progressToken 必须回显客户端传入值: {progress_events:?}"
+        );
+        assert!(
+            progress_events.iter().any(|e| {
+                e["params"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("backup.tar.gz: 60%"))
+            }),
+            "后续心跳应带上最新 SFTP 传输进度: {progress_events:?}"
+        );
+
+        let final_reply = events.last().expect("final JSON-RPC response");
+        assert_eq!(final_reply["id"], 42);
+        assert_eq!(final_reply["result"]["content"][0]["text"], "Uploaded 100 bytes");
+    }
+
+    #[tokio::test]
+    async fn slow_tools_call_stays_json_for_json_only_clients() {
+        let (mut server, mut client) = loopback_pair().await;
+        let req = json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "execute_command", "arguments": {} }
+        });
+        let progress_detail = Arc::new(StdMutex::new(None));
+        let cfg = fast_test_stream_cfg();
+
+        let srv = tokio::spawn(async move {
+            stream_streamable_response(
+                &mut server,
+                &req,
+                Some("application/json"),
+                cfg,
+                || {},
+                progress_detail,
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    Some(json!({
+                        "jsonrpc": "2.0", "id": 9,
+                        "result": { "content": [{ "type": "text", "text": "json-only" }], "isError": false }
+                    }))
+                },
+            )
+            .await;
+        });
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        srv.await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("Content-Type: application/json\r\n"), "{text}");
+        let body = text.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["result"]["content"][0]["text"], "json-only");
+    }
+
+    #[tokio::test]
+    async fn half_closed_shut_wr_client_is_not_prematurely_cancelled() {
+        let (mut server, mut client) = loopback_pair().await;
+        // 客户端半关闭写端（SHUT_WR）但保留读端等响应——旧实现把 Ok(0) 当作断连直接取消命令。
+        client.shutdown().await.unwrap();
+
+        let req = json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "execute_command", "arguments": {} }
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_flag = cancelled.clone();
+        let progress_detail = Arc::new(StdMutex::new(None));
+        let cfg = fast_test_stream_cfg();
+
+        let srv = tokio::spawn(async move {
+            stream_streamable_response(
+                &mut server,
+                &req,
+                Some("application/json, text/event-stream"),
+                cfg,
+                move || {
+                    cancel_flag.store(true, Ordering::Relaxed);
+                },
+                progress_detail,
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+                    Some(json!({
+                        "jsonrpc": "2.0", "id": 11,
+                        "result": { "content": [{ "type": "text", "text": "completed-after-shut-wr" }], "isError": false }
+                    }))
+                },
+            )
+            .await;
+        });
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        srv.await.unwrap();
+
+        assert!(!cancelled.load(Ordering::Relaxed), "半关闭 SHUT_WR 客户端绝不能被误判为断连取消");
+        let text = String::from_utf8_lossy(&raw);
+        let (_, chunked_body) = text.split_once("\r\n\r\n").unwrap();
+        let decoded = String::from_utf8(decode_chunked(chunked_body.as_bytes())).unwrap();
+        assert!(decoded.contains("completed-after-shut-wr"), "应完整收到最终响应:\n{decoded}");
+    }
+
+    #[tokio::test]
+    async fn truly_disconnected_client_triggers_cooperative_cancellation() {
+        let (mut server, mut client) = loopback_pair().await;
+        let req = json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": { "name": "execute_command", "arguments": {} }
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_setter = cancelled.clone();
+        let cancel_watcher = cancelled.clone();
+        let progress_detail = Arc::new(StdMutex::new(None));
+        let cfg = fast_test_stream_cfg();
+
+        let srv = tokio::spawn(async move {
+            stream_streamable_response(
+                &mut server,
+                &req,
+                Some("application/json, text/event-stream"),
+                cfg,
+                move || {
+                    cancel_setter.store(true, Ordering::Relaxed);
+                },
+                progress_detail,
+                async move {
+                    while !cancel_watcher.load(Ordering::Relaxed) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Some(json!({ "jsonrpc": "2.0", "id": 12, "result": { "isError": true } }))
+                },
+            )
+            .await;
+        });
+
+        // 等服务端升级成 SSE 并写出首帧后，直接彻底关闭客户端连接。
+        let mut head = [0u8; 64];
+        let n = client.read(&mut head).await.unwrap();
+        assert!(n > 0);
+        drop(client);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), srv)
+            .await
+            .expect("客户端真断连后服务端必须尽快协作取消并退出")
+            .unwrap();
+        assert!(cancelled.load(Ordering::Relaxed), "真断连必须触发协作取消标志");
     }
 }
