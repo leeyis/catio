@@ -703,6 +703,9 @@ impl McpJobManager {
 
     /// 删除用户时清除该用户全部 Detached 作业记录并归还其 `owner_active` 槽位，
     /// 返回活跃作业的 `(active_session_id, DetachedMeta)` 供调用方在断开 SSH 前 best-effort 远端终止。
+    ///
+    /// 锁序不变量：绝不同时持有 `entry.state` 与 `entry.detached`（两者永远在各自独立短作用域内顺序加锁），
+    /// 彻底杜绝与 `list_jobs` 并发时的 AB-BA 死锁。
     pub fn purge_owner_detached_jobs(&self, owner: &McpOwner) -> Vec<(String, DetachedMeta)> {
         let mut tbl = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<String> = tbl
@@ -715,18 +718,20 @@ impl McpJobManager {
         let mut released_slots = 0usize;
         for id in ids {
             if let Some(entry) = tbl.jobs.remove(&id) {
+                let is_term = {
+                    entry
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .status
+                        .is_terminal()
+                };
                 if let Some(ref d_lock) = entry.detached {
                     let mut rt = d_lock.lock().unwrap_or_else(|e| e.into_inner());
                     if !rt.slot_released {
                         rt.slot_released = true;
                         released_slots += 1;
                     }
-                    let is_term = entry
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .status
-                        .is_terminal();
                     if !is_term {
                         active_to_cancel.push((rt.active_session_id.clone(), rt.meta.clone()));
                     }
@@ -1992,11 +1997,20 @@ impl McpJobManager {
                     align_detached_bytes(&raw_err, start_err, probe.stderr_size, is_term);
                 let has_more = more_out || more_err;
 
-                // 更新作业终态与单调推进 delivered 游标
-                let (elapsed_ms, duration_ms, killed_confirmed) = {
+                // 更新作业终态与单调推进 delivered 游标：在锁内重检 `st.status.is_terminal()`，
+                // 防止探测期间并发 `cancel_command` 已置终态后被旧 `Running` 探测结果回滚！
+                let (
+                    final_status,
+                    final_exit_code,
+                    final_exit_signal,
+                    final_error,
+                    elapsed_ms,
+                    duration_ms,
+                    killed_confirmed,
+                ) = {
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.delivered = (st.delivered.0.max(next_out), st.delivered.1.max(next_err));
-                    if !already_cancelled {
+                    if !st.status.is_terminal() && !already_cancelled {
                         st.status = effective_status;
                         if probe.exit_code.is_some() {
                             st.exit_code = probe.exit_code;
@@ -2008,25 +2022,32 @@ impl McpJobManager {
                             st.error = probe.error.clone();
                         }
                     }
-                    if is_term && st.finished_at.is_none() {
+                    let cur_status = st.status;
+                    let cur_term = cur_status.is_terminal();
+                    if cur_term && st.finished_at.is_none() {
                         st.finished_at = Some(Instant::now());
                         st.duration_ms = Some(st.started_at.elapsed().as_millis() as u64);
                     }
-                    if is_term {
+                    let (el, dur) = if cur_term {
                         (
                             None,
                             st.duration_ms
                                 .or_else(|| Some(st.started_at.elapsed().as_millis() as u64)),
-                            st.killed_confirmed,
                         )
                     } else {
-                        (
-                            Some(st.started_at.elapsed().as_millis() as u64),
-                            None,
-                            st.killed_confirmed,
-                        )
-                    }
+                        (Some(st.started_at.elapsed().as_millis() as u64), None)
+                    };
+                    (
+                        cur_status,
+                        st.exit_code.or(probe.exit_code),
+                        st.exit_signal.clone().or(probe.exit_signal),
+                        st.error.clone().or(probe.error),
+                        el,
+                        dur,
+                        st.killed_confirmed,
+                    )
                 };
+                let is_term = final_status.is_terminal();
 
                 if is_term {
                     self.release_detached_slot_once(entry);
@@ -2035,13 +2056,13 @@ impl McpJobManager {
                 let cur_str = format_cursor(start_out, start_err);
                 let next_str = format_cursor(next_out, next_err);
                 let env = JobResponseEnvelope {
-                    status: effective_status.as_wire_str(),
+                    status: final_status.as_wire_str(),
                     job_id: Some(entry.job_id.clone()),
                     action_required: if is_term { None } else { Some("poll_or_cancel") },
                     mode: Some("detached"),
                     process_group_isolated: Some(isolated),
-                    exit_code: probe.exit_code,
-                    exit_signal: probe.exit_signal,
+                    exit_code: final_exit_code,
+                    exit_signal: final_exit_signal,
                     killed_confirmed,
                     elapsed_ms,
                     duration_ms,
@@ -2052,7 +2073,7 @@ impl McpJobManager {
                     has_more,
                     cursor: Some(cur_str),
                     next_cursor: Some(next_str),
-                    error: probe.error,
+                    error: final_error,
                     hint: if !is_term {
                         Some(
                             "Detached job is still running. Call poll_command again to stream output or cancel_command to stop it."
@@ -2333,11 +2354,14 @@ impl McpJobManager {
                 ),
             ),
         };
-        let (duration_ms, delivered) = {
+        // 锁内重检终态：若并发 `poll_command` 在取消脚本运行期间已先落了 Completed/TimedOut，保留既有终态！
+        let (final_status, exit_code, exit_signal, final_killed, final_hint, final_error, duration_ms, delivered) = {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.status = JobStatus::Cancelled;
-            st.killed_confirmed = Some(killed_confirmed);
-            st.hint = hint.clone();
+            if !st.status.is_terminal() {
+                st.status = JobStatus::Cancelled;
+                st.killed_confirmed = Some(killed_confirmed);
+                st.hint = hint.clone();
+            }
             if st.finished_at.is_none() {
                 st.finished_at = Some(Instant::now());
             }
@@ -2345,20 +2369,29 @@ impl McpJobManager {
                 .duration_ms
                 .unwrap_or_else(|| st.started_at.elapsed().as_millis() as u64);
             st.duration_ms = Some(dur);
-            (dur, st.delivered)
+            (
+                st.status,
+                st.exit_code,
+                st.exit_signal.clone(),
+                st.killed_confirmed,
+                st.hint.clone(),
+                st.error.clone(),
+                dur,
+                st.delivered,
+            )
         };
         self.release_detached_slot_once(entry);
 
         let cur_str = format_cursor(delivered.0, delivered.1);
         let env = JobResponseEnvelope {
-            status: "cancelled",
+            status: final_status.as_wire_str(),
             job_id: Some(entry.job_id.clone()),
             action_required: None,
             mode: Some("detached"),
             process_group_isolated: Some(meta.process_group_isolated),
-            exit_code: None,
-            exit_signal: None,
-            killed_confirmed: Some(killed_confirmed),
+            exit_code,
+            exit_signal,
+            killed_confirmed: final_killed,
             elapsed_ms: None,
             duration_ms: Some(duration_ms),
             stdout: String::new(),
@@ -2368,8 +2401,8 @@ impl McpJobManager {
             has_more: false,
             cursor: Some(cur_str.clone()),
             next_cursor: Some(cur_str),
-            error: None,
-            hint,
+            error: final_error,
+            hint: final_hint,
         };
         Ok(serde_json::to_string(&env).unwrap_or_default())
     }
@@ -2410,13 +2443,25 @@ impl McpJobManager {
 
         let mut items = Vec::with_capacity(entries.len());
         for entry in entries {
-            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !include_completed && st.status.is_terminal() {
-                continue;
-            }
-            let elapsed_ms = st
-                .duration_ms
-                .unwrap_or_else(|| st.started_at.elapsed().as_millis() as u64);
+            // 先在独立词法块内读取 `entry.state` 并立即释锁，再按需锁 `entry.detached`，
+            // 严守「永不嵌套持有 state 与 detached」不变量。
+            let (status, exit_code, exit_signal, elapsed_ms, attached_out, attached_err) = {
+                let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !include_completed && st.status.is_terminal() {
+                    continue;
+                }
+                let elapsed_ms = st
+                    .duration_ms
+                    .unwrap_or_else(|| st.started_at.elapsed().as_millis() as u64);
+                (
+                    st.status,
+                    st.exit_code,
+                    st.exit_signal.clone(),
+                    elapsed_ms,
+                    st.stdout.total_bytes(),
+                    st.stderr.total_bytes(),
+                )
+            };
             let (stdout_bytes, stderr_bytes, sid) = if let Some(ref d_lock) = entry.detached {
                 let rt = d_lock.lock().unwrap_or_else(|e| e.into_inner());
                 (
@@ -2425,21 +2470,17 @@ impl McpJobManager {
                     rt.active_session_id.clone(),
                 )
             } else {
-                (
-                    st.stdout.total_bytes(),
-                    st.stderr.total_bytes(),
-                    entry.session_id.clone(),
-                )
+                (attached_out, attached_err, entry.session_id.clone())
             };
             items.push(JobSummaryItem {
                 job_id: entry.job_id.clone(),
                 session_id: sid,
                 host: entry.host.clone(),
-                status: st.status.as_wire_str(),
+                status: status.as_wire_str(),
                 mode: entry.mode.as_str(),
                 cmd_preview: entry.cmd_preview.clone(),
-                exit_code: st.exit_code,
-                exit_signal: st.exit_signal.clone(),
+                exit_code,
+                exit_signal,
                 elapsed_ms,
                 stdout_bytes,
                 stderr_bytes,

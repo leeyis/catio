@@ -341,7 +341,16 @@ pub async fn list_directory_with_cancel(
         Ok(res) => match res.status {
             crate::ssh::exec::ExecTermStatus::Completed => match res.exit_code {
                 Some(0) | None if res.exit_signal.is_none() => {
-                    let out = String::from_utf8_lossy(&res.stdout);
+                    // 若 512 KiB 触发截断，丢弃最后一个 '\n' 后的残余半行，防残缺条目混入排序前部。
+                    let slice = if res.stdout_truncated {
+                        match res.stdout.iter().rposition(|&b| b == b'\n') {
+                            Some(pos) => &res.stdout[..pos],
+                            None => &[][..],
+                        }
+                    } else {
+                        &res.stdout[..]
+                    };
+                    let out = String::from_utf8_lossy(slice);
                     return Ok(parse_ls_output(&out, path));
                 }
                 Some(code) => {
@@ -566,9 +575,13 @@ where
 
     on_progress(0);
 
-    let mut file = tokio::fs::File::open(local_path)
-        .await
-        .map_err(|e| SshError::Io(e.to_string()))?;
+    let mut file = match tokio::fs::File::open(local_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = channel.close().await;
+            return Err(SshError::Io(e.to_string()));
+        }
+    };
 
     let mut buf = vec![0u8; CHUNK];
     let mut sent: u64 = 0;
@@ -582,10 +595,13 @@ where
         // 尽量填满 CHUNK（除最后一块外保证为 48KiB 的整块 → base64 无中段填充）。
         let mut filled = 0;
         while filled < CHUNK {
-            let n = file
-                .read(&mut buf[filled..])
-                .await
-                .map_err(|e| SshError::Io(e.to_string()))?;
+            let n = match file.read(&mut buf[filled..]).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = channel.close().await;
+                    return Err(SshError::Io(e.to_string()));
+                }
+            };
             if n == 0 {
                 break;
             }
@@ -596,10 +612,10 @@ where
         }
         let mut b64 = base64::engine::general_purpose::STANDARD.encode(&buf[..filled]);
         b64.push('\n');
-        channel
-            .data(b64.as_bytes())
-            .await
-            .map_err(|e| SshError::Sftp(e.to_string()))?;
+        if let Err(e) = channel.data(b64.as_bytes()).await {
+            let _ = channel.close().await;
+            return Err(SshError::Sftp(e.to_string()));
+        }
         sent += filled as u64;
         if sent - last_emit >= PROGRESS_STEP || filled < CHUNK {
             last_emit = sent;
@@ -610,10 +626,10 @@ where
         }
     }
 
-    channel
-        .eof()
-        .await
-        .map_err(|e| SshError::Sftp(e.to_string()))?;
+    if let Err(e) = channel.eof().await {
+        let _ = channel.close().await;
+        return Err(SshError::Sftp(e.to_string()));
+    }
     wait_exit(&mut channel).await?;
     on_progress(total_bytes);
     Ok(false)
@@ -650,9 +666,13 @@ where
 
     on_progress(0);
 
-    let mut file = tokio::fs::File::create(local_path)
-        .await
-        .map_err(|e| SshError::Io(e.to_string()))?;
+    let mut file = match tokio::fs::File::create(local_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = channel.close().await;
+            return Err(SshError::Io(e.to_string()));
+        }
+    };
 
     let mut b64_buf = String::new();
     let mut written: u64 = 0;
@@ -782,6 +802,7 @@ where
             })
         }
         Err(e) => {
+            let _ = channel.close().await;
             let _ = tokio::fs::remove_file(local_path).await;
             Err(e)
         }
@@ -1319,17 +1340,36 @@ async fn upload_dispatch_or_fallback(
     }
 }
 
+/// 清理远端残留 `.tmp` 临时文件（严格非阻塞重连 + 3s 短超时）：
+/// 若当前会话已断开或正处于 `Reconnecting`，直接跳过，绝不让取消上传永久挂起在重连循环里。
 async fn cleanup_remote_tmp(mgr: &SessionManager, session_id: &str, tmp_path: &str) {
-    if let Ok(sftp) = crate::ssh::sftp_transfer::open_sftp(mgr, session_id).await {
-        let _ = sftp.remove_file(tmp_path).await;
-    } else {
-        // 无 SFTP 子系统（如 ESXi ash）时回退 exec `rm -f --` 清理残留 `.tmp`。
-        let _ = exec_checked(
-            mgr,
-            session_id,
-            &format!("rm -f -- {}", shell_escape(tmp_path)),
-        )
-        .await;
+    let Some(snap) = mgr.session_snapshot(session_id) else {
+        return;
+    };
+    if snap.health != crate::ssh::manager::SessionHealth::Connected {
+        return;
+    }
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    let res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        if let Ok(sftp) =
+            crate::ssh::sftp_transfer::open_sftp_with_cancel(mgr, session_id, &cancel).await
+        {
+            let _ = sftp.remove_file(tmp_path).await;
+        } else {
+            // 无 SFTP 子系统（如 ESXi ash）时回退 exec `rm -f --` 清理残留 `.tmp`。
+            let _ = crate::ssh::exec::run_checked_on_manager(
+                mgr,
+                session_id,
+                &format!("rm -f -- {}", shell_escape(tmp_path)),
+                Some(&cancel),
+            )
+            .await;
+        }
+    })
+    .await;
+    if res.is_err() {
+        cancel_bg.cancel();
     }
 }
 

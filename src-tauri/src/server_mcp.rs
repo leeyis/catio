@@ -362,6 +362,15 @@ pub async fn mcp_streamable_handler(
         _ => return (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
     };
     let user_root = user_mcp_root_token(&st, user_id);
+    // 封堵「首轮 resolve 与获取根令牌之间」的微秒吊销/删用户竞态，同时避免已删用户在 map 残留空根令牌。
+    match st.auth.mcp_token_resolve(&q.token) {
+        Ok(Some((uid, true, _))) if uid == user_id && !user_root.is_cancelled() => {}
+        Ok(None) => {
+            st.mcp_user_tokens.lock().unwrap().remove(&user_id);
+            return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+        }
+        _ => return (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
+    }
 
     let cip = client_ip(&st, connect_info.as_ref(), &headers);
     if !ip_gate_ok(&st, cip.as_deref()) {

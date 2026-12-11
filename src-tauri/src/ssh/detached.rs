@@ -150,9 +150,9 @@ USER_SHELL="$2"
 TIMEOUT_SECS="$3"
 ISOLATED="$4"
 trap '\''rm -f -- "$DIR/run.sh"'\'' EXIT
-# 非空 trap handler 使 RUNNER 不会在 SIGTERM 时早于用户子进程死亡而误报 killedConfirmed，
-# 同时 execve 按 POSIX 自动将用户子进程的 SIGTERM 恢复为 SIG_DFL。
-trap '\'':'\'' TERM
+# 非空 trap handler 使 RUNNER 不会在 SIGTERM/SIGHUP 时早于用户子进程死亡而误报 killedConfirmed，
+# 同时 execve 按 POSIX 自动将用户子进程的 SIGTERM/SIGHUP 恢复为 SIG_DFL。
+trap '\'':'\'' TERM HUP
 PID=$$
 PGID="$PID"
 if [ "$ISOLATED" = "0" ]; then
@@ -169,18 +169,34 @@ CHILD_PID=$!
 WD_PID=0
 if [ "$TIMEOUT_SECS" -gt 0 ] 2>/dev/null; then
   (
-    trap "" TERM
+    # 严禁使用 `trap "" TERM`（SIG_IGN 会经 execve 继承给 sleep，导致 kill "$sp" 失效泄漏孤儿 sleep）！
+    # 使用非空 handler `trap ':' TERM HUP`：Watchdog 自身不自杀，而 sleep 经 execve 恢复 SIG_DFL。
+    trap '\'':'\'' TERM HUP
     WD_CANCELLED=0
     sp=""
-    trap '\''WD_CANCELLED=1; [ -n "$sp" ] && kill "$sp" 2>/dev/null; exit 0'\'' USR1
+    trap '\''WD_CANCELLED=1; [ -n "$sp" ] && kill -KILL "$sp" 2>/dev/null; exit 0'\'' USR1
     sleep "$TIMEOUT_SECS" &
     sp=$!
     if [ "$WD_CANCELLED" = "1" ]; then
-      kill "$sp" 2>/dev/null || true
+      kill -KILL "$sp" 2>/dev/null || true
       exit 0
     fi
-    wait "$sp" 2>/dev/null || exit 0
-    [ "$WD_CANCELLED" = "1" ] && exit 0
+    WEC=0
+    while :; do
+      wait "$sp"
+      WEC=$?
+      if [ "$WD_CANCELLED" = "1" ]; then
+        kill -KILL "$sp" 2>/dev/null || true
+        exit 0
+      fi
+      if ! kill -0 "$sp" 2>/dev/null; then
+        break
+      fi
+    done
+    # 仅在 sleep 自然满时退出（exit 0）时才判超时；若 sleep 被信号杀死（取消）直接退出绝不误写 timed_out！
+    if [ "$WEC" -ne 0 ]; then
+      exit 0
+    fi
     printf "1\n" > "$DIR/timed_out.tmp" && mv -f -- "$DIR/timed_out.tmp" "$DIR/timed_out"
     if [ "$ISOLATED" = "1" ] && [ "$PGID" -ge 2 ] 2>/dev/null; then
       kill -TERM "-$PGID" 2>/dev/null || true
@@ -1099,6 +1115,76 @@ mod tests {
         assert_eq!(
             parse_detached_cancel_outcome(&String::from_utf8_lossy(&co_mis.stdout)),
             DetachedCancelOutcome::DirMismatch
+        );
+
+        // ── 场景 6（红队 Major #1 回归）：带 timeout=30 的快速命令完成后，进程组内不得残留任何孤儿 sleep！ ──
+        let launcher_to30 = build_detached_launcher_script(Some(30));
+        let mut child6 = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&launcher_to30)
+            .env("TMPDIR", tmp_base.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child6
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"echo fast-with-timeout\n")
+            .unwrap();
+        let out6 = child6.wait_with_output().unwrap();
+        assert!(out6.status.success());
+        let meta6 = parse_detached_launch_output(&String::from_utf8_lossy(&out6.stdout)).unwrap();
+        assert!(meta6.process_group_isolated, "test env should isolate pgrp");
+        // 等待作业结束并确认整个进程组（含 watchdog 与 sleep 30）完全清零！
+        let mut group_dead = false;
+        for _ in 0..40 {
+            let check = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("kill -0 -{} 2>/dev/null", meta6.pgid))
+                .status()
+                .unwrap();
+            if !check.success() {
+                group_dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            group_dead,
+            "fast detached job with timeout=30 must NOT leak orphan sleep inside pgrp -{}",
+            meta6.pgid
+        );
+
+        // ── 场景 7（红队 Major #1 回归）：带 timeout=30 的 sleep 60 用 TERM(force=false) 取消，
+        //    必须迅速返回 Confirmed（不能被忽略 SIGTERM 的 sleep 30 卡成 StillAlive）！ ──
+        let mut child7 = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&launcher_to30)
+            .env("TMPDIR", tmp_base.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child7
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"sleep 60\n")
+            .unwrap();
+        let out7 = child7.wait_with_output().unwrap();
+        assert!(out7.status.success());
+        let meta7 = parse_detached_launch_output(&String::from_utf8_lossy(&out7.stdout)).unwrap();
+        let cancel_term_only = build_detached_cancel_script(&meta7, CancelSignal::Term, false).unwrap();
+        let co7 = Command::new("/bin/sh").arg("-c").arg(&cancel_term_only).output().unwrap();
+        assert_eq!(
+            parse_detached_cancel_outcome(&String::from_utf8_lossy(&co7.stdout)),
+            DetachedCancelOutcome::Confirmed,
+            "TERM(force=false) on timed detached job must kill both user sleep and watchdog sleep: {}",
+            String::from_utf8_lossy(&co7.stdout)
         );
     }
 }
