@@ -124,6 +124,16 @@ pub fn run() {
 
     let local_workspaces = std::sync::Arc::new(agent::local_files::LocalWorkspaces::default());
     let ssh_sessions = std::sync::Arc::new(SessionManager::default());
+    let mcp_jobs = std::sync::Arc::new(ssh::jobs::McpJobManager::default());
+    {
+        let jobs_for_hook = mcp_jobs.clone();
+        ssh_sessions.set_remove_hook(std::sync::Arc::new(move |sid| {
+            let j = jobs_for_hook.clone();
+            Box::pin(async move {
+                j.on_session_removed(&sid).await;
+            })
+        }));
+    }
     let app = tauri::Builder::default()
         .append_invoke_initialization_script(include_str!("diagnostics-bootstrap.js"))
         .on_page_load(|_webview, payload| {
@@ -134,6 +144,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(ssh_sessions.clone())
+        .manage(mcp_jobs)
         .manage(ConnManager::default())
         .manage(std::sync::Arc::new(agent::AgentRuntime::production().with_local_workspaces(local_workspaces.clone()).with_background_ssh(ssh_sessions)))
         .manage(local_workspaces)

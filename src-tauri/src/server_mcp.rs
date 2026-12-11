@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +29,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::events::EventSink;
 use crate::mcp::core::{self, ConnEntry, HostEntry, LocalFsPolicy, McpOwner, McpTargets};
@@ -435,15 +435,15 @@ fn request_key(id: &Value) -> Option<String> {
 
 fn cancel_request(st: &AppState, user_id: i64, id: &Value) {
     let Some(key) = request_key(id) else { return };
-    if let Some(flag) = st.mcp_inflight.lock().unwrap().get(&(user_id, key)) {
-        flag.store(true, Ordering::Relaxed);
+    if let Some(tok) = st.mcp_inflight.lock().unwrap().get(&(user_id, key)) {
+        tok.cancel();
     }
 }
 
 struct InflightGuard {
-    map: Arc<Mutex<HashMap<(i64, String), Arc<AtomicBool>>>>,
+    map: Arc<Mutex<HashMap<(i64, String), Arc<CancellationToken>>>>,
     key: Option<(i64, String)>,
-    cancel: Arc<AtomicBool>,
+    explicit_cancelled: Arc<CancellationToken>,
 }
 
 impl Drop for InflightGuard {
@@ -452,7 +452,7 @@ impl Drop for InflightGuard {
             let mut inflight = self.map.lock().unwrap();
             if inflight
                 .get(key)
-                .is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+                .is_some_and(|current| Arc::ptr_eq(current, &self.explicit_cancelled))
             {
                 inflight.remove(key);
             }
@@ -460,23 +460,24 @@ impl Drop for InflightGuard {
     }
 }
 
-/// 当 HTTP 请求被客户端提前断开、axum 取消 handler future 时，触发后台工具任务的协作取消。
+/// 当 HTTP 请求被客户端提前断开、axum 取消 handler future 时，仅触发 `request_aborted`
+///（中断非作业工具或同步等待窗口，但绝不触发 `explicit_cancelled`，从而保护已托管的后台作业）。
 struct CancelOnDrop {
-    cancel: Arc<AtomicBool>,
+    request_aborted: CancellationToken,
     armed: bool,
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.cancel.store(true, Ordering::Relaxed);
+            self.request_aborted.cancel();
         }
     }
 }
 
 /// 执行 `tools/call`：短调用在宽限期内完成时直接回 `application/json`；若客户端声明支持
 /// `text/event-stream` 且超过宽限期仍未完成，则升级为 SSE 流并周期性发送 `: keepalive` 与
-/// `notifications/progress`，客户端断连时通过 `tx.closed()` 协作取消远端 SSH/SFTP 操作。
+/// `notifications/progress`，客户端断连时通过 `tx.closed()` 仅触发 `request_aborted`。
 async fn handle_tools_call(
     st: AppState,
     user_id: i64,
@@ -495,10 +496,16 @@ async fn handle_tools_call(
     let can_sse = mcp_http::accepts_sse(accept);
     let cfg = st.mcp_stream_cfg;
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    // 正交双取消令牌：explicit_cancelled 归 inflight 表（notifications/cancelled / 吊销触发），
+    // request_aborted 派生自它（HTTP/SSE 断连仅触发 request_aborted，绝不杀已注册后台作业）。
+    let explicit_cancelled = Arc::new(CancellationToken::new());
+    let request_aborted = explicit_cancelled.child_token();
     let inflight_key = request_key(&id).map(|k| (user_id, k));
     if let Some(ref key) = inflight_key {
-        st.mcp_inflight.lock().unwrap().insert(key.clone(), cancel.clone());
+        st.mcp_inflight
+            .lock()
+            .unwrap()
+            .insert(key.clone(), explicit_cancelled.clone());
     }
     let progress_detail: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -508,14 +515,16 @@ async fn handle_tools_call(
         let username = username.clone();
         let ip = ip.clone();
         let name = name.clone();
-        let cancel = cancel.clone();
+        let explicit_for_guard = explicit_cancelled.clone();
+        let explicit_for_ctx = (*explicit_cancelled).clone();
+        let abort_for_ctx = request_aborted.clone();
         let progress_detail = progress_detail.clone();
         let inflight_map = st.mcp_inflight.clone();
         tokio::spawn(async move {
             let _inflight_guard = InflightGuard {
                 map: inflight_map,
                 key: inflight_key,
-                cancel: cancel.clone(),
+                explicit_cancelled: explicit_for_guard,
             };
             let sanitized_args = redact::sanitize_tool_args(&name, &args);
             emit_mcp_log(
@@ -542,18 +551,18 @@ async fn handle_tools_call(
                 username: username.clone(),
             });
             let sink: Arc<dyn EventSink> =
-                Arc::new(mcp_http::ProgressCaptureSink::new(base_sink, progress_detail));
-            let (text, is_error) = match core::call_tool_cancellable(
-                &targets,
-                st.conns.as_ref(),
-                st.ssh.as_ref(),
-                &sink,
-                &name,
-                &args,
-                Some(cancel),
-            )
-            .await
-            {
+                Arc::new(mcp_http::ProgressCaptureSink::new(base_sink, progress_detail.clone()));
+            let call_ctx = core::McpCallContext {
+                targets: &targets,
+                conns: st.conns.as_ref(),
+                sessions: st.ssh.as_ref(),
+                jobs: st.jobs.as_ref(),
+                progress: &sink,
+                progress_detail: Some(progress_detail),
+                request_aborted: abort_for_ctx,
+                explicit_cancelled: explicit_for_ctx,
+            };
+            let (text, is_error) = match core::call_tool_with_ctx(&call_ctx, &name, &args).await {
                 Ok(t) => (t, false),
                 Err(t) => (t, true),
             };
@@ -575,7 +584,7 @@ async fn handle_tools_call(
     }
 
     let mut drop_guard = CancelOnDrop {
-        cancel: cancel.clone(),
+        request_aborted: request_aborted.clone(),
         armed: true,
     };
 
@@ -613,12 +622,12 @@ async fn handle_tools_call(
         _ = tokio::time::sleep(cfg.sse_upgrade_delay) => {}
     }
 
-    // 超过短调用宽限期：升级为 SSE 流；将取消所有权从 handler 的 drop_guard 移交给
+    // 超过短调用宽限期：升级为 SSE 流；将断连感知所有权从 handler 的 drop_guard 移交给
     // 监听 `tx.closed()` 的流式写出任务。
     drop_guard.armed = false;
     build_sse_stream_response(
         result_rx,
-        cancel,
+        request_aborted,
         name,
         progress_token,
         progress_detail,
@@ -631,7 +640,7 @@ async fn handle_tools_call(
 /// 并在工具完成后以 `event: message` 交付最终 JSON-RPC 响应。
 pub(crate) fn build_sse_stream_response(
     mut result_rx: tokio::sync::oneshot::Receiver<Value>,
-    cancel: Arc<AtomicBool>,
+    request_aborted: CancellationToken,
     tool_name: String,
     progress_token: Option<Value>,
     progress_detail: Arc<Mutex<Option<String>>>,
@@ -650,7 +659,7 @@ pub(crate) fn build_sse_stream_response(
             initial_detail.as_deref(),
         );
         if tx.send(Ok(Bytes::from(initial_frame))).await.is_err() {
-            cancel.store(true, Ordering::Relaxed);
+            request_aborted.cancel();
             return;
         }
 
@@ -669,7 +678,7 @@ pub(crate) fn build_sse_stream_response(
                     return;
                 }
                 _ = tx.closed() => {
-                    cancel.store(true, Ordering::Relaxed);
+                    request_aborted.cancel();
                     return;
                 }
                 _ = heartbeat.tick() => {
@@ -683,7 +692,7 @@ pub(crate) fn build_sse_stream_response(
                         detail.as_deref(),
                     );
                     if tx.send(Ok(Bytes::from(frame))).await.is_err() {
-                        cancel.store(true, Ordering::Relaxed);
+                        request_aborted.cancel();
                         return;
                     }
                 }
@@ -752,7 +761,7 @@ mod tests {
     #[tokio::test]
     async fn sse_stream_response_emits_keepalive_progress_and_final_message() {
         let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let request_aborted = CancellationToken::new();
         let detail = Arc::new(Mutex::new(None));
         let detail_writer = detail.clone();
         let cfg = mcp_http::StreamConfig {
@@ -773,7 +782,7 @@ mod tests {
 
         let resp = build_sse_stream_response(
             rx,
-            cancel.clone(),
+            request_aborted.clone(),
             "execute_command".into(),
             Some(json!("srv-tok")),
             detail,
@@ -801,13 +810,14 @@ mod tests {
         assert!(progress.iter().all(|e| e["params"]["progressToken"] == "srv-tok"));
         assert_eq!(events.last().unwrap()["id"], 5);
         assert_eq!(events.last().unwrap()["result"]["content"][0]["text"], "done");
-        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(!request_aborted.is_cancelled());
     }
 
     #[tokio::test]
-    async fn sse_stream_drop_triggers_cooperative_cancellation() {
+    async fn sse_stream_drop_triggers_request_aborted_only() {
         let (_tx, rx) = tokio::sync::oneshot::channel::<Value>();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let explicit_cancelled = CancellationToken::new();
+        let request_aborted = explicit_cancelled.child_token();
         let detail = Arc::new(Mutex::new(None));
         let cfg = mcp_http::StreamConfig {
             sse_upgrade_delay: std::time::Duration::from_millis(10),
@@ -817,7 +827,7 @@ mod tests {
 
         let resp = build_sse_stream_response(
             rx,
-            cancel.clone(),
+            request_aborted.clone(),
             "execute_command".into(),
             None,
             detail,
@@ -831,25 +841,32 @@ mod tests {
         drop(data_stream);
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-        while !cancel.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
+        while !request_aborted.is_cancelled() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(cancel.load(Ordering::Relaxed), "dropping SSE stream must cancel in-flight tool");
+        assert!(
+            request_aborted.is_cancelled(),
+            "dropping SSE stream must trigger request_aborted"
+        );
+        assert!(
+            !explicit_cancelled.is_cancelled(),
+            "dropping SSE stream must NOT trigger explicit_cancelled"
+        );
     }
 
     #[test]
     fn cancel_request_is_scoped_by_user_id() {
         let tmp = tempfile::tempdir().unwrap();
         let st = AppState::new(tmp.path().join("static"), tmp.path().join("data")).unwrap();
-        let f1 = Arc::new(AtomicBool::new(false));
-        let f2 = Arc::new(AtomicBool::new(false));
+        let f1 = Arc::new(CancellationToken::new());
+        let f2 = Arc::new(CancellationToken::new());
         {
             let mut map = st.mcp_inflight.lock().unwrap();
             map.insert((1, "7".into()), f1.clone());
             map.insert((2, "7".into()), f2.clone());
         }
         cancel_request(&st, 2, &json!(7));
-        assert!(!f1.load(Ordering::Relaxed), "用户 2 的取消通知不得影响用户 1 的同 id 请求");
-        assert!(f2.load(Ordering::Relaxed), "用户 2 自己的请求应被置位取消");
+        assert!(!f1.is_cancelled(), "用户 2 的取消通知不得影响用户 1 的同 id 请求");
+        assert!(f2.is_cancelled(), "用户 2 自己的请求应被置位取消");
     }
 }

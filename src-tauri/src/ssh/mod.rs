@@ -3,6 +3,7 @@ pub mod conn;
 pub mod exec;
 pub mod import;
 pub mod ids;
+pub mod jobs;
 pub mod knownhosts;
 pub mod manager;
 pub mod monitor;

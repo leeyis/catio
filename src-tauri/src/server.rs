@@ -124,9 +124,11 @@ pub struct AppState {
     /// `X-Forwarded-For` entry as the client IP (reverse-proxy deployments); otherwise it uses the
     /// raw peer IP from `ConnectInfo`.
     pub mcp_trust_proxy: bool,
-    /// Server-mode MCP in-flight `tools/call` cancellation flags, scoped by `(user_id, request_key)`
-    /// so `notifications/cancelled` can only cancel the calling user's own request.
-    pub mcp_inflight: Arc<std::sync::Mutex<HashMap<(i64, String), Arc<std::sync::atomic::AtomicBool>>>>,
+    /// Server-mode MCP in-flight `tools/call` explicit cancellation tokens, scoped by `(user_id, request_key)`
+    /// so `notifications/cancelled` / token revocation only cancels the calling user's own requests.
+    pub mcp_inflight: Arc<std::sync::Mutex<HashMap<(i64, String), Arc<tokio_util::sync::CancellationToken>>>>,
+    /// Shared MCP SSH async job manager (Attached + Detached).
+    pub jobs: Arc<crate::ssh::jobs::McpJobManager>,
     /// Streamable HTTP SSE upgrade/heartbeat timings (defaults to 2s/15s; overridable in tests).
     pub mcp_stream_cfg: crate::mcp::http::StreamConfig,
 }
@@ -159,6 +161,17 @@ impl AppState {
             Ok(raw) => crate::netmatch::parse_allowlist_strict(&raw)?,
             Err(_) => Vec::new(),
         };
+        let ssh = Arc::new(SessionManager::default());
+        let jobs = Arc::new(crate::ssh::jobs::McpJobManager::default());
+        {
+            let jobs_hook = jobs.clone();
+            ssh.set_remove_hook(Arc::new(move |sid| {
+                let j = jobs_hook.clone();
+                Box::pin(async move {
+                    j.on_session_removed(&sid).await;
+                })
+            }));
+        }
         Ok(AppState {
             optical: crate::optical::OpticalState::from_installation(data_dir.join("optical.hash")),
             installation: crate::installation::InstallationSettings::from_installation(),
@@ -168,7 +181,7 @@ impl AppState {
             history_lock: Arc::new(std::sync::Mutex::new(())),
             auth: Arc::new(auth),
             sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            ssh: Arc::new(SessionManager::default()),
+            ssh,
             ws: Arc::new(WsHub::default()),
             agent: Arc::new(crate::agent::AgentRuntime::production()),
             vnc: Arc::new(VncManager::default()),
@@ -191,6 +204,7 @@ impl AppState {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             mcp_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            jobs,
             mcp_stream_cfg: crate::mcp::http::StreamConfig::default(),
         })
     }
@@ -502,6 +516,24 @@ fn user_create(st: &AppState, args: &Value, actor: &User) -> Response {
     json_or_err(st.auth.create_user(username, password, is_admin))
 }
 
+/// Synchronously cancel all in-flight MCP requests and attached SSH jobs owned by `user_id`.
+/// Non-blocking so it can be called directly inside synchronous admin/token handlers.
+fn revoke_user_mcp(st: &AppState, user_id: i64) {
+    let tokens: Vec<Arc<tokio_util::sync::CancellationToken>> = {
+        let inflight = st.mcp_inflight.lock().unwrap();
+        inflight
+            .iter()
+            .filter(|((uid, _), _)| *uid == user_id)
+            .map(|(_, tok)| tok.clone())
+            .collect()
+    };
+    for tok in tokens {
+        tok.cancel();
+    }
+    st.jobs
+        .cancel_owner_attached_jobs(&crate::mcp::core::McpOwner::User(user_id));
+}
+
 fn user_delete(st: &AppState, args: &Value, actor: &User) -> Response {
     if !actor.is_admin {
         return forbidden();
@@ -511,9 +543,63 @@ fn user_delete(st: &AppState, args: &Value, actor: &User) -> Response {
     };
     match st.auth.delete_user(id) {
         Ok(()) => {
-            // Invalidate the deleted user's live sessions so their cookie stops working now,
-            // not just on next restart (the session cached their User incl. is_admin).
+            // Invalidate the deleted user's live sessions, cancel in-flight MCP calls & attached jobs,
+            // and asynchronously disconnect all live SSH sessions & DB connections owned by this user.
             purge_user_sessions(st, id);
+            revoke_user_mcp(st, id);
+
+            let ssh_ids: Vec<String> = {
+                let mut owners = st.ssh_owners.lock().unwrap();
+                let ids: Vec<String> = owners
+                    .iter()
+                    .filter(|(_, &o)| o == id)
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                for sid in &ids {
+                    owners.remove(sid);
+                }
+                let mut meta = st.ssh_meta.lock().unwrap();
+                for sid in &ids {
+                    meta.remove(sid);
+                }
+                ids
+            };
+            let conn_ids: Vec<String> = {
+                let mut owners = st.conn_owners.lock().unwrap();
+                let ids: Vec<String> = owners
+                    .iter()
+                    .filter(|(_, &o)| o == id)
+                    .map(|(cid, _)| cid.clone())
+                    .collect();
+                for cid in &ids {
+                    owners.remove(cid);
+                }
+                let mut meta = st.conn_meta.lock().unwrap();
+                for cid in &ids {
+                    meta.remove(cid);
+                }
+                ids
+            };
+            if !ssh_ids.is_empty() || !conn_ids.is_empty() {
+                let ssh_mgr = st.ssh.clone();
+                let conn_mgr = st.conns.clone();
+                tokio::spawn(async move {
+                    for sid in ssh_ids {
+                        ssh_mgr.remove_monitor(&sid).await;
+                        if let Some(sess) = ssh_mgr.remove(&sid).await {
+                            let _ = sess
+                                .lock()
+                                .await
+                                .handle
+                                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                                .await;
+                        }
+                    }
+                    for cid in conn_ids {
+                        let _ = conn_mgr.remove(&cid).await;
+                    }
+                });
+            }
             Json(json!({ "ok": true })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -632,6 +718,7 @@ fn mcp_token_regenerate(st: &AppState, actor: &User) -> Response {
     let token = new_session_token();
     match st.auth.mcp_token_upsert(actor.id, &token) {
         Ok(()) => {
+            revoke_user_mcp(st, actor.id);
             let enabled = st.auth.mcp_token_get(actor.id).ok().flatten().map(|(_, e)| e).unwrap_or(true);
             Json(json!({ "token": token, "enabled": enabled })).into_response()
         }
@@ -644,7 +731,12 @@ fn mcp_token_regenerate(st: &AppState, actor: &User) -> Response {
 fn mcp_token_set_enabled(st: &AppState, args: &Value, actor: &User) -> Response {
     let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     match st.auth.mcp_token_set_enabled(actor.id, enabled) {
-        Ok(()) => Json(json!({ "enabled": enabled })).into_response(),
+        Ok(()) => {
+            if !enabled {
+                revoke_user_mcp(st, actor.id);
+            }
+            Json(json!({ "enabled": enabled })).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

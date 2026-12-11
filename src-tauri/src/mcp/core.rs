@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -26,8 +26,12 @@ use crate::db::manager::ConnManager;
 use crate::db::table_import::{ImportColumnMapping, ImportSqlBatch, ParsedImportFile};
 use crate::events::EventSink;
 use crate::ssh::exec::{
-    build_shell_command, run_structured_on_manager, ExecOptions, ExecTermStatus,
-    DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES, MIN_MAX_OUTPUT_BYTES, STDIN_MAX_BYTES,
+    build_shell_command, DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES, MIN_MAX_OUTPUT_BYTES,
+    STDIN_MAX_BYTES,
+};
+use crate::ssh::jobs::{
+    parse_cursor, CancelSignal, McpJobManager, StartAttachedRequest, DEFAULT_EXEC_WAIT_MS,
+    DEFAULT_POLL_WAIT_MS, MAX_WAIT_MS,
 };
 use crate::ssh::manager::{SessionHealth, SessionManager};
 
@@ -89,6 +93,22 @@ pub trait McpTargets: Send + Sync {
     fn host_visible(&self, session_id: &str) -> bool {
         self.list_hosts().iter().any(|h| h.session_id == session_id)
     }
+}
+
+/// Per-call context passed by both Desktop and Server transport heads into [`call_tool_with_ctx`].
+pub struct McpCallContext<'a> {
+    pub targets: &'a dyn McpTargets,
+    pub conns: &'a ConnManager,
+    pub sessions: &'a SessionManager,
+    pub jobs: &'a McpJobManager,
+    pub progress: &'a Arc<dyn EventSink>,
+    pub progress_detail: Option<Arc<StdMutex<Option<String>>>>,
+    /// Derived from `explicit_cancelled.child_token()`: fires on HTTP/SSE disconnect OR explicit cancel.
+    /// Aborts non-job tools and pre-registration opens; NEVER kills an already-registered background job.
+    pub request_aborted: CancellationToken,
+    /// Fires ONLY on JSON-RPC `notifications/cancelled`, server shutdown, or token revocation.
+    /// Terminates an `execute_command` job only if `jobId` has not yet been returned and `waitMs > 0`.
+    pub explicit_cancelled: CancellationToken,
 }
 
 // ---- tool catalog ----
@@ -235,7 +255,7 @@ pub fn tools_list_for(policy: LocalFsPolicy) -> Value {
         }),
         json!({
             "name": "execute_command",
-            "description": "Execute a command on a connected SSH host and return structured JSON output (status, exitCode, stdout, stderr, durationMs). Use the `connectionName` arg (call list_hosts first; defaults to the only active host).",
+            "description": "Execute a command on a connected SSH host and return structured JSON output. Short commands complete synchronously within waitMs (default 20000ms); longer commands return status=\"running\" with a jobId so you can call poll_command for incremental output or cancel_command to stop them without hitting client/proxy timeouts.",
             "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
@@ -244,15 +264,57 @@ pub fn tools_list_for(policy: LocalFsPolicy) -> Value {
                     "directory": { "type": "string", "description": "Working directory for command execution (optional; supports ~ expansion on POSIX)" },
                     "connectionName": { "type": "string", "description": "SSH connection name (optional; defaults to the only active host)" },
                     "timeout": { "type": "number", "description": "Positive command timeout in milliseconds (optional; no timeout by default)" },
+                    "waitMs": { "type": "number", "description": "Max sync wait in milliseconds before returning status=\"running\" with a jobId (default 20000, range 0..=50000; 0 starts in background immediately)" },
                     "stdin": { "type": "string", "description": "Optional UTF-8 input piped to command stdin (max 1 MiB)" },
                     "env": {
                         "type": "object",
                         "description": "Optional POSIX environment variables (max 64 entries, 64 KiB total)",
                         "additionalProperties": { "type": "string" }
                     },
-                    "maxBytes": { "type": "number", "description": "Maximum bytes retained per stream (default 65536, range 512..=262144)" }
+                    "maxBytes": { "type": "number", "description": "Maximum bytes returned in this call (default 65536, range 512..=262144)" }
                 },
                 "required": ["cmdString"]
+            }
+        }),
+        json!({
+            "name": "poll_command",
+            "description": "Fetch incremental stdout/stderr and current status for a running or recently completed execute_command job. Omit cursor to automatically continue from the server-tracked cursor.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "jobId": { "type": "string", "description": "Job ID returned by execute_command" },
+                    "waitMs": { "type": "number", "description": "Long-poll wait in milliseconds for new output or completion (default 15000, range 0..=50000)" },
+                    "cursor": { "type": "string", "description": "Optional opaque cursor from a previous response (omit to auto-advance; pass \"0:0\" to replay from buffered start)" },
+                    "maxBytes": { "type": "number", "description": "Maximum bytes returned across stdout+stderr (default 65536, range 512..=262144)" }
+                },
+                "required": ["jobId"]
+            }
+        }),
+        json!({
+            "name": "cancel_command",
+            "description": "Send a termination signal (TERM/INT/KILL/HUP) to a running execute_command job and report whether exit was confirmed by the remote sshd.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "jobId": { "type": "string", "description": "Job ID returned by execute_command" },
+                    "signal": { "type": "string", "description": "Signal name: TERM (default), INT, KILL, or HUP" },
+                    "force": { "type": "boolean", "description": "Escalate to SIGKILL if process does not exit after initial signal (default true)" }
+                },
+                "required": ["jobId"]
+            }
+        }),
+        json!({
+            "name": "list_commands",
+            "description": "List running and recently completed execute_command jobs owned by the current caller.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connectionName": { "type": "string", "description": "Optional SSH connection name/id filter" },
+                    "includeCompleted": { "type": "boolean", "description": "Include recently completed jobs (default true)" }
+                }
             }
         }),
     ];
@@ -315,22 +377,66 @@ pub async fn call_tool_cancellable(
     args: &Value,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, String> {
+    let explicit_cancelled = CancellationToken::new();
+    let request_aborted = explicit_cancelled.child_token();
+    let bridge = cancel.map(|flag| {
+        let tok = explicit_cancelled.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        tokio::spawn(async move {
+            while !done_bg.load(Ordering::Relaxed) {
+                if flag.load(Ordering::Relaxed) {
+                    tok.cancel();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        done
+    });
+    let jobs = McpJobManager::default();
+    let ctx = McpCallContext {
+        targets,
+        conns,
+        sessions,
+        jobs: &jobs,
+        progress,
+        progress_detail: None,
+        request_aborted,
+        explicit_cancelled,
+    };
+    let res = call_tool_with_ctx(&ctx, name, args).await;
+    if let Some(done) = bridge {
+        done.store(true, Ordering::Relaxed);
+    }
+    res
+}
+
+/// Primary MCP tool dispatcher shared by Desktop and Server heads.
+pub async fn call_tool_with_ctx(
+    ctx: &McpCallContext<'_>,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
     match name {
         // ---- database ----
-        "list_connections" => Ok(tool_list_connections(targets)),
-        "list_schemas" => tool_list_schemas(targets, conns, args).await,
-        "list_tables" => tool_list_tables(targets, conns, args).await,
-        "get_ddl" => tool_get_ddl(targets, conns, args).await,
-        "query_sql" => tool_query_sql(targets, conns, args).await,
-        "insert_sql" => tool_write_sql(targets, conns, args, "INSERT").await,
-        "insert_rows" => tool_insert_rows(targets, conns, args).await,
-        "update_sql" => tool_write_sql(targets, conns, args, "UPDATE").await,
-        "delete_sql" => tool_write_sql(targets, conns, args, "DELETE").await,
+        "list_connections" => Ok(tool_list_connections(ctx.targets)),
+        "list_schemas" => tool_list_schemas(ctx.targets, ctx.conns, args).await,
+        "list_tables" => tool_list_tables(ctx.targets, ctx.conns, args).await,
+        "get_ddl" => tool_get_ddl(ctx.targets, ctx.conns, args).await,
+        "query_sql" => tool_query_sql(ctx.targets, ctx.conns, args).await,
+        "insert_sql" => tool_write_sql(ctx.targets, ctx.conns, args, "INSERT").await,
+        "insert_rows" => tool_insert_rows(ctx.targets, ctx.conns, args).await,
+        "update_sql" => tool_write_sql(ctx.targets, ctx.conns, args, "UPDATE").await,
+        "delete_sql" => tool_write_sql(ctx.targets, ctx.conns, args, "DELETE").await,
         // ---- host ----
-        "list_hosts" => Ok(tool_list_hosts(targets, sessions)),
-        "execute_command" => tool_execute_command(targets, sessions, args, cancel).await,
-        "upload_file" => tool_upload_file(targets, sessions, progress, args, cancel).await,
-        "download_file" => tool_download_file(targets, sessions, progress, args, cancel).await,
+        "list_hosts" => Ok(tool_list_hosts(ctx.targets, ctx.sessions, ctx.jobs)),
+        "execute_command" => tool_execute_command(ctx, args).await,
+        "poll_command" => tool_poll_command(ctx, args).await,
+        "cancel_command" => tool_cancel_command(ctx, args).await,
+        "list_commands" => tool_list_commands(ctx, args),
+        "upload_file" => tool_upload_file(ctx, args).await,
+        "download_file" => tool_download_file(ctx, args).await,
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -644,41 +750,6 @@ async fn tool_insert_rows(targets: &dyn McpTargets, conns: &ConnManager, args: &
 
 // ---- host tools ----
 
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
-/// 命令执行统一结构化 JSON 信封（定型 struct 保证 `status` 恒居首位，避免无 `preserve_order`
-/// 时 serde_json 字母排序把 `stdout` 排在前面）。
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CommandExecEnvelope {
-    pub status: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub action_required: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_signal: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub killed_confirmed: Option<bool>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub stdout: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub stderr: String,
-    #[serde(skip_serializing_if = "is_false")]
-    pub stdout_truncated: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    pub stderr_truncated: bool,
-    pub duration_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HostListItem {
@@ -707,9 +778,14 @@ struct DownloadToolResult {
     bytes: u64,
 }
 
-/// Renders from targets.list_hosts() enriched with lock-free O(1) health snapshots.
+/// Renders from targets.list_hosts() enriched with lock-free O(1) health snapshots and live active job count.
 /// Never calls `sessions.get()` and never locks `Mutex<Session>`.
-fn tool_list_hosts(targets: &dyn McpTargets, sessions: &SessionManager) -> String {
+fn tool_list_hosts(
+    targets: &dyn McpTargets,
+    sessions: &SessionManager,
+    jobs: &McpJobManager,
+) -> String {
+    let owner = targets.owner();
     let arr: Vec<HostListItem> = targets
         .list_hosts()
         .into_iter()
@@ -727,13 +803,14 @@ fn tool_list_hosts(targets: &dyn McpTargets, sessions: &SessionManager) -> Strin
                 }
                 None => (None, "disconnected"),
             };
+            let active_jobs = jobs.active_jobs_for_session(&owner, &h.session_id);
             HostListItem {
                 name: h.name,
                 host: h.host,
                 session_id: h.session_id,
                 user,
                 status,
-                active_jobs: 0,
+                active_jobs,
             }
         })
         .collect();
@@ -795,13 +872,37 @@ pub(crate) fn parse_stdin_arg(args: &Value) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(s.as_bytes().to_vec()))
 }
 
-// → ssh::exec::run_structured_on_manager; safe `directory`/`env` wrapping; structured JSON envelope.
-async fn tool_execute_command(
-    targets: &dyn McpTargets,
-    sessions: &SessionManager,
-    args: &Value,
-    cancel: Option<Arc<AtomicBool>>,
-) -> Result<String, String> {
+pub(crate) fn parse_wait_ms_arg(args: &Value, default_ms: u64) -> Result<u64, String> {
+    let Some(val) = args.get("waitMs") else {
+        return Ok(default_ms);
+    };
+    if val.is_null() {
+        return Ok(default_ms);
+    }
+    let n = val
+        .as_u64()
+        .ok_or_else(|| "'waitMs' must be a non-negative integer".to_string())?;
+    if n > MAX_WAIT_MS {
+        return Err(format!("'waitMs' must be between 0 and {MAX_WAIT_MS}"));
+    }
+    Ok(n)
+}
+
+/// Bridge a `CancellationToken` to the legacy `Arc<AtomicBool>` consumed by SFTP transfer functions
+/// with zero polling overhead.
+fn spawn_cancel_flag_bridge(token: &CancellationToken) -> (Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+    let flag = Arc::new(AtomicBool::new(token.is_cancelled()));
+    let f = flag.clone();
+    let tok = token.clone();
+    let handle = tokio::spawn(async move {
+        tok.cancelled().await;
+        f.store(true, Ordering::Relaxed);
+    });
+    (flag, handle)
+}
+
+// → ssh::jobs::McpJobManager (Attached mode): sync within waitMs, otherwise returns status="running" + jobId.
+async fn tool_execute_command(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
     let cmd = args
         .get("cmdString")
         .and_then(Value::as_str)
@@ -809,135 +910,100 @@ async fn tool_execute_command(
     let conn = args.get("connectionName").and_then(Value::as_str);
     let directory = args.get("directory").and_then(Value::as_str);
     let timeout_ms = args.get("timeout").and_then(Value::as_u64).filter(|ms| *ms > 0);
+    let wait_ms = parse_wait_ms_arg(args, DEFAULT_EXEC_WAIT_MS)?;
     let env = parse_env_arg(args)?;
     let stdin = parse_stdin_arg(args)?;
     let max_bytes = parse_max_bytes_arg(args)?;
 
     let full = build_shell_command(cmd, directory, env.as_ref())?;
-    let sid = targets.resolve_host(conn)?;
+    let sid = ctx.targets.resolve_host(conn)?;
 
-    let cancel_token = CancellationToken::new();
-    let bridge_guard = cancel.map(|flag| {
-        let tok = cancel_token.clone();
-        let done = Arc::new(AtomicBool::new(false));
-        let done_bg = done.clone();
-        tokio::spawn(async move {
-            while !done_bg.load(Ordering::Relaxed) {
-                if flag.load(Ordering::Relaxed) {
-                    tok.cancel();
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        });
-        done
-    });
+    let outcome = ctx
+        .jobs
+        .start_attached_on_manager(
+            ctx.sessions,
+            StartAttachedRequest {
+                owner: ctx.targets.owner(),
+                session_id: sid,
+                cmd: full,
+                cmd_preview_source: cmd.to_string(),
+                stdin,
+                timeout: timeout_ms.map(Duration::from_millis),
+                wait_ms,
+                max_bytes,
+                progress_detail: ctx.progress_detail.clone(),
+            },
+            &ctx.request_aborted,
+            &ctx.explicit_cancelled,
+        )
+        .await?;
 
-    let started = std::time::Instant::now();
-    let res = run_structured_on_manager(
-        sessions,
-        &sid,
-        &full,
-        ExecOptions {
-            stdin,
-            timeout: timeout_ms.map(Duration::from_millis),
-            max_bytes,
-            on_progress: None,
-        },
-        &cancel_token,
-    )
-    .await;
-
-    if let Some(done) = bridge_guard {
-        done.store(true, Ordering::Relaxed);
-    }
-
-    match res {
-        Ok(r) => {
-            let status_str = match r.status {
-                ExecTermStatus::Completed => "completed",
-                ExecTermStatus::TimedOut => "timed_out",
-                ExecTermStatus::Cancelled => "cancelled",
-                ExecTermStatus::ExecFailed => "exec_failed",
-                ExecTermStatus::ConnectionLost => "connection_lost",
-            };
-            let hint = match (r.status, r.killed_confirmed) {
-                (ExecTermStatus::TimedOut | ExecTermStatus::Cancelled, Some(false)) => Some(
-                    "Remote sshd did not confirm process exit; remote process may still be running."
-                        .into(),
-                ),
-                _ => None,
-            };
-            let envelope = CommandExecEnvelope {
-                status: status_str,
-                job_id: None,
-                action_required: None,
-                exit_code: r.exit_code,
-                exit_signal: r.exit_signal,
-                killed_confirmed: r.killed_confirmed,
-                stdout: r.stdout,
-                stderr: r.stderr,
-                stdout_truncated: r.stdout_truncated,
-                stderr_truncated: r.stderr_truncated,
-                duration_ms: r.duration_ms,
-                error: r.error,
-                hint,
-            };
-            let json_text = serde_json::to_string(&envelope).unwrap_or_default();
-            match r.status {
-                ExecTermStatus::Completed => Ok(json_text),
-                _ => Err(json_text),
-            }
-        }
-        Err(crate::ssh::SshError::TimedOut { partial }) => {
-            let envelope = CommandExecEnvelope {
-                status: "timed_out",
-                job_id: None,
-                action_required: None,
-                exit_code: None,
-                exit_signal: None,
-                killed_confirmed: Some(false),
-                stdout: partial,
-                stderr: String::new(),
-                stdout_truncated: false,
-                stderr_truncated: false,
-                duration_ms: started.elapsed().as_millis() as u64,
-                error: Some("timed out before command channel opened (host may be reconnecting)".into()),
-                hint: None,
-            };
-            Err(serde_json::to_string(&envelope).unwrap_or_default())
-        }
-        Err(crate::ssh::SshError::Cancelled) => {
-            let envelope = CommandExecEnvelope {
-                status: "cancelled",
-                job_id: None,
-                action_required: None,
-                exit_code: None,
-                exit_signal: None,
-                killed_confirmed: Some(true),
-                stdout: String::new(),
-                stderr: String::new(),
-                stdout_truncated: false,
-                stderr_truncated: false,
-                duration_ms: started.elapsed().as_millis() as u64,
-                error: None,
-                hint: None,
-            };
-            Err(serde_json::to_string(&envelope).unwrap_or_default())
-        }
-        Err(e) => Err(e.to_string()),
+    if outcome.is_error {
+        Err(outcome.json)
+    } else {
+        Ok(outcome.json)
     }
 }
 
+async fn tool_poll_command(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
+    let job_id = string_arg(args, "jobId")?;
+    let wait_ms = parse_wait_ms_arg(args, DEFAULT_POLL_WAIT_MS)?;
+    let max_bytes = parse_max_bytes_arg(args)?;
+    let cursor = match args.get("cursor").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_cursor(raw)?),
+        None => None,
+    };
+    ctx.jobs
+        .poll_job(
+            &ctx.targets.owner(),
+            job_id,
+            wait_ms,
+            cursor,
+            max_bytes,
+            ctx.progress_detail.clone(),
+            &ctx.request_aborted,
+        )
+        .await
+}
+
+async fn tool_cancel_command(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
+    let job_id = string_arg(args, "jobId")?;
+    let signal = CancelSignal::parse(args.get("signal").and_then(Value::as_str))?;
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(true);
+    ctx.jobs
+        .cancel_job(
+            &ctx.targets.owner(),
+            job_id,
+            signal,
+            force,
+            &ctx.request_aborted,
+        )
+        .await
+}
+
+fn tool_list_commands(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
+    let include_completed = args
+        .get("includeCompleted")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let session_filter = match args
+        .get("connectionName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => Some(ctx.targets.resolve_host(Some(name))?),
+        None => None,
+    };
+    let jobs = ctx
+        .jobs
+        .list_jobs(&ctx.targets.owner(), session_filter.as_deref(), include_completed);
+    Ok(serde_json::to_string_pretty(&json!({ "jobs": jobs })).unwrap_or_default())
+}
+
 // → ssh::sftp::upload_blocking_with_outcome. Disabled in Server mode (`LocalFsPolicy::Disabled`).
-async fn tool_upload_file(
-    targets: &dyn McpTargets,
-    sessions: &SessionManager,
-    progress: &Arc<dyn EventSink>,
-    args: &Value,
-    cancel: Option<Arc<AtomicBool>>,
-) -> Result<String, String> {
-    if targets.local_fs_policy() == LocalFsPolicy::Disabled {
+async fn tool_upload_file(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
+    if ctx.targets.local_fs_policy() == LocalFsPolicy::Disabled {
         return Err(
             "upload_file is disabled in server mode for host filesystem isolation; use write_remote_file/edit_remote_file or the web SFTP UI instead."
                 .into(),
@@ -952,17 +1018,19 @@ async fn tool_upload_file(
         .and_then(Value::as_str)
         .ok_or("missing 'remotePath'")?;
     let conn = args.get("connectionName").and_then(Value::as_str);
-    let sid = targets.resolve_host(conn)?;
-    let out = crate::ssh::sftp::upload_blocking_with_outcome(
-        sessions,
+    let sid = ctx.targets.resolve_host(conn)?;
+    let (flag, bridge) = spawn_cancel_flag_bridge(&ctx.request_aborted);
+    let res = crate::ssh::sftp::upload_blocking_with_outcome(
+        ctx.sessions,
         &sid,
         local,
         remote,
-        progress,
-        cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+        ctx.progress,
+        flag,
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await;
+    bridge.abort();
+    let out = res.map_err(|e| e.to_string())?;
     Ok(serde_json::to_string(&UploadToolResult {
         remote_path: remote.to_string(),
         bytes: out.bytes_written,
@@ -972,14 +1040,8 @@ async fn tool_upload_file(
 }
 
 // → ssh::sftp::download_blocking_cancellable. Disabled in Server mode (`LocalFsPolicy::Disabled`).
-async fn tool_download_file(
-    targets: &dyn McpTargets,
-    sessions: &SessionManager,
-    progress: &Arc<dyn EventSink>,
-    args: &Value,
-    cancel: Option<Arc<AtomicBool>>,
-) -> Result<String, String> {
-    if targets.local_fs_policy() == LocalFsPolicy::Disabled {
+async fn tool_download_file(ctx: &McpCallContext<'_>, args: &Value) -> Result<String, String> {
+    if ctx.targets.local_fs_policy() == LocalFsPolicy::Disabled {
         return Err(
             "download_file is disabled in server mode for host filesystem isolation; use read_remote_file or the web SFTP UI instead."
                 .into(),
@@ -994,17 +1056,19 @@ async fn tool_download_file(
         .and_then(Value::as_str)
         .ok_or("missing 'localPath'")?;
     let conn = args.get("connectionName").and_then(Value::as_str);
-    let sid = targets.resolve_host(conn)?;
-    let n = crate::ssh::sftp::download_blocking_cancellable(
-        sessions,
+    let sid = ctx.targets.resolve_host(conn)?;
+    let (flag, bridge) = spawn_cancel_flag_bridge(&ctx.request_aborted);
+    let res = crate::ssh::sftp::download_blocking_cancellable(
+        ctx.sessions,
         &sid,
         remote,
         local,
-        progress,
-        cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+        ctx.progress,
+        flag,
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await;
+    bridge.abort();
+    let n = res.map_err(|e| e.to_string())?;
     Ok(serde_json::to_string(&DownloadToolResult {
         remote_path: remote.to_string(),
         local_path: local.to_string(),
@@ -1145,26 +1209,46 @@ mod tests {
     }
 
     #[test]
-    fn command_exec_envelope_places_status_first_and_omits_defaults() {
-        let env = CommandExecEnvelope {
+    fn tools_list_includes_m2_async_job_tools() {
+        let tools = tools_list();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        for expected in ["execute_command", "poll_command", "cancel_command", "list_commands"] {
+            assert!(names.contains(&expected), "missing tool: {expected}");
+        }
+    }
+
+    #[test]
+    fn job_response_envelope_places_status_first_and_omits_defaults() {
+        let env = crate::ssh::jobs::JobResponseEnvelope {
             status: "completed",
             job_id: None,
             action_required: None,
+            mode: None,
             exit_code: Some(0),
             exit_signal: None,
             killed_confirmed: None,
+            elapsed_ms: None,
+            duration_ms: Some(15),
             stdout: "hello\n".into(),
             stderr: String::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            duration_ms: 15,
+            stdout_dropped_bytes: 0,
+            stderr_dropped_bytes: 0,
+            has_more: false,
+            cursor: None,
+            next_cursor: None,
             error: None,
             hint: None,
         };
         let s = serde_json::to_string(&env).unwrap();
         assert!(s.starts_with(r#"{"status":"completed""#), "got: {s}");
         assert!(!s.contains("stderr"));
-        assert!(!s.contains("stdoutTruncated"));
+        assert!(!s.contains("hasMore"));
+        assert!(!s.contains("jobId"));
     }
 
     #[test]

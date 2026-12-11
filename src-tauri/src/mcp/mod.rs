@@ -31,7 +31,7 @@ pub mod redact;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -79,6 +80,8 @@ struct RunningServer {
     addr: SocketAddr,
     token: String,
     shutdown: watch::Sender<bool>,
+    /// 停机取消根令牌：每个请求的 `explicit_cancelled` 均由此派生，`mcp_stop` 触发它级联中止所有在途调用。
+    server_shutdown: CancellationToken,
     /// serve 任务句柄。`mcp_stop` **必须 await 它**：listener 的存活期就是该任务的存活期，
     /// 只发 shutdown 信号就返回的话，紧接着的 `mcp_start` 会因端口仍被占用而 bind 失败、
     /// 回退到随机端口（端点从 :8765 变成随机值，agent 配置里的端口随之失效）。
@@ -149,9 +152,11 @@ struct ServerCtx<R: tauri::Runtime = tauri::Wry> {
     whitelist: Arc<StdMutex<Vec<WhitelistRule>>>,
     /// Shared with McpState; events are serialized only while at least one listener exists.
     live_log_subscribers: Arc<AtomicUsize>,
-    /// JSON-RPC request id → cooperative cancellation flag. A cancellation notification or
-    /// vanished HTTP client sets the same flag consumed by SSH exec/SFTP cleanup paths.
-    inflight: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// JSON-RPC request id → `explicit_cancelled` token (child of `server_shutdown`).
+    /// `notifications/cancelled` triggers this token and automatically cascades to `request_aborted`.
+    inflight: Arc<StdMutex<HashMap<String, Arc<CancellationToken>>>>,
+    /// Root token cancelled on `mcp_stop`.
+    server_shutdown: CancellationToken,
     /// Streamable HTTP SSE upgrade and heartbeat timings (production defaults; overridable in tests).
     stream_cfg: http::StreamConfig,
 }
@@ -167,6 +172,7 @@ impl<R: tauri::Runtime> Clone for ServerCtx<R> {
             whitelist: self.whitelist.clone(),
             live_log_subscribers: self.live_log_subscribers.clone(),
             inflight: self.inflight.clone(),
+            server_shutdown: self.server_shutdown.clone(),
             stream_cfg: self.stream_cfg,
         }
     }
@@ -182,8 +188,8 @@ fn request_key(id: &Value) -> Option<String> {
 
 fn cancel_request<R: tauri::Runtime>(ctx: &ServerCtx<R>, id: &Value) {
     let Some(key) = request_key(id) else { return };
-    if let Some(flag) = ctx.inflight.lock().unwrap().get(&key) {
-        flag.store(true, Ordering::Relaxed);
+    if let Some(tok) = ctx.inflight.lock().unwrap().get(&key) {
+        tok.cancel();
     }
 }
 
@@ -740,18 +746,28 @@ async fn handle_streamable<R: tauri::Runtime>(
     };
 
     let progress_detail: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
-    let dispatch_future = dispatch(ctx, &req, client_ip, Some(progress_detail.clone()));
-    let req_id = req.get("id").cloned();
+    // 正交双取消令牌：
+    // - explicit_cancelled：仅在 `notifications/cancelled` 或 `mcp_stop` 时触发；
+    // - request_aborted：派生的子令牌；HTTP/SSE 断连只取消它，绝不杀死已托管后台作业！
+    let explicit_cancelled = ctx.server_shutdown.child_token();
+    let request_aborted = explicit_cancelled.child_token();
+    let abort_on_disconnect = request_aborted.clone();
+    let dispatch_future = dispatch(
+        ctx,
+        &req,
+        client_ip,
+        Some(progress_detail.clone()),
+        request_aborted,
+        explicit_cancelled,
+    );
     stream_streamable_response(
         stream,
         &req,
         accept,
         cors_origin,
         ctx.stream_cfg,
-        || {
-            if let Some(id) = req_id.as_ref() {
-                cancel_request(ctx, id);
-            }
+        move || {
+            abort_on_disconnect.cancel();
         },
         progress_detail,
         dispatch_future,
@@ -1012,6 +1028,8 @@ async fn dispatch<R: tauri::Runtime>(
     req: &Value,
     client_ip: &str,
     progress_detail: Option<Arc<StdMutex<Option<String>>>>,
+    request_aborted: CancellationToken,
+    explicit_cancelled: CancellationToken,
 ) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1049,9 +1067,12 @@ async fn dispatch<R: tauri::Runtime>(
         "tools/call" => {
             let id = id?;
             let inflight_key = request_key(&id);
-            let cancel = Arc::new(AtomicBool::new(false));
+            let explicit_handle = Arc::new(explicit_cancelled.clone());
             if let Some(key) = inflight_key.as_ref() {
-                ctx.inflight.lock().unwrap().insert(key.clone(), cancel.clone());
+                ctx.inflight
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), explicit_handle.clone());
             }
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -1065,12 +1086,20 @@ async fn dispatch<R: tauri::Runtime>(
                 &json!({ "tool": name, "arguments": sanitized_args }),
                 json!({ "tool": name, "args": sanitized_args }),
             );
-            let result = call_tool(ctx, &name, &args, cancel.clone(), progress_detail).await;
+            let result = call_tool(
+                ctx,
+                &name,
+                &args,
+                request_aborted,
+                explicit_cancelled,
+                progress_detail,
+            )
+            .await;
             if let Some(key) = inflight_key.as_ref() {
                 let mut inflight = ctx.inflight.lock().unwrap();
                 if inflight
                     .get(key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &cancel))
+                    .is_some_and(|current| Arc::ptr_eq(current, &explicit_handle))
                 {
                     inflight.remove(key);
                 }
@@ -1145,32 +1174,45 @@ impl core::McpTargets for DesktopTargets {
 }
 
 /// Desktop tool entry: assemble the live managers + a Tauri progress sink over this server's
-/// frontend-synced visible set, then hand off to the shared cancellable core.
+/// frontend-synced visible set, then hand off to the shared context-based core.
 async fn call_tool<R: tauri::Runtime>(
     ctx: &ServerCtx<R>,
     name: &str,
     args: &Value,
-    cancel: Arc<AtomicBool>,
+    request_aborted: CancellationToken,
+    explicit_cancelled: CancellationToken,
     progress_detail: Option<Arc<StdMutex<Option<String>>>>,
 ) -> Result<String, String> {
     let cm = ctx.app.state::<crate::db::manager::ConnManager>();
     let sm = ctx.app.state::<Arc<crate::ssh::manager::SessionManager>>();
+    let fallback_jobs;
+    let jobs_ref: &crate::ssh::jobs::McpJobManager = match ctx
+        .app
+        .try_state::<Arc<crate::ssh::jobs::McpJobManager>>()
+    {
+        Some(managed) => managed.inner().as_ref(),
+        None => {
+            fallback_jobs = crate::ssh::jobs::McpJobManager::default();
+            &fallback_jobs
+        }
+    };
     let targets = DesktopTargets { conns: ctx.conns.clone(), hosts: ctx.hosts.clone() };
     let base_sink: Arc<dyn crate::events::EventSink> = Arc::new(crate::events::TauriSink(ctx.app.clone()));
-    let sink: Arc<dyn crate::events::EventSink> = match progress_detail {
+    let sink: Arc<dyn crate::events::EventSink> = match progress_detail.clone() {
         Some(latest) => Arc::new(http::ProgressCaptureSink::new(base_sink, latest)),
         None => base_sink,
     };
-    core::call_tool_cancellable(
-        &targets,
-        cm.inner(),
-        sm.inner(),
-        &sink,
-        name,
-        args,
-        Some(cancel),
-    )
-    .await
+    let call_ctx = core::McpCallContext {
+        targets: &targets,
+        conns: cm.inner(),
+        sessions: sm.inner(),
+        jobs: jobs_ref,
+        progress: &sink,
+        progress_detail,
+        request_aborted,
+        explicit_cancelled,
+    };
+    core::call_tool_with_ctx(&call_ctx, name, args).await
 }
 
 // ---- logging (UTC, per-day file, ≤2MB rolling, 7-day retention) ----
@@ -1475,6 +1517,7 @@ pub async fn mcp_start(app: AppHandle, state: State<'_, McpState>) -> Result<Mcp
     prune_old(&log_dir(), now_epoch());
 
     let (sh_tx, sh_rx) = watch::channel(false);
+    let server_shutdown = CancellationToken::new();
     let ctx = ServerCtx {
         app: app.clone(),
         conns: state.conns.clone(),
@@ -1483,22 +1526,34 @@ pub async fn mcp_start(app: AppHandle, state: State<'_, McpState>) -> Result<Mcp
         whitelist: state.whitelist.clone(),
         live_log_subscribers: state.live_log_subscribers.clone(),
         inflight: Arc::new(StdMutex::new(HashMap::new())),
+        server_shutdown: server_shutdown.clone(),
         stream_cfg: http::StreamConfig::default(),
     };
     let task = tokio::spawn(serve(listener, ctx, sh_rx));
 
-    *state.running.lock().unwrap() =
-        Some(RunningServer { addr, token: token.clone(), shutdown: sh_tx, task });
+    *state.running.lock().unwrap() = Some(RunningServer {
+        addr,
+        token: token.clone(),
+        shutdown: sh_tx,
+        server_shutdown,
+        task,
+    });
     Ok(McpInfo::running(addr, &token))
 }
 
-/// 停止服务。**等 serve 任务真正结束**后才返回，使端口立即可重绑——
-/// 「更新 Token」的 stop→start 依赖这一点（详见 [`RunningServer::task`]）。
+/// 停止服务。触发停机令牌与桌面 Attached 作业清理（有界 ≤500ms），再 **等 serve 任务真正结束**
+/// 才返回，使端口立即可重绑——「更新 Token」的 stop→start 依赖这一点（详见 [`RunningServer::task`]）。
 #[tauri::command]
-pub async fn mcp_stop(state: State<'_, McpState>) -> Result<McpInfo, String> {
+pub async fn mcp_stop(app: AppHandle, state: State<'_, McpState>) -> Result<McpInfo, String> {
     // 先在锁内取出，再在锁外 await：StdMutex 的 guard 不可跨 await 持有。
     let running = state.running.lock().unwrap().take();
     if let Some(rs) = running {
+        rs.server_shutdown.cancel();
+        if let Some(jobs) = app.try_state::<Arc<crate::ssh::jobs::McpJobManager>>() {
+            jobs.cancel_owner_attached_jobs(&core::McpOwner::Desktop);
+            jobs.wait_owner_attached_cleanup(&core::McpOwner::Desktop, Duration::from_millis(500))
+                .await;
+        }
         let _ = rs.shutdown.send(true);
         // accept() 正阻塞在 select! 上，收到信号即 break 并 drop listener。
         let _ = rs.task.await;
@@ -1589,6 +1644,7 @@ mod tests {
         // Testing only core::call_tool bypasses the desktop state lookup that crashed.
         let app = tauri::test::mock_builder()
             .manage(Arc::new(crate::ssh::manager::SessionManager::default()))
+            .manage(Arc::new(crate::ssh::jobs::McpJobManager::default()))
             .manage(crate::db::manager::ConnManager::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
@@ -1604,15 +1660,27 @@ mod tests {
             whitelist: Arc::new(StdMutex::new(Vec::new())),
             live_log_subscribers: Arc::new(AtomicUsize::new(0)),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
+            server_shutdown: CancellationToken::new(),
             stream_cfg: http::StreamConfig::default(),
         };
 
         // Repeat calls on the same desktop context, as an external deployment Agent does.
         for id in 1..=3 {
-            let response = dispatch(&ctx, &json!({
-                "jsonrpc": "2.0", "id": id, "method": "tools/call",
-                "params": { "name": "list_hosts", "arguments": {} }
-            }), "127.0.0.1", None).await.unwrap();
+            let exp = CancellationToken::new();
+            let abort = exp.child_token();
+            let response = dispatch(
+                &ctx,
+                &json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": "list_hosts", "arguments": {} }
+                }),
+                "127.0.0.1",
+                None,
+                abort,
+                exp,
+            )
+            .await
+            .unwrap();
             assert_eq!(response["id"], id);
             assert_eq!(response["result"]["isError"], false);
             let hosts: Value = serde_json::from_str(
@@ -2049,7 +2117,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 11, "method": "tools/call",
             "params": { "name": "execute_command", "arguments": {} }
         });
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let cancel_flag = cancelled.clone();
         let progress_detail = Arc::new(StdMutex::new(None));
         let cfg = fast_test_stream_cfg();
@@ -2062,7 +2130,7 @@ mod tests {
                 None,
                 cfg,
                 move || {
-                    cancel_flag.store(true, Ordering::Relaxed);
+                    cancel_flag.cancel();
                 },
                 progress_detail,
                 async {
@@ -2080,7 +2148,7 @@ mod tests {
         client.read_to_end(&mut raw).await.unwrap();
         srv.await.unwrap();
 
-        assert!(!cancelled.load(Ordering::Relaxed), "半关闭 SHUT_WR 客户端绝不能被误判为断连取消");
+        assert!(!cancelled.is_cancelled(), "半关闭 SHUT_WR 客户端绝不能被误判为断连取消");
         let text = String::from_utf8_lossy(&raw);
         let (_, chunked_body) = text.split_once("\r\n\r\n").unwrap();
         let decoded = String::from_utf8(decode_chunked(chunked_body.as_bytes())).unwrap();
@@ -2088,15 +2156,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truly_disconnected_client_triggers_cooperative_cancellation() {
+    async fn truly_disconnected_client_triggers_request_aborted_without_touching_explicit_cancelled() {
         let (mut server, mut client) = loopback_pair().await;
         let req = json!({
             "jsonrpc": "2.0", "id": 12, "method": "tools/call",
             "params": { "name": "execute_command", "arguments": {} }
         });
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel_setter = cancelled.clone();
-        let cancel_watcher = cancelled.clone();
+        let explicit_cancelled = CancellationToken::new();
+        let request_aborted = explicit_cancelled.child_token();
+        let abort_setter = request_aborted.clone();
+        let abort_watcher = request_aborted.clone();
         let progress_detail = Arc::new(StdMutex::new(None));
         let cfg = fast_test_stream_cfg();
 
@@ -2108,13 +2177,11 @@ mod tests {
                 None,
                 cfg,
                 move || {
-                    cancel_setter.store(true, Ordering::Relaxed);
+                    abort_setter.cancel();
                 },
                 progress_detail,
                 async move {
-                    while !cancel_watcher.load(Ordering::Relaxed) {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
+                    abort_watcher.cancelled().await;
                     Some(json!({ "jsonrpc": "2.0", "id": 12, "result": { "isError": true } }))
                 },
             )
@@ -2129,8 +2196,12 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(2), srv)
             .await
-            .expect("客户端真断连后服务端必须尽快协作取消并退出")
+            .expect("客户端真断连后服务端必须尽快触发 request_aborted 并退出")
             .unwrap();
-        assert!(cancelled.load(Ordering::Relaxed), "真断连必须触发协作取消标志");
+        assert!(request_aborted.is_cancelled(), "真断连必须触发 request_aborted");
+        assert!(
+            !explicit_cancelled.is_cancelled(),
+            "HTTP 真断连绝不能触发 explicit_cancelled（避免杀死已托管后台作业）"
+        );
     }
 }

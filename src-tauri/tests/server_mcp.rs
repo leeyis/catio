@@ -7,6 +7,9 @@
 //!
 //! cookie 闸门下的 `/api/invoke` 调用照其它 server 测试的惯例走 `reqwest`。
 
+mod common;
+use common::test_server;
+
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
@@ -107,7 +110,7 @@ async fn disabled_token_is_rejected() {
 
 #[tokio::test]
 async fn token_list_connections_sees_only_its_own_owner() {
-    let (base, addr) = start().await;
+    let (base, _addr) = start().await;
     let admin = jar();
     invoke(&admin, &base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
     invoke(&admin, &base, "user_create", json!({ "username": "bob", "password": "secret123", "isAdmin": false })).await;
@@ -472,4 +475,151 @@ async fn origin_127_evil_and_oversized_body_are_rejected() {
     let n2 = stream2.read(&mut resp_buf2).await.unwrap();
     let resp_str2 = String::from_utf8_lossy(&resp_buf2[..n2]);
     assert!(resp_str2.starts_with("HTTP/1.1 413"), "超 16 MiB 必须 413:\n{resp_str2}");
+}
+
+// ─── M2 端到端集成测试：长程 Attached 异步作业、轮询、取消、多租户隔离与吊销 ────
+
+#[tokio::test]
+async fn m2_async_job_lifecycle_poll_cancel_isolation_and_revocation() {
+    let (base, _addr) = start().await;
+    let ssh_addr = test_server::start().await;
+
+    let admin = jar();
+    invoke(&admin, &base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
+    invoke(&admin, &base, "user_create", json!({ "username": "bob", "password": "secret123", "isAdmin": false })).await;
+    let bob = jar();
+    invoke(&bob, &base, "auth_login", json!({ "username": "bob", "password": "secret123" })).await;
+
+    // admin 建一条真实 SSH 会话（连接到内存 test_server）
+    let (st, conn_res) = invoke(
+        &admin,
+        &base,
+        "ssh_connect",
+        json!({
+            "name": "prod-box",
+            "args": {
+                "host": ssh_addr.ip().to_string(),
+                "port": ssh_addr.port(),
+                "user": test_server::TEST_USER,
+                "auth": { "method": "password" },
+                "secret": test_server::TEST_PW
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "ssh_connect failed: {conn_res}");
+
+    let (_, admin_tok) = invoke(&admin, &base, "mcp_token_get", json!({})).await;
+    let admin_token = admin_tok["token"].as_str().unwrap().to_string();
+    let (_, bob_tok) = invoke(&bob, &base, "mcp_token_get", json!({})).await;
+    let bob_token = bob_tok["token"].as_str().unwrap().to_string();
+
+    // 1) list_hosts 返回无锁健康态 + user + activeJobs=0
+    let hosts_v = mcp_tool_call(&base, &admin_token, "list_hosts", json!({})).await;
+    assert_eq!(hosts_v["hosts"][0]["name"], "prod-box");
+    assert_eq!(hosts_v["hosts"][0]["user"], test_server::TEST_USER);
+    assert_eq!(hosts_v["hosts"][0]["status"], "connected");
+    assert_eq!(hosts_v["hosts"][0]["activeJobs"], 0);
+
+    // 2) 非零退出码命令同步完成：isError=false, status="completed", exitCode=42, stdout+stderr 完整
+    let (st, nz_reply) = post_mcp(&base, &admin_token, json!({
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": { "name": "execute_command", "arguments": { "cmdString": "catio-test-exit 42" } }
+    }))
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(nz_reply["result"]["isError"], false, "非零退出码也属业务完成，isError 必须为 false: {nz_reply}");
+    let nz_env: Value = serde_json::from_str(nz_reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(nz_env["status"], "completed");
+    assert_eq!(nz_env["exitCode"], 42);
+    assert_eq!(nz_env["stdout"], "stdout-line\n");
+    assert_eq!(nz_env["stderr"], "stderr-line\n");
+
+    // 3) 长程流式命令超过 waitMs=80ms 转后台，返回 status="running" + jobId
+    let running = mcp_tool_call(
+        &base,
+        &admin_token,
+        "execute_command",
+        json!({ "cmdString": "catio-test-stream", "waitMs": 80 }),
+    )
+    .await;
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["actionRequired"], "poll_or_cancel");
+    let job_id = running["jobId"].as_str().unwrap().to_string();
+    assert!(job_id.starts_with("job-"));
+    assert!(running["stdout"].as_str().unwrap_or("").contains("tick 0"));
+
+    // list_hosts 现在反映 activeJobs=1，list_commands 包含该作业
+    let hosts_busy = mcp_tool_call(&base, &admin_token, "list_hosts", json!({})).await;
+    assert_eq!(hosts_busy["hosts"][0]["activeJobs"], 1);
+    let cmds_all = mcp_tool_call(&base, &admin_token, "list_commands", json!({})).await;
+    assert_eq!(cmds_all["jobs"].as_array().unwrap().len(), 2);
+    let cmds = mcp_tool_call(&base, &admin_token, "list_commands", json!({ "includeCompleted": false })).await;
+    assert_eq!(cmds["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(cmds["jobs"][0]["jobId"], job_id);
+
+    // 4) 多租户隔离：bob 不能 poll 或 cancel admin 的 jobId
+    let (_, bob_poll) = post_mcp(&base, &bob_token, json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": { "name": "poll_command", "arguments": { "jobId": job_id, "waitMs": 0 } }
+    }))
+    .await;
+    assert_eq!(bob_poll["result"]["isError"], true);
+    assert!(bob_poll["result"]["content"][0]["text"].as_str().unwrap().contains("job not found"));
+
+    // 5) 增量 poll_command（省略 cursor 自动续读，绝不重复已吐内容）
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let polled = mcp_tool_call(
+        &base,
+        &admin_token,
+        "poll_command",
+        json!({ "jobId": job_id, "waitMs": 200 }),
+    )
+    .await;
+    assert_eq!(polled["status"], "running");
+    let inc = polled["stdout"].as_str().unwrap_or("");
+    assert!(!inc.is_empty(), "应读到新的增量输出: {polled}");
+    assert!(!inc.contains("tick 0\n"), "自动推进游标不得重复返回最初内容: {inc}");
+
+    // 6) cancel_command 发 SIGTERM，服务端回退出码 → killedConfirmed=true
+    let canceled = mcp_tool_call(
+        &base,
+        &admin_token,
+        "cancel_command",
+        json!({ "jobId": job_id }),
+    )
+    .await;
+    assert_eq!(canceled["status"], "cancelled");
+    assert_eq!(canceled["killedConfirmed"], true);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let hosts_idle = mcp_tool_call(&base, &admin_token, "list_hosts", json!({})).await;
+    assert_eq!(hosts_idle["hosts"][0]["activeJobs"], 0);
+
+    // 7) 禁用 MCP Token 时自动取消该用户所有运行中的 Attached 作业
+    let running2 = mcp_tool_call(
+        &base,
+        &admin_token,
+        "execute_command",
+        json!({ "cmdString": "catio-test-stream", "waitMs": 0 }),
+    )
+    .await;
+    let job_id2 = running2["jobId"].as_str().unwrap().to_string();
+    assert_eq!(mcp_tool_call(&base, &admin_token, "list_hosts", json!({})).await["hosts"][0]["activeJobs"], 1);
+
+    // 禁用再重新启用 token，原作业必须已被吊销并终止！
+    invoke(&admin, &base, "mcp_token_set_enabled", json!({ "enabled": false })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    invoke(&admin, &base, "mcp_token_set_enabled", json!({ "enabled": true })).await;
+
+    let after_revoke = mcp_tool_call(
+        &base,
+        &admin_token,
+        "poll_command",
+        json!({ "jobId": job_id2, "waitMs": 0 }),
+    )
+    .await;
+    assert_eq!(
+        after_revoke["status"], "cancelled",
+        "禁用 MCP Token 必须联动终止运行中的 Attached 作业: {after_revoke}"
+    );
 }

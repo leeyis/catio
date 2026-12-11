@@ -158,6 +158,8 @@ pub struct TestHandler {
     /// 模式下，`base64 -d > 'path'` 命令注册一个 sink；客户端流过来的 base64 数据在
     /// `data` 累积、`channel_eof` 时解码写文件，使 exec + base64 上传回退可被端到端验证。
     b64_sinks: HashMap<ChannelId, (PathBuf, Vec<u8>)>,
+    /// 长程流式测试命令（`catio-test-stream`）的信号通知通道，收到 `signal` 时确认退出。
+    stream_jobs: HashMap<ChannelId, tokio::sync::oneshot::Sender<russh::Sig>>,
 }
 
 impl Server for TestServer {
@@ -174,6 +176,7 @@ impl Server for TestServer {
             no_sftp: self.no_sftp,
             stat_omit_size: self.stat_omit_size,
             b64_sinks: HashMap::new(),
+            stream_jobs: HashMap::new(),
         }
     }
 }
@@ -491,6 +494,51 @@ impl Handler for TestHandler {
             }
         }
 
+        // ── MCP 长程流式测试命令（供 M2 E2E 集成测试验证 waitMs/poll/cancel/signal）──
+        if cmd == "catio-test-stream" {
+            let handle = session.handle();
+            let (sig_tx, mut sig_rx) = tokio::sync::oneshot::channel::<russh::Sig>();
+            self.stream_jobs.insert(channel, sig_tx);
+            tokio::spawn(async move {
+                let mut tick = 0u32;
+                loop {
+                    let line = format!("tick {tick}\n");
+                    if handle.data(channel, line.into_bytes()).await.is_err() {
+                        break;
+                    }
+                    tick += 1;
+                    tokio::select! {
+                        Ok(sig) = &mut sig_rx => {
+                            let _ = handle.data(channel, b"bye-on-signal\n".to_vec()).await;
+                            let _ = handle.exit_status_request(channel, 143).await;
+                            let _ = sig;
+                            let _ = handle.eof(channel).await;
+                            let _ = handle.close(channel).await;
+                            break;
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                    }
+                    if tick >= 400 {
+                        let _ = handle.exit_status_request(channel, 0).await;
+                        let _ = handle.eof(channel).await;
+                        let _ = handle.close(channel).await;
+                        break;
+                    }
+                }
+            });
+            return Ok(());
+        }
+        if let Some(rest) = cmd.strip_prefix("catio-test-exit ") {
+            if let Ok(code) = rest.trim().parse::<u32>() {
+                session.data(channel, b"stdout-line\n".to_vec())?;
+                session.extended_data(channel, 1, b"stderr-line\n".to_vec())?;
+                session.exit_status_request(channel, code)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+        }
+
         // ── Default: echo the command back to stdout, then exit 0 and close. ──
         // NOTE: a trailing "\n" is appended (not byte-exact to the input) — exec-based
         // tests (A7/D3) that assert on output must account for it.
@@ -546,6 +594,29 @@ impl Handler for TestHandler {
             session.eof(channel)?;
             session.close(channel)?;
         }
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        channel: ChannelId,
+        signal: russh::Sig,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(tx) = self.stream_jobs.remove(&channel) {
+            let _ = tx.send(signal);
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.stream_jobs.remove(&channel);
+        self.shell_on.remove(&channel);
+        self.b64_sinks.remove(&channel);
         Ok(())
     }
 
