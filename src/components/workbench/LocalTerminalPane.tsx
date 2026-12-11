@@ -21,6 +21,14 @@ import {
 import { HistorySuggest } from '../shell/HistorySuggest'
 import { installXtermImeInputFix } from './xtermImeInputFix'
 import { planHistoryCompletion, type HistoryMatch } from '../shell/historyCompletion'
+import {
+  createAltTapDetector,
+  historySuggestAriaPressed,
+  historySuggestButtonStyle,
+  historySuggestTitleKey,
+  nextHistorySuggestMode,
+  type HistorySuggestMode,
+} from '../shell/historySuggestMode'
 import { loadHistory } from '../../state/history'
 import type { Connection } from '../../services/types'
 import { markTerminalChannelExecution } from '../../services/terminalCapture'
@@ -33,6 +41,8 @@ export interface LocalTerminalPaneProps {
   onHistory?: (e: HistoryEvent) => void
   /** 上报本终端的 chanId(打开时传 id,关闭时传 null),App 写入 chanMap 供历史「插入」按钮判定。 */
   onChannel?: (chanId: string | null) => void
+  /** 可选覆盖指令提示模式(用于测试);默认跟随全局 prefs.historySuggestMode。 */
+  historySuggestMode?: HistorySuggestMode
   /** 分屏控制(由 LocalSplitTerminal 注入);缺省时不显示分屏/关闭按钮(单终端)。 */
   split?: {
     count: number
@@ -105,9 +115,9 @@ function loadLocalShellHistory(connName: string): { text: string; ts: number }[]
   } catch { return [] }
 }
 
-export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }: LocalTerminalPaneProps) {
+export function LocalTerminalPane({ conn, active, onHistory, onChannel, historySuggestMode, split }: LocalTerminalPaneProps) {
   const { t } = useTranslation()
-  const { prefs } = usePrefs()
+  const { prefs, update: updatePrefs } = usePrefs()
   const xtermHost = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
@@ -128,10 +138,11 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
   const [suggest, setSuggest] = useState<{ items: HistoryMatch[]; left: number; top: number; flipUp: boolean; input: string } | null>(null)
   const [suggestIndex, setSuggestIndex] = useState(0)
   const [ghost, setGhost] = useState<{ text: string; left: number; top: number } | null>(null)
-  // 指令提示开关(本地自持;截图右上角开关控制候选是否弹出)。
-  const [historySuggestEnabled, setHistorySuggestEnabled] = useState(true)
-  const historySuggestEnabledRef = useRef(historySuggestEnabled)
-  historySuggestEnabledRef.current = historySuggestEnabled
+  // 指令提示模式(三态循环:实时 / 按需单击Alt / 关闭;同步全局偏好)。
+  const effectiveHistorySuggestMode: HistorySuggestMode = historySuggestMode ?? prefs.historySuggestMode
+  const historySuggestModeRef = useRef<HistorySuggestMode>(effectiveHistorySuggestMode)
+  historySuggestModeRef.current = effectiveHistorySuggestMode
+  const onDemandOpenRef = useRef(false)
   // 输入捕获状态:提示符结束处 marker + 起始列;optimistic 击键模型;Esc 抑制串。
   const inputMarkerRef = useRef<{ marker: { line: number; dispose(): void; isDisposed?: boolean } | null; startCol: number } | null>(null)
   const currentInputRef = useRef<string>('')
@@ -147,6 +158,17 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
 
   const proto = conn.proto || 'local'
 
+  useEffect(() => {
+    if (effectiveHistorySuggestMode === 'live') {
+      onDemandOpenRef.current = false
+      return
+    }
+    onDemandOpenRef.current = false
+    setSuggest(null)
+    setGhost(null)
+    suppressedInputRef.current = null
+  }, [effectiveHistorySuggestMode])
+
   // ---- xterm lifecycle (once per terminal identity) ----
   useEffect(() => {
     const hostEl = xtermHost.current
@@ -155,6 +177,10 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
     let unlisten: (() => void) | null = null
     let unlistenHist: (() => void) | null = null
     let ro: ResizeObserver | null = null
+    const altTap = createAltTapDetector()
+    const resetAltTap = () => altTap.reset()
+    window.addEventListener('blur', resetAltTap)
+    window.addEventListener('mousedown', resetAltTap, true)
     chanIdRef.current = null
     // rAF 合帧(与 SSH TerminalPane 同款):高频输出把一次刷新拆成大量 term:// 数据帧,逐帧
     // term.write 会打满主线程 + WebGL 重绘、多分屏并发时卡死。纯数据帧攒批一帧内合并成单次
@@ -218,6 +244,7 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
           currentInputRef.current = ''
           optimisticInputRef.current = ''
           suppressedInputRef.current = null
+          onDemandOpenRef.current = false
           setSuggest(null); setGhost(null)
         }
         const beginInputCapture = () => {
@@ -229,6 +256,7 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
             currentInputRef.current = ''
             optimisticInputRef.current = ''
             suppressedInputRef.current = null
+            onDemandOpenRef.current = false
           } catch { inputMarkerRef.current = null }
         }
         const readCurrentInput = (): string | null => {
@@ -301,26 +329,32 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
             return { left, top }
           } catch { return null }
         }
-        const refreshSuggest = () => {
-          if (proto !== 'local' || !historySuggestEnabledRef.current) { setSuggest(null); setGhost(null); return }
+        const refreshSuggest = (opts?: { allowEmpty?: boolean }): boolean => {
+          const mode = historySuggestModeRef.current
+          if (proto !== 'local' || mode === 'off') { setSuggest(null); setGhost(null); return false }
+          if (mode === 'onDemand' && !onDemandOpenRef.current) { setSuggest(null); setGhost(null); return false }
           const screenInput = readCurrentInput()
-          if (screenInput == null) { clearInputCapture(); return }
+          if (screenInput == null) { clearInputCapture(); return false }
           const input = reconcileInput(screenInput, '')
-          if (suppressedInputRef.current != null && suppressedInputRef.current === input) { setSuggest(null); setGhost(null); return }
+          if (suppressedInputRef.current != null && suppressedInputRef.current === input) { setSuggest(null); setGhost(null); return false }
           if (suppressedInputRef.current != null && suppressedInputRef.current !== input) suppressedInputRef.current = null
-          if (!input) { setSuggest(null); setGhost(null); return }
+          const allowEmpty = Boolean(opts?.allowEmpty || (mode === 'onDemand' && onDemandOpenRef.current))
+          if (!input && !allowEmpty) { setSuggest(null); setGhost(null); return false }
           const entries = loadLocalShellHistory(conn.name)
-          const { items, ghost: ghostSuffix } = planHistoryCompletion(input, entries, { limit: 8 })
-          if (!items.length) { setSuggest(null); setGhost(null); return }
+          const { items, ghost: ghostSuffix } = planHistoryCompletion(input, entries, { limit: 8, allowEmpty })
+          if (!items.length) { setSuggest(null); setGhost(null); return false }
           const pos = computeSuggestPos()
-          if (!pos) { setSuggest(null); setGhost(null); return }
+          if (!pos) { setSuggest(null); setGhost(null); return false }
           setSuggest({ items, left: pos.left, top: pos.top, flipUp: pos.flipUp, input })
           setSuggestIndex(0)
           const gpos = ghostSuffix ? computeGhostPos(ghostSuffix, input) : null
           setGhost(gpos ? { text: ghostSuffix as string, left: gpos.left, top: gpos.top } : null)
+          return true
         }
         const scheduleInputRefresh = () => {
           if (!inputMarkerRef.current) return
+          const mode = historySuggestModeRef.current
+          if (mode === 'off' || (mode === 'onDemand' && !onDemandOpenRef.current)) return
           if (extractTimer) clearTimeout(extractTimer)
           extractTimer = setTimeout(() => { extractTimer = null; refreshSuggest() }, 40)
         }
@@ -340,6 +374,7 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
           }
           currentInputRef.current = sel.text
           optimisticInputRef.current = sel.text
+          onDemandOpenRef.current = false
           setSuggest(null); setGhost(null)
         }
         acceptHistoryMatchRef.current = acceptHistoryMatch
@@ -420,21 +455,37 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
             scheduleInputRefresh()
           }
         })
-        // 键盘导航候选:↑↓ 移动、→ 接受补全、Esc 关闭;候选不可见时一律放行给 PTY。
+        // 键盘导航候选:↑↓ 移动、→ 接受补全、Esc 关闭;按需模式下单击 Alt/⌥ 弹出或收起候选。
         if (typeof term.attachCustomKeyEventHandler === 'function') {
           term.attachCustomKeyEventHandler((ev) => {
             if (imeInputFix.handleKeyEvent(ev)) return false
+            const swallow = () => { try { ev.preventDefault(); ev.stopPropagation() } catch { /* noop */ } try { term.focus() } catch { /* best-effort */ } return false }
+            if (historySuggestModeRef.current === 'onDemand') {
+              if (altTap.onKeyEvent(ev)) {
+                if (suggestRef.current && suggestRef.current.items.length > 0) {
+                  onDemandOpenRef.current = false
+                  setSuggest(null); setGhost(null)
+                } else {
+                  onDemandOpenRef.current = true
+                  suppressedInputRef.current = null
+                  if (extractTimer) { clearTimeout(extractTimer); extractTimer = null }
+                  if (!refreshSuggest({ allowEmpty: true })) onDemandOpenRef.current = false
+                }
+                return swallow()
+              }
+            } else {
+              altTap.reset()
+            }
             if (ev.type !== 'keydown') return true
-            if (!historySuggestEnabledRef.current) return true
+            if (historySuggestModeRef.current === 'off') return true
             const sg = suggestRef.current
             if (!sg || !sg.items.length) return true
-            const swallow = () => { try { ev.preventDefault(); ev.stopPropagation() } catch { /* noop */ } try { term.focus() } catch { /* best-effort */ } return false }
             const idx = suggestIndexRef.current
             switch (ev.key) {
               case 'ArrowUp': setSuggestIndex(i => (i - 1 + sg.items.length) % sg.items.length); return swallow()
               case 'ArrowDown': setSuggestIndex(i => (i + 1) % sg.items.length); return swallow()
               case 'ArrowRight': acceptHistoryMatchRef.current(sg.items[idx], sg.input); return swallow()
-              case 'Escape': suppressedInputRef.current = currentInputRef.current; setSuggest(null); setGhost(null); return swallow()
+              case 'Escape': onDemandOpenRef.current = false; suppressedInputRef.current = currentInputRef.current; setSuggest(null); setGhost(null); return swallow()
               default: return true
             }
           })
@@ -482,6 +533,8 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
 
     return () => {
       disposed = true
+      window.removeEventListener('blur', resetAltTap)
+      window.removeEventListener('mousedown', resetAltTap, true)
       if (writeFlushRaf !== null) { cancelRafFn(writeFlushRaf); writeFlushRaf = null }
       pendingWriteBytes = []
       if (ro) ro.disconnect()
@@ -583,16 +636,19 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
         {/* 工具栏:指令提示开关(仅本地 shell)+ 清屏 + 左右/上下分屏(与 SSH 终端一致)。 */}
         <div className="row gap8" style={{ flex: 'none' }}>
           {proto === 'local' && (
-            <button className="icon-btn bare" aria-pressed={historySuggestEnabled}
-              title={t(historySuggestEnabled ? 'workbench.disableHistorySuggest' : 'workbench.enableHistorySuggest')}
+            <button className="icon-btn bare"
+              aria-pressed={historySuggestAriaPressed(effectiveHistorySuggestMode)}
+              data-suggest-mode={effectiveHistorySuggestMode}
+              title={t(historySuggestTitleKey(effectiveHistorySuggestMode))}
+              aria-label={t(historySuggestTitleKey(effectiveHistorySuggestMode))}
               // mousedown 阻止默认,避免点击时 xterm 隐藏 textarea 失焦 → 之后无法输入(Codex 诊断的根因2)。
               onMouseDown={e => e.preventDefault()}
               onClick={() => {
-                setHistorySuggestEnabled(v => !v)
+                updatePrefs({ historySuggestMode: nextHistorySuggestMode(effectiveHistorySuggestMode) })
                 // 兜底:键盘激活按钮时 mousedown 不触发,点击后把焦点收回终端。
                 requestAnimationFrame(() => { try { termRef.current?.focus() } catch { /* disposed */ } })
               }}
-              style={{ color: historySuggestEnabled ? 'var(--accent-primary)' : undefined }}>
+              style={historySuggestButtonStyle(effectiveHistorySuggestMode)}>
               <Icon name="command" size={15} />
             </button>
           )}
@@ -626,7 +682,7 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
         </div>
       )}
       {/* 历史命令候选下拉(→ 接受、↑↓ 选择、Esc 关闭)。 */}
-      {suggest && (
+      {effectiveHistorySuggestMode !== 'off' && suggest && (
         <HistorySuggest
           items={suggest.items}
           selectedIndex={suggestIndex}
@@ -638,7 +694,7 @@ export function LocalTerminalPane({ conn, active, onHistory, onChannel, split }:
         />
       )}
       {/* 幽灵文本:严格前缀命中时,在光标处显示灰色补全后缀。 */}
-      {ghost && (
+      {effectiveHistorySuggestMode !== 'off' && ghost && (
         <div className="mono" style={{ position: 'absolute', left: ghost.left, top: ghost.top, zIndex: 27, pointerEvents: 'none', color: 'var(--text-faint)', fontSize: prefs.termFontPx, lineHeight: 1, whiteSpace: 'pre' }}>
           {ghost.text}
         </div>

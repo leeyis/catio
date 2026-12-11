@@ -82,6 +82,8 @@ vi.mock('@xterm/addon-webgl', () => ({
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}))
 
 import { TerminalPane } from './TerminalPane'
+import { SplitTerminal } from './SplitTerminal'
+import { setPrefs } from '../../state/preferences'
 
 const wrap = (ui: React.ReactNode) =>
   render(<LanguageProvider><DataProvider>{ui}</DataProvider></LanguageProvider>)
@@ -108,9 +110,11 @@ describe('TerminalPane (xterm wiring)', () => {
     h.bufferText = ''
     h.cursorX = 0
     localStorage.clear()
+    setPrefs({ historySuggestMode: 'live' })
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
   })
   afterEach(() => {
+    setPrefs({ historySuggestMode: 'live' })
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
     delete (window as unknown as Record<string, unknown>).__CATIO_SERVER__
   })
@@ -519,5 +523,113 @@ describe('TerminalPane (xterm wiring)', () => {
     // give effects a tick
     await waitFor(() => expect(xtermWrite).toHaveBeenCalled())
     expect(termOpen).not.toHaveBeenCalled()
+  })
+
+  it('cycles the toolbar command suggestion icon through live -> onDemand -> off -> live with exact labels', async () => {
+    wrap(<SplitTerminal conn={DATA.byId['h-bastion']} sessionId="sess-1" active />)
+    await waitFor(() => expect(h.dataCb.fn).not.toBeNull())
+
+    const btn = screen.getByTitle('实时指令提示')
+    expect(btn).toHaveAttribute('data-suggest-mode', 'live')
+    expect(btn).toHaveAttribute('aria-pressed', 'true')
+
+    fireEvent.click(btn)
+    expect(btn).toHaveAttribute('title', '按需指令提示(单击Alt/⌥)')
+    expect(btn).toHaveAttribute('data-suggest-mode', 'onDemand')
+    expect(btn).toHaveAttribute('aria-pressed', 'mixed')
+
+    fireEvent.click(btn)
+    expect(btn).toHaveAttribute('title', '关闭指令提示')
+    expect(btn).toHaveAttribute('data-suggest-mode', 'off')
+    expect(btn).toHaveAttribute('aria-pressed', 'false')
+
+    fireEvent.click(btn)
+    expect(btn).toHaveAttribute('title', '实时指令提示')
+    expect(btn).toHaveAttribute('data-suggest-mode', 'live')
+    expect(btn).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('stays quiet while typing in onDemand mode and opens/toggles suggestions on solo Alt/⌥ tap', async () => {
+    localStorage.setItem('catio-history', JSON.stringify([
+      {
+        id: 'hist-1',
+        kind: 'shell',
+        target: 'bastion.catio.io',
+        text: 'docker ps',
+        when: 'now',
+        dur: '0ms',
+        ts: 20,
+      },
+      {
+        id: 'hist-2',
+        kind: 'shell',
+        target: 'bastion.catio.io',
+        text: 'uptime',
+        when: 'now',
+        dur: '0ms',
+        ts: 10,
+      },
+    ]))
+    wrap(<TerminalPane conn={DATA.byId['h-bastion']} sessionId="sess-1" active historySuggestMode="onDemand" />)
+    await waitFor(() => expect(h.dataCb.fn).not.toBeNull())
+    await waitFor(() => expect(h.termEventCb.fn).not.toBeNull())
+    await waitFor(() => expect(h.keyHandler.fn).not.toBeNull())
+
+    // Prompt ready + user types 'docke' -> must remain quiet in onDemand mode.
+    act(() => { h.termEventCb.fn?.({ inputStart: true }) })
+    h.bufferText = 'docke'
+    h.cursorX = 5
+    act(() => { h.dataCb.fn?.('docke') })
+    await act(async () => { await new Promise<void>(r => setTimeout(r, 60)) })
+    expect(document.querySelector('[title="docker ps"]')).toBeNull()
+
+    // Alt+b shortcut must NOT trigger on-demand suggestions.
+    act(() => {
+      h.keyHandler.fn!(new KeyboardEvent('keydown', { key: 'Alt', altKey: true, bubbles: true, cancelable: true }))
+      h.keyHandler.fn!(new KeyboardEvent('keydown', { key: 'b', altKey: true, bubbles: true, cancelable: true }))
+      h.keyHandler.fn!(new KeyboardEvent('keyup', { key: 'b', altKey: true, bubbles: true, cancelable: true }))
+      h.keyHandler.fn!(new KeyboardEvent('keyup', { key: 'Alt', altKey: false, bubbles: true, cancelable: true }))
+    })
+    expect(document.querySelector('[title="docker ps"]')).toBeNull()
+
+    // Solo Alt/⌥ tap opens matching candidates immediately.
+    let keyUpResult = true
+    act(() => {
+      h.keyHandler.fn!(new KeyboardEvent('keydown', { key: 'Alt', altKey: true, bubbles: true, cancelable: true }))
+      keyUpResult = h.keyHandler.fn!(new KeyboardEvent('keyup', { key: 'Alt', altKey: false, bubbles: true, cancelable: true }))
+    })
+    expect(keyUpResult).toBe(false)
+    await waitFor(() => expect(document.querySelector('[title="docker ps"]')).not.toBeNull())
+
+    // Solo Alt tap while already open toggles suggestions closed.
+    act(() => {
+      h.keyHandler.fn!(new KeyboardEvent('keydown', { key: 'Alt', altKey: true, bubbles: true, cancelable: true }))
+      h.keyHandler.fn!(new KeyboardEvent('keyup', { key: 'Alt', altKey: false, bubbles: true, cancelable: true }))
+    })
+    expect(document.querySelector('[title="docker ps"]')).toBeNull()
+
+    // Re-open with solo Alt tap, then accept with ArrowRight.
+    termWrite.mockClear()
+    act(() => {
+      h.keyHandler.fn!(new KeyboardEvent('keydown', { key: 'Alt', altKey: true, bubbles: true, cancelable: true }))
+      h.keyHandler.fn!(new KeyboardEvent('keyup', { key: 'Alt', altKey: false, bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => expect(document.querySelector('[title="docker ps"]')).not.toBeNull())
+    act(() => {
+      h.keyHandler.fn!(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    expect(termWrite).toHaveBeenCalledWith('sess-1', 'chan-1', btoa('r ps'))
+    expect(document.querySelector('[title="docker ps"]')).toBeNull()
+
+    // At an empty prompt, solo Alt tap shows recent history commands.
+    act(() => { h.termEventCb.fn?.({ inputStart: true }) })
+    h.bufferText = ''
+    h.cursorX = 0
+    act(() => {
+      h.keyHandler.fn!(new KeyboardEvent('keydown', { key: 'Alt', altKey: true, bubbles: true, cancelable: true }))
+      h.keyHandler.fn!(new KeyboardEvent('keyup', { key: 'Alt', altKey: false, bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => expect(document.querySelector('[title="docker ps"]')).not.toBeNull())
+    expect(document.querySelector('[title="uptime"]')).not.toBeNull()
   })
 })

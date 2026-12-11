@@ -17,6 +17,13 @@ import { markTerminalChannelExecution } from '../../services/terminalCapture'
 import type { Connection, TermLine as TermLineType } from '../../services/types'
 import { loadHistory } from '../../state/history'
 import { planHistoryCompletion, type ShellHistoryEntry, type HistoryMatch } from '../shell/historyCompletion'
+import {
+  createAltTapDetector,
+  historySuggestAriaPressed,
+  historySuggestButtonStyle,
+  historySuggestTitleKey,
+  type HistorySuggestMode,
+} from '../shell/historySuggestMode'
 import { HistorySuggest } from '../shell/HistorySuggest'
 import { isSensitiveCommand, type RiskCode } from './sensitiveCommands'
 import { BroadcastConfirmModal } from './BroadcastConfirmModal'
@@ -61,9 +68,11 @@ export interface TerminalPaneProps {
   onSessionClosed?: (sessionId: string) => void
   /** Reconnect the owning terminal tab. Returns true when a new session was opened immediately. */
   onReconnect?: () => Promise<boolean> | boolean | void
-  /** Current-tab history command suggestions. Defaults on for newly opened SSH tabs. */
+  /** Command suggestion mode: live | onDemand (tap Alt/⌥) | off. */
+  historySuggestMode?: HistorySuggestMode
+  /** Legacy boolean override kept for compatibility with existing callers/tests. */
   historySuggestEnabled?: boolean
-  /** Toggle the current SSH tab's history command suggestions. */
+  /** Cycle the terminal's history command suggestion mode (live → onDemand → off). */
   onToggleHistorySuggest?: () => void
   /**
    * Surfaces the live PTY channel id to App so it can write into the active
@@ -237,7 +246,7 @@ interface MxTarget {
 }
 type MxRunState = Record<string, MxTarget>
 
-export function TerminalPane({ conn, sessionId, active, connected, resolveSessionId, mxCandidates, ensureSession, onConnectTarget, sendToPty, onChannel, onSessionClosed, onReconnect, historySuggestEnabled = true, onToggleHistorySuggest, isFocused = true, split }: TerminalPaneProps) {
+export function TerminalPane({ conn, sessionId, active, connected, resolveSessionId, mxCandidates, ensureSession, onConnectTarget, sendToPty, onChannel, onSessionClosed, onReconnect, historySuggestMode, historySuggestEnabled, onToggleHistorySuggest, isFocused = true, split }: TerminalPaneProps) {
   const { t } = useTranslation()
   const D = useData()
   const { prefs } = usePrefs()
@@ -310,8 +319,12 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
   suggestRef.current = suggest
   const suggestIndexRef = useRef(0)
   suggestIndexRef.current = suggestIndex
-  const historySuggestEnabledRef = useRef(historySuggestEnabled)
-  historySuggestEnabledRef.current = historySuggestEnabled
+  const effectiveHistorySuggestMode: HistorySuggestMode =
+    historySuggestMode ?? (historySuggestEnabled === false ? 'off' : historySuggestEnabled === true ? 'live' : prefs.historySuggestMode)
+  const historySuggestModeRef = useRef<HistorySuggestMode>(effectiveHistorySuggestMode)
+  historySuggestModeRef.current = effectiveHistorySuggestMode
+  // 按需模式(onDemand)下,单击 Alt/⌥ 激活本次输入的候选提示;接受/Esc/新提示符/切模式后重置。
+  const onDemandOpenRef = useRef(false)
   const acceptHistoryMatchRef = useRef<(sel: HistoryMatch | undefined, fallbackInput: string) => void>(() => {})
   // Multiexec run state — 每个目标的进度/状态，渲染到结果面板。
   const [mxRunState, setMxRunState] = useState<MxRunState>({})
@@ -361,11 +374,15 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
   }, [sessionId])
 
   useEffect(() => {
-    if (historySuggestEnabled) return
+    if (effectiveHistorySuggestMode === 'live') {
+      onDemandOpenRef.current = false
+      return
+    }
+    onDemandOpenRef.current = false
     setSuggest(null)
     setGhost(null)
     suppressedInputRef.current = null
-  }, [historySuggestEnabled])
+  }, [effectiveHistorySuggestMode])
 
   // 把 connId 映射到显示名：优先候选列表，回退 D.byId，最后用 id 本身。
   const nameForConn = (connId: string): string =>
@@ -622,6 +639,7 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
       currentInputRef.current = ''
       optimisticInputRef.current = ''
       suppressedInputRef.current = null
+      onDemandOpenRef.current = false
       setSuggest(null)
       setGhost(null)
     }
@@ -637,6 +655,7 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
         currentInputRef.current = ''
         optimisticInputRef.current = ''
         suppressedInputRef.current = null
+        onDemandOpenRef.current = false
       } catch { inputMarkerRef.current = null }
     }
 
@@ -719,33 +738,40 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
     }
 
     // 提取当前输入 → planHistoryCompletion → 更新候选 state(+ Phase 2 ghost 浮层)。
-    const refreshSuggest = () => {
-      if (!(live && sessionId) || !historySuggestEnabledRef.current) { setSuggest(null); setGhost(null); return }
+    // 返回 true 表示当前确实展示了候选。
+    const refreshSuggest = (opts?: { allowEmpty?: boolean }): boolean => {
+      const mode = historySuggestModeRef.current
+      if (!(live && sessionId) || mode === 'off') { setSuggest(null); setGhost(null); return false }
+      if (mode === 'onDemand' && !onDemandOpenRef.current) { setSuggest(null); setGhost(null); return false }
       // marker 失效(readCurrentInput 返回 null)才清空;否则用 reconcileInput 对账出的
       // 权威输入(普通编辑信 optimistic 击键模型,避免回显滞后导致的错配/漂移)。
       const screenInput = readCurrentInput()
-      if (screenInput == null) { clearInputCapture(); return }
+      if (screenInput == null) { clearInputCapture(); return false }
       const input = reconcileInput(screenInput, '')
       // Esc 忽略本次输入,直到输入文本变化才恢复。
-      if (suppressedInputRef.current != null && suppressedInputRef.current === input) { setSuggest(null); setGhost(null); return }
+      if (suppressedInputRef.current != null && suppressedInputRef.current === input) { setSuggest(null); setGhost(null); return false }
       if (suppressedInputRef.current != null && suppressedInputRef.current !== input) suppressedInputRef.current = null
-      if (!input) { setSuggest(null); setGhost(null); return }
+      const allowEmpty = Boolean(opts?.allowEmpty || (mode === 'onDemand' && onDemandOpenRef.current))
+      if (!input && !allowEmpty) { setSuggest(null); setGhost(null); return false }
       const entries = loadShellHistory(matchHost, conn)
       // limit 8:与广播输入条同口径。上限过大(默认 50)会把大量子串命中的松散历史
       // 全部铺开,既拥挤又像「没按输入过滤」——前缀命中通常远少于 8 条,截断只砍尾部子串项。
-      const { items, ghost: ghostSuffix } = planHistoryCompletion(input, entries, { limit: 8 })
-      if (!items.length) { setSuggest(null); setGhost(null); return }
+      const { items, ghost: ghostSuffix } = planHistoryCompletion(input, entries, { limit: 8, allowEmpty })
+      if (!items.length) { setSuggest(null); setGhost(null); return false }
       const pos = computeSuggestPos()
-      if (!pos) { setSuggest(null); setGhost(null); return }
+      if (!pos) { setSuggest(null); setGhost(null); return false }
       setSuggest({ items, left: pos.left, top: pos.top, flipUp: pos.flipUp, input })
       setSuggestIndex(0)
       // Phase 2:engine 已给出 ghost 后缀(仅严格前缀命中时非空)。
       const gpos = ghostSuffix ? computeGhostPos(ghostSuffix, input) : null
       setGhost(gpos ? { text: ghostSuffix as string, left: gpos.left, top: gpos.top } : null)
+      return true
     }
 
     const scheduleInputRefresh = () => {
       if (!inputMarkerRef.current) return
+      const mode = historySuggestModeRef.current
+      if (mode === 'off' || (mode === 'onDemand' && !onDemandOpenRef.current)) return
       if (extractTimer) clearTimeout(extractTimer)
       extractTimer = setTimeout(() => { extractTimer = null; refreshSuggest() }, 40)
     }
@@ -823,6 +849,7 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
       }
       currentInputRef.current = sel.text
       optimisticInputRef.current = sel.text
+      onDemandOpenRef.current = false
       setSuggest(null)
       setGhost(null)
     }
@@ -901,13 +928,18 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
         .finally(() => { reconnectingRef.current = false })
     }
 
-    // attachCustomKeyEventHandler:候选可见时拦截 ↑/↓/→/Esc(在抵达 PTY 前)。
+    const altTap = createAltTapDetector()
+    const resetAltTap = () => altTap.reset()
+    window.addEventListener('blur', resetAltTap)
+    window.addEventListener('mousedown', resetAltTap, true)
+
+    // attachCustomKeyEventHandler:候选可见时拦截 ↑/↓/→/Esc(在抵达 PTY 前),
+    // 按需模式(onDemand)下识别单击 Alt/⌥ 触发或收起候选提示。
     // 回车/Tab 不再参与补全,直接放行给 PTY(避免长命令输入时误触补全)。
     // 测试里 xterm mock 没有这个方法 → 存在性保护。
     if (typeof term.attachCustomKeyEventHandler === 'function') {
       term.attachCustomKeyEventHandler((ev) => {
         if (imeInputFix.handleKeyEvent(ev)) return false
-        if (ev.type !== 'keydown') return true
         // 吞键:让 xterm 不处理(return false)并 preventDefault 阻止浏览器默认行为,
         // stopPropagation 阻止冒泡到可能切换面板的全局快捷键。最后把焦点收回终端。
         const swallow = () => {
@@ -915,6 +947,24 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
           try { term.focus() } catch { /* best-effort */ }
           return false
         }
+        if (historySuggestModeRef.current === 'onDemand') {
+          if (altTap.onKeyEvent(ev)) {
+            if (suggestRef.current && suggestRef.current.items.length > 0) {
+              onDemandOpenRef.current = false
+              setSuggest(null)
+              setGhost(null)
+            } else {
+              onDemandOpenRef.current = true
+              suppressedInputRef.current = null
+              if (extractTimer) { clearTimeout(extractTimer); extractTimer = null }
+              if (!refreshSuggest({ allowEmpty: true })) onDemandOpenRef.current = false
+            }
+            return swallow()
+          }
+        } else {
+          altTap.reset()
+        }
+        if (ev.type !== 'keydown') return true
         if (isReconnectShortcut(ev) && !terminalConnectedRef.current && onReconnectRef.current) {
           requestReconnect()
           return swallow()
@@ -923,7 +973,7 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
         // Returning false blocks xterm's key processing while leaving the browser's paste default
         // action intact, so the real ClipboardEvent can still carry the text on HTTP deployments.
         if (isPasteShortcut(ev) && canHandleTerminalPaste(ev.target)) return false
-        if (!historySuggestEnabledRef.current) return true
+        if (historySuggestModeRef.current === 'off') return true
         const sg = suggestRef.current
         if (!sg || !sg.items.length) return true // 候选不可见时一律放行
         const idx = suggestIndexRef.current
@@ -943,6 +993,7 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
           }
           case 'Escape':
             // 忽略本次输入,直到输入再次变化。
+            onDemandOpenRef.current = false
             suppressedInputRef.current = currentInputRef.current
             setSuggest(null)
             setGhost(null)
@@ -1120,6 +1171,8 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
       clearTimeout(fontSettleTimer)
       window.removeEventListener('paste', onWindowPaste, true)
       window.removeEventListener('keydown', onWindowKeyDown, true)
+      window.removeEventListener('blur', resetAltTap)
+      window.removeEventListener('mousedown', resetAltTap, true)
       try { hostEl.removeEventListener('mouseup', onSelMouseUp) } catch { /* best-effort */ }
       try { inputMarkerRef.current?.marker?.dispose() } catch { /* best-effort */ }
       inputMarkerRef.current = null
@@ -1252,14 +1305,16 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
         <div className="row gap6" style={{ flex: 'none' }}>
           {onToggleHistorySuggest && (
             <button className="icon-btn bare"
-              aria-pressed={historySuggestEnabled}
-              title={t(historySuggestEnabled ? 'workbench.disableHistorySuggest' : 'workbench.enableHistorySuggest')}
-              onClick={onToggleHistorySuggest}
-              style={{
-                color: historySuggestEnabled ? 'var(--accent-primary)' : 'var(--text-faint)',
-                background: historySuggestEnabled ? 'var(--accent-soft)' : undefined,
-                opacity: historySuggestEnabled ? 1 : 0.7,
-              }}>
+              aria-pressed={historySuggestAriaPressed(effectiveHistorySuggestMode)}
+              data-suggest-mode={effectiveHistorySuggestMode}
+              title={t(historySuggestTitleKey(effectiveHistorySuggestMode))}
+              aria-label={t(historySuggestTitleKey(effectiveHistorySuggestMode))}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => {
+                onToggleHistorySuggest()
+                requestAnimationFrame(() => { try { termRef.current?.focus() } catch { /* disposed */ } })
+              }}
+              style={historySuggestButtonStyle(effectiveHistorySuggestMode)}>
               <Icon name="command" size={15} />
             </button>
           )}
@@ -1447,8 +1502,8 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
           style={{ minHeight: 0, overflow: 'hidden', fontFamily: monoFontStack(prefs.monoFont), fontSize: prefs.termFontPx, lineHeight: 1 }} />
       </div>
 
-      {/* 历史补全候选下拉(仅 live + 输入激活 + 有匹配时显示) */}
-      {historySuggestEnabled && live && suggest && (
+      {/* 历史补全候选下拉(仅非关闭 + live + 输入激活 + 有匹配时显示) */}
+      {effectiveHistorySuggestMode !== 'off' && live && suggest && (
         <HistorySuggest
           items={suggest.items}
           selectedIndex={suggestIndex}
@@ -1467,7 +1522,7 @@ export function TerminalPane({ conn, sessionId, active, connected, resolveSessio
       {/* Phase 2:行内灰色「幽灵文本」浮层 —— 纯视觉叠加,绝不写入终端。
           字体/字号跟随终端(prefs.monoFont/termFontPx)+ lineHeight 与 xterm host 同口径,
           颜色用 var(--text-faint) 跟随主题。仅 live + ghost 可见时渲染。 */}
-      {historySuggestEnabled && live && ghost && (
+      {effectiveHistorySuggestMode !== 'off' && live && ghost && (
         <span
           aria-hidden
           className="mono"

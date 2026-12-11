@@ -11,6 +11,8 @@ import { TerminalPane } from './TerminalPane'
 import { splitLeaf, closeLeaf, swapLeaves, collectLeaves, computeRects, type PaneNode } from './terminalLayout'
 import type { Connection } from '../../services/types'
 import { notifyAgentTerminalSplitReady, onAgentTerminalSplitCancel, onAgentTerminalSplitRequest } from '../../services/agentTerminalSplit'
+import { usePrefs } from '../../state/preferences'
+import { nextHistorySuggestMode } from '../shell/historySuggestMode'
 
 export interface SplitTerminalProps {
   tabId?: string
@@ -36,7 +38,7 @@ export function SplitTerminal({ tabId, onChannel, ...paneProps }: SplitTerminalP
   const [focused, setFocused] = useState<string>(() => collectLeaves(root)[0])
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropId, setDropId] = useState<string | null>(null)
-  const [historySuggestEnabled, setHistorySuggestEnabled] = useState(true)
+  const { prefs, update: updatePrefs } = usePrefs()
   // Latest channel id per pane (so focus changes can re-report to App).
   const paneChan = useRef<Record<string, string | null>>({})
   const pendingAgentSplits = useRef<Record<string, { requestId: string; originId: string }>>({})
@@ -156,8 +158,8 @@ export function SplitTerminal({ tabId, onChannel, ...paneProps }: SplitTerminalP
             style={{ position: 'absolute', left: `${r.left}%`, top: `${r.top}%`, width: `${r.width}%`, height: `${r.height}%`, padding: multi ? 1 : 0, boxSizing: 'border-box', opacity: dragId === id ? 0.55 : 1 }}>
             <div style={{ height: '100%', width: '100%', minHeight: 0, position: 'relative', background: 'var(--surface-subtle)', outline: multi ? (dropId === id ? '2px dashed var(--accent-primary)' : focused === id ? '2px solid var(--accent-border)' : 'none') : 'none', outlineOffset: '-2px' }}>
               <TerminalPane {...paneProps} isFocused={id === focused}
-                historySuggestEnabled={historySuggestEnabled}
-                onToggleHistorySuggest={() => setHistorySuggestEnabled(v => !v)}
+                historySuggestMode={prefs.historySuggestMode}
+                onToggleHistorySuggest={() => updatePrefs({ historySuggestMode: nextHistorySuggestMode(prefs.historySuggestMode) })}
                 onChannel={(sid, chan) => {
                   paneChan.current[id] = chan
                   if (id === focused) onChannel?.(sid, chan)

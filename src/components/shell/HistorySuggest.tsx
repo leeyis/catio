@@ -53,7 +53,7 @@ export function HistorySuggest({ items, selectedIndex, left, top, flipUp, input,
       {items.map((m, i) => {
         const on = i === selectedIndex
         // 严格大小写前缀命中时把前缀部分加粗;否则整体常规渲染。
-        const hasPrefix = m.text.startsWith(input)
+        const hasPrefix = input.length > 0 && m.text.startsWith(input)
         return (
           <button
             key={`${m.text}-${i}`}

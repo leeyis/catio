@@ -110,4 +110,17 @@ describe('planHistoryCompletion — limit 截断', () => {
     const r = planHistoryCompletion('cmd', many)
     expect(r.items).toHaveLength(50)
   })
+
+  it('allowEmpty 为 true 时对空输入按最近优先返回去重历史且无 ghost', () => {
+    const data: ShellHistoryEntry[] = [
+      { text: '', ts: 500 },
+      { text: 'ls -la', ts: 100 },
+      { text: 'docker ps', ts: 300 },
+      { text: 'ls -la', ts: 250 },
+      { text: 'uptime', ts: 200 },
+    ]
+    const r = planHistoryCompletion('', data, { limit: 2, allowEmpty: true })
+    expect(r.items.map(i => i.text)).toEqual(['docker ps', 'ls -la'])
+    expect(r.ghost).toBeNull()
+  })
 })

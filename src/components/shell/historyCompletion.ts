@@ -43,17 +43,25 @@ export interface HistoryCompletionResult {
 export function planHistoryCompletion(
   input: string,
   entries: ShellHistoryEntry[],
-  opts?: { limit?: number },
+  opts?: { limit?: number; allowEmpty?: boolean },
 ): HistoryCompletionResult {
-  if (!input) return { items: [], ghost: null }
+  if (!input && !opts?.allowEmpty) return { items: [], ghost: null }
 
   // ① 去重:同一 text 仅保留 ts 最大的一条。
   const byText = new Map<string, HistoryMatch>()
   for (const e of entries) {
+    if (!e.text) continue
     const existing = byText.get(e.text)
     if (!existing || e.ts > existing.ts) {
       byText.set(e.text, { text: e.text, ts: e.ts })
     }
+  }
+
+  // ② 组内按 ts 降序(最近优先)。
+  const byRecency = (a: HistoryMatch, b: HistoryMatch) => b.ts - a.ts
+  const limit = opts?.limit ?? 50
+  if (!input) {
+    return { items: [...byText.values()].sort(byRecency).slice(0, limit), ghost: null }
   }
 
   const lower = input.toLowerCase()
@@ -70,8 +78,6 @@ export function planHistoryCompletion(
     }
   }
 
-  // ② 组内按 ts 降序(最近优先)。
-  const byRecency = (a: HistoryMatch, b: HistoryMatch) => b.ts - a.ts
   prefixHits.sort(byRecency)
   substringHits.sort(byRecency)
 
@@ -79,7 +85,6 @@ export function planHistoryCompletion(
   const ordered = [...prefixHits, ...substringHits]
 
   // ⑤ 截断。
-  const limit = opts?.limit ?? 50
   const items = ordered.slice(0, limit)
 
   // ⑥ ghost:仅严格大小写前缀命中时给出。

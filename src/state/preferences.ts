@@ -4,6 +4,7 @@
 // per-component useState stores, a change in Settings reaches App immediately.
 
 import { useSyncExternalStore } from 'react'
+import { isHistorySuggestMode, type HistorySuggestMode } from '../components/shell/historySuggestMode'
 
 export type UiFontKey = 'inter' | 'system'
 export type MonoFontKey = 'geist' | 'system'
@@ -23,6 +24,8 @@ export interface Prefs {
   mcpWhitelist: string[]
   /** Stream MCP access events to the live-log panel over `mcp://log`. */
   mcpLiveLog: boolean
+  /** Terminal command suggestion mode: live | onDemand (tap Alt/⌥) | off. */
+  historySuggestMode: HistorySuggestMode
 }
 
 interface FontOption<K> { key: K; label: string; stack: string }
@@ -55,6 +58,7 @@ export const DEFAULT_PREFS: Prefs = {
   termBufferLines: 50,
   mcpWhitelist: [],
   mcpLiveLog: false,
+  historySuggestMode: 'live',
 }
 
 const STORAGE_KEY = 'catio-prefs'
@@ -64,7 +68,12 @@ function read(): Prefs {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return { ...DEFAULT_PREFS }
-    return { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<Prefs>) }
+    const parsed = JSON.parse(raw) as Partial<Prefs>
+    const merged: Prefs = { ...DEFAULT_PREFS, ...parsed }
+    if (!isHistorySuggestMode(merged.historySuggestMode)) {
+      merged.historySuggestMode = DEFAULT_PREFS.historySuggestMode
+    }
+    return merged
   } catch {
     return { ...DEFAULT_PREFS }
   }
