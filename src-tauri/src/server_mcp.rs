@@ -318,14 +318,6 @@ fn joined_ascii_header(headers: &HeaderMap, name: &str) -> Result<Option<String>
     }
 }
 
-/// Obtain (or lazily create) the current root cancellation token for `user_id`.
-fn user_mcp_root_token(st: &AppState, user_id: i64) -> CancellationToken {
-    let mut map = st.mcp_user_tokens.lock().unwrap();
-    map.entry(user_id)
-        .or_insert_with(CancellationToken::new)
-        .clone()
-}
-
 /// IP allowlist gate. EMPTY allowlist ⇒ disabled (token stays the sole gate, always true). Else the
 /// client IP must be determinable AND allowed (loopback `127.0.0.1`/`::1` always pass via
 /// `ip_allowed`); an undeterminable IP ⇒ fail closed (`false`).
@@ -357,20 +349,19 @@ pub async fn mcp_streamable_handler(
     Query(q): Query<McpQuery>,
     body: Body,
 ) -> Response {
-    let (user_id, username) = match st.auth.mcp_token_resolve(&q.token) {
-        Ok(Some((uid, true, name))) => (uid, name),
-        _ => return (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
+    // 严格线性化鉴权与根取消令牌获取（锁序单向 `mcp_user_tokens → auth.conn`，零死锁风险）：
+    // - 若 `revoke_user_mcp` 先更新 DB 并移除了旧根令牌，此处 `mcp_token_resolve` 直接返回 401，
+    //   绝不残留空根令牌、也绝不会摘除新 Token 对应的根令牌；
+    // - 若此处先拿到锁并获取/创建 `root`，随后的 `revoke_user_mcp` 必在释锁后取消该 `root`。
+    let (user_id, username, user_root) = {
+        let mut map = st.mcp_user_tokens.lock().unwrap();
+        let (uid, name) = match st.auth.mcp_token_resolve(&q.token) {
+            Ok(Some((uid, true, name))) => (uid, name),
+            _ => return (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
+        };
+        let root = map.entry(uid).or_insert_with(CancellationToken::new).clone();
+        (uid, name, root)
     };
-    let user_root = user_mcp_root_token(&st, user_id);
-    // 封堵「首轮 resolve 与获取根令牌之间」的微秒吊销/删用户竞态，同时避免已删用户在 map 残留空根令牌。
-    match st.auth.mcp_token_resolve(&q.token) {
-        Ok(Some((uid, true, _))) if uid == user_id && !user_root.is_cancelled() => {}
-        Ok(None) => {
-            st.mcp_user_tokens.lock().unwrap().remove(&user_id);
-            return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-        }
-        _ => return (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
-    }
 
     let cip = client_ip(&st, connect_info.as_ref(), &headers);
     if !ip_gate_ok(&st, cip.as_deref()) {
