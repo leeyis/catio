@@ -6,7 +6,10 @@
 > - **Catio**：本地 `main` 分支 `96b7fbd`（2026-12-12）
 > - **DBX 上游**：`https://github.com/t8y2/dbx` 默认分支 `main` 最新提交 `8ba21ed6bdca411355993c0f86ccbfd3c5fe2b92`（2026-12-12 11:36 +08:00，对应 `v0.6.79+`，PR `#16590+`）
 >
-> **前序文档关系**：仓库原有 `docs/dbx-current-gap-review.md` 与 `docs/dbx-upstream-baseline.md` 停留在 2026-10-07 的 DBX `d69faca`。本文档基于 2026-12-12 最新双边代码重新完成全量源码核对，并结合已拍板的产品边界，作为后续“数据库功能全面对齐 DBX”的总纲文档。
+> **前序文档与配套交付**：
+> - 仓库原有 `docs/dbx-current-gap-review.md` 与 `docs/dbx-upstream-baseline.md` 停留在 2026-10-07 的 DBX `d69faca`。本文档基于 2026-12-12 最新双边代码重新完成全量源码核对，并结合已拍板的产品边界，作为后续“数据库功能全面对齐 DBX”的总纲文档。
+> - **面向 AI Agent 的可执行工程蓝图（无人类工期估算，按 DAG 原子 Work Unit 编排）**：[docs/superpowers/plans/2026-12-12-dbx-phase0-2-agent-blueprint.md](./superpowers/plans/2026-12-12-dbx-phase0-2-agent-blueprint.md)
+> - **高保真 HTML 交互式融合原型（Dawn / Amber / Grove 三主题，严格融合 Catio 现有外壳与 ACTION-MAP）**：[docs/prototypes/dbx-parity-phase0-2.html](./prototypes/dbx-parity-phase0-2.html)
 
 ---
 
@@ -144,17 +147,13 @@ flowchart LR
 
 ---
 
-## 7. Phase 0–2 详细工程实施蓝图（当前主攻期）
+## 7. Phase 0–2 融合实施蓝图（面向 AI Agent，按依赖 DAG 编排）
 
-> **总体工程纪律**（沿用 `CLAUDE.md` 与 `AGENTS.md`）：
-> - 每个工作项按 **TDD（红灯用例 → 实现 → 绿灯回归）** 交付，一个逻辑增量一个中文语义化 commit。
-> - 所有新增 UI 必须支持 **三主题 token 切换** 与 **中/英文 i18n 同步 (`zh.json`/`en.json`)**。
-> - 严禁将密码、passphrase、私钥、临时 token 落盘进普通配置或泄露到日志/AI 上下文。
-> - 每个阶段以 **Desktop + Web 双模式关键路径回归 + 真实数据库集成矩阵（PG / MySQL / SQLite / DuckDB / SQL Server / JDBC H2）** 作为结项门禁，不用单一 mock 单测宣称对齐完成。
+> **说明**：完整的可执行工程契约（精确文件清单、Rust/TS 接口签名、双端 `lib.rs`+`server.rs` 注册要求、安全不变量、DBX 参考文件与机检 TDD 门禁）已拆分为独立 Agent 蓝图：[docs/superpowers/plans/2026-12-12-dbx-phase0-2-agent-blueprint.md](./superpowers/plans/2026-12-12-dbx-phase0-2-agent-blueprint.md)；融合后的界面交互契约见高保真原型 [docs/prototypes/dbx-parity-phase0-2.html](./prototypes/dbx-parity-phase0-2.html)。本节仅保留阶段与原子 Work Unit 索引（不含人类工期估算）。
 
 ---
 
-### Phase 0：安全止血、传输层贯通与架构筑基（预计 2–3 周）
+### Wave 0（Phase 0）：安全止血、传输层贯通与架构筑基（`WU-01`–`WU-03`）
 
 **阶段目标**：解决生产可用性最大的阻断项（内网库连不上、生产库怕误写、配置易出错），并为 Phase 1–2 建立统一的能力清单与 SQL 模块底座。
 
@@ -189,7 +188,7 @@ flowchart LR
 
 ---
 
-### Phase 1：高频日常核心体验全面对齐（预计 4–6 周）
+### Wave 1（Phase 1）：高频日常核心体验全面对齐（`WU-04`–`WU-08`）
 
 **阶段目标**：把开发者每天使用时间最长的 4 个高频面（**DataGrid、SQL 编辑器、SQL 文件库、工作区/检索**）一次性拉齐到 DBX 体验基准。
 
@@ -241,7 +240,7 @@ flowchart LR
 
 ---
 
-### Phase 2：表结构设计器、Schema Diff 与企业级数据管道重做（预计 6–8 周）
+### Wave 2（Phase 2）：表结构设计器、Schema Diff 与企业级数据管道重做（`WU-09`–`WU-15`）
 
 **阶段目标**：补齐专业数据库客户端与轻量工具之间最深的护城河——**完整可视化表设计、结构对比部署、批量数据对比、以及可取消/流式/可追溯的导入导出与多对象迁移**。
 
@@ -315,7 +314,7 @@ flowchart LR
 
 > 以下阶段已在全景分析中完整锚定，当前不分散 Phase 0–2 精力，待前序基座与核心体验对齐后按序推进。
 
-### Phase 3：模块化 Driver Agent 架构与专用数据模型工作区（预计 6–8 周）
+### Phase 3：模块化 Driver Agent 架构与专用数据模型工作区（Wave 3）
 - **Driver Agent 化与引擎扩容**：将单一 `CatioJdbcPlugin` 演进为标准 Agent v2 协议 + 专精 Java/Go Agent 集合（优先 Oracle Go/OCI、达梦、DB2、国产信创全系、云原生 Cloudflare D1/Turso、大数据与时序引擎），建设**内置驱动商店**（Maven 依赖包、离线 Zip 导出/导入、内置 JRE 管理、Runtime 进程监控与启停），向 DBX 的 **102 个纯数据库 Profile** 全面看齐。
 - **4 大核心专用工作区重构**：
   - **Redis 完整工作区**：目录树/分组、拖拽框选批量操作、8+ 值编解码器（Base64/Gzip/Java/MsgPack/PHP/Pickle/Protobuf）、全库 Value 搜索、Stream + 消费组 + Pending、Hash 字段 TTL、RedisJSON、Pub/Sub、Slowlog、监控看板。
@@ -323,7 +322,7 @@ flowchart LR
   - **搜索与文件型工作区**：Elasticsearch Index Metadata & Query Profile 性能树、Meilisearch 多页控制台、Solr Admin；DuckDB 拖拽 Parquet/CSV/JSON 即时预览与导出。
   - **新兴数据模型工作区**：向量库（Qdrant / Milvus / Weaviate / ChromaDB `VectorBrowser`）、图数据库（Neo4j / NebulaGraph `GraphResultView` + Cypher/nGQL 补全）、宽列（HBase）、版本化数据库（Dolt Git Diff）。
 
-### Phase 4：高级分析、工程建模、代码/数据生成与重型 DBA/调试套件（预计 6–8 周）
+### Phase 4：高级分析、工程建模、代码/数据生成与重型 DBA/调试套件（Wave 4）
 - **查询分析闭环**：`ExplainPlanViewer` 升级交互式计划画布 + JSON/CSV/HTML/XLSX/SVG/PNG 导出 + SQL Server / Oracle / DB2 / 虚谷等计划适配；落地**字段级血缘分析 (`FieldLineage`)**。
 - **建模、文档与生产力生成套件**：ER 图升级为多 Schema 工程建模画布（ELK/LTR 避障布局、图层分组、隐式外键匹配、画布建草稿表并生成同步 DDL、SVG/PNG/DBML 导出）；落地**交互式 HTML 数据库文档与 PDF/Excel/Markdown 数据字典**、**45+ 种领域测试数据生成器**、**15 种语言/框架 ORM 模型代码生成器**。
 - **DBA 运维、自动备份与 PL/SQL 调试**：ProcessList & Kill、MySQL/PG/Redis/虚谷实时监控看板、SQL Server Activity Trace、可视化用户/角色权限管理、Oracle/达梦原生定时作业管理、**后台定时自动备份 + 原生 Dump/Restore（SQLite 热备 / Oracle Data Pump / 达梦 dexp / MongoDB dump / Navicat `.nb3`）**、以及 **PL/SQL 存储过程断点调试器**。
