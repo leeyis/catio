@@ -314,23 +314,34 @@ flowchart LR
 
 > 以下阶段已在全景分析中完整锚定，当前不分散 Phase 0–2 精力，待前序基座与核心体验对齐后按序推进。
 
-### Phase 3：模块化 Driver Agent 架构与专用数据模型工作区（Wave 3）
-- **Driver Agent 化与引擎扩容**：将单一 `CatioJdbcPlugin` 演进为标准 Agent v2 协议 + 专精 Java/Go Agent 集合（优先 Oracle Go/OCI、达梦、DB2、国产信创全系、云原生 Cloudflare D1/Turso、大数据与时序引擎），建设**内置驱动商店**（Maven 依赖包、离线 Zip 导出/导入、内置 JRE 管理、Runtime 进程监控与启停），向 DBX 的 **102 个纯数据库 Profile** 全面看齐。
+### Phase 3：模块化 Driver Agent 架构、企业级鉴权与专用数据模型工作区（Wave 3）
+- **Driver Agent 化与引擎扩容**：将单一 `CatioJdbcPlugin` 演进为标准 Agent v2 协议 + 专精 Java/Go Agent 集合（优先 Oracle Go/OCI、达梦、DB2、国产信创全系、云原生 Cloudflare D1/Turso/Spanner、大数据与时序引擎），建设**内置驱动商店**（Maven 依赖包、离线 Zip 导出/导入、内置 JRE 管理、Runtime 进程监控与启停），向 DBX 的 **102 个纯数据库 Profile** 全面看齐。
+- **云数据库与企业级原生鉴权体系**：SQL Server **Microsoft Entra ID (Azure AD)** 交互式/令牌认证、**Hive Kerberos**（Principal / `krb5.conf` / JAAS）、**Oracle OCI 进程级隔离环境**（单连接 `NLS_LANG` / `TNS_ADMIN` / ADB Wallet / `SYSDBA`）、**Salesforce OAuth 2.0**（Browser / Device Code / Refresh）、以及 Spanner / Cloudflare D1 / 达梦 SSL 专属配置。
+- **Oracle / 国产库深度对象管理 & OLAP 数仓物理结构**：Oracle Package/Body 成员浏览与安全重命名、UDT 自定义类型演进、Database Links 与 `@dblink` 补全、无效对象批量重编译、SQL Server Linked Servers 目录树、达梦用户/角色独立管理、虚谷表空间/公共同义词/看板、OceanBase 表克隆；StarRocks/Doris 分桶/排序键/动态分区/Multi-Catalog、PG Foreign Table (FDW) 外部表与 Greenplum 分布键。
 - **4 大核心专用工作区重构**：
   - **Redis 完整工作区**：目录树/分组、拖拽框选批量操作、8+ 值编解码器（Base64/Gzip/Java/MsgPack/PHP/Pickle/Protobuf）、全库 Value 搜索、Stream + 消费组 + Pending、Hash 字段 TTL、RedisJSON、Pub/Sub、Slowlog、监控看板。
   - **MongoDB 完整工作区**：树/JSON/表三态文档编辑与 BSON 保真、索引管理、聚合与 Explain、GridFS 文件管理、JS Script Worker、SQL-to-Mongo、导入导出与 Dump/Restore。
-  - **搜索与文件型工作区**：Elasticsearch Index Metadata & Query Profile 性能树、Meilisearch 多页控制台、Solr Admin；DuckDB 拖拽 Parquet/CSV/JSON 即时预览与导出。
+  - **搜索与文件型工作区**：Elasticsearch Index Metadata & Query Profile 性能树、Meilisearch 多页控制台、Solr Admin；DuckDB 拖拽 Parquet/CSV/JSON 即时预览与导出（同步承接 Phase 0–2 延后的 Parquet 导入、导入列生成器与 MySQL `LOAD DATA`）。
   - **新兴数据模型工作区**：向量库（Qdrant / Milvus / Weaviate / ChromaDB `VectorBrowser`）、图数据库（Neo4j / NebulaGraph `GraphResultView` + Cypher/nGQL 补全）、宽列（HBase）、版本化数据库（Dolt Git Diff）。
 
-### Phase 4：高级分析、工程建模、代码/数据生成与重型 DBA/调试套件（Wave 4）
-- **查询分析闭环**：`ExplainPlanViewer` 升级交互式计划画布 + JSON/CSV/HTML/XLSX/SVG/PNG 导出 + SQL Server / Oracle / DB2 / 虚谷等计划适配；落地**字段级血缘分析 (`FieldLineage`)**。
+### Phase 4：高级分析、工程建模、代码/数据生成与重型生产变更/DBA 套件（Wave 4）
+- **查询分析闭环**：`ExplainPlanViewer` 升级交互式计划画布 + JSON/CSV/HTML/XLSX/SVG/PNG 导出 + SQL Server / Oracle / DB2 / 虚谷等计划适配；落地**字段级血缘分析 (`FieldLineage`)**；按需补齐 GIS Leaflet 地理空间查看、`.dbx-result` 离线结果归档、多窗口拆窗与代码/表格卡片快照。
 - **建模、文档与生产力生成套件**：ER 图升级为多 Schema 工程建模画布（ELK/LTR 避障布局、图层分组、隐式外键匹配、画布建草稿表并生成同步 DDL、SVG/PNG/DBML 导出）；落地**交互式 HTML 数据库文档与 PDF/Excel/Markdown 数据字典**、**45+ 种领域测试数据生成器**、**15 种语言/框架 ORM 模型代码生成器**。
-- **DBA 运维、自动备份与 PL/SQL 调试**：ProcessList & Kill、MySQL/PG/Redis/虚谷实时监控看板、SQL Server Activity Trace、可视化用户/角色权限管理、Oracle/达梦原生定时作业管理、**后台定时自动备份 + 原生 Dump/Restore（SQLite 热备 / Oracle Data Pump / 达梦 dexp / MongoDB dump / Navicat `.nb3`）**、以及 **PL/SQL 存储过程断点调试器**。
+- **重型生产变更安全引擎**：MySQL Online Schema Change（`gh-ost` / `pt-osc`）进度探针、两阶段提交（2PC）跨实例脚本执行、以及 Schema + Data 联合修复计划编排（`JointCorrectionPlan`）。
+- **DBA 运维、内建流式定时备份与 PL/SQL 调试**：ProcessList & Kill、会话深度诊断与进程内存观测、配置变更审计治理、MySQL/PG/Redis/虚谷实时监控看板、SQL Server Activity Trace、可视化用户/角色权限管理、Oracle/达梦原生定时作业管理、**后台守护定时自动备份（内建 Rust 流式 SQL + 一致性快照引擎，外加 SQLite 热备 / Oracle Data Pump 目录管理 / 达梦 `dexp` / MongoDB Dump / Navicat `.nb3`）**、以及 **PL/SQL 存储过程断点调试器**。
 
-### Phase 5：MCP 治理升级、独立 CLI 与云同步（按需收口）
-- **MCP 全面升级**：将 Catio MCP 数据库工具从 9 个扩充至覆盖显式会话事务、EXPLAIN、Schema 检索、Redis/Mongo、以及桌面 UI 联动打开表/展示结果，落地「连接 + 库 + `read_only`/`safe_write`/`high_risk_write` 三档策略 + 桌面实时 SQL 审批弹窗 + 审计留痕」。
-- **独立 CLI (`catio-cli`)**：面向终端、CI/CD 与外部 Coding Agent 提供结构化 `--json` 数据库查询与离线 Skill 装配。
-- **数据同步增强**：在现有 Server 多用户同步基础上，按需评估为桌面单机用户补充 WebDAV / S3 / Gist 云同步。
+### Phase 5：MCP 治理升级、独立 CLI 与系统深度集成（按需收口）
+- **MCP 全面升级**：扩充至覆盖显式会话事务、EXPLAIN、Schema 检索、连接管理 4 工具、Redis/Mongo、Salesforce 安全写及桌面 UI 联动；支持 **MCP Streamable HTTP Server + Token 轮换**、三档策略（`read_only`/`safe_write`/`high_risk_write`）+ 桌面实时审批弹窗 + **独立 MCP 调用审计历史与保留期清理**；AI 侧补齐历史风险分析与回滚建议、工具调用审批流、富 HTML 预览与 Prompt 模板。
+- **独立 CLI (`catio-cli`)**：不仅提供 `--json` 查询，还对齐 `dbx-cli` 的 `context`（为外部 Agent 导出精简 Schema 上下文）、`dbml`、`docs`（CI 无头生成文档）、`doctor`、`open`（唤起桌面端打开表）与 `agent setup`。
+- **操作系统与云同步集成**：OS 文件关联（双击 `.sqlite`/`.duckdb`/`.sql` 直开）、`catio://` Deep Link 协议、安全凭据迁移向导，以及桌面单机可选 WebDAV / S3 / Gist 同步。
+
+> **源码核实附注（DBX `8ba21ed6` 本身不存在的能力，不列为对标 GAP）**：
+> 1. 通用 PG/MySQL 的 AWS RDS IAM / GCP IAM 令牌认证（DBX 仅实现 Entra ID / Kerberos / Salesforce OAuth）；
+> 2. 外部 `pg_dump` / `mysqldump` 进程封装（DBX PG/MySQL 备份均走内建流式 SQL + 快照会话）；
+> 3. SQL 事务保存点（`SAVEPOINT`）可视化控制；
+> 4. DataGrid 冻结任意多列（DBX 同样仅支持冻结首列）；
+> 5. 拖拽式可视化查询构造器（Visual Query Builder）与数据透视表（Pivot Table）；
+> 6. Data Compare 自定义 `WHERE`/浮点容差，以及 Schema Diff 导出 HTML/MD 报告。
 
 ---
 
