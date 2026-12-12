@@ -190,10 +190,13 @@ impl Driver for SqliteDriver {
 
     async fn query_cancellable(&self, sql: &str, max_rows: u32, _namespace: Option<&str>,
         cancel: tokio_util::sync::CancellationToken) -> Result<QueryResult, DbError> {
+        if cancel.is_cancelled() { return Err(DbError::Cancelled); }
         let conn = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(DbError::Cancelled),
             conn = self.conn.clone().lock_owned() => conn,
         };
+        if cancel.is_cancelled() { return Err(DbError::Cancelled); }
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {return Err(DbError::NotFound("closed SQL session".into()));}
         let sql = sql.to_string();
         tokio::task::spawn_blocking(move || {

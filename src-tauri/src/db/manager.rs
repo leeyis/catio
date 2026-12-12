@@ -768,20 +768,31 @@ impl ConnManager {
             None
         });
         let result = async {
+            if guard.token.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
             let _operation = if let Some(operation) = operation {
                 Some(tokio::select! {
+                    biased;
                     _ = guard.token.cancelled() => return Err(DbError::Cancelled),
                     lock = operation.lock_owned() => lock,
                 })
             } else {
                 None
             };
+            if guard.token.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
             driver
                 .query_cancellable(sql, max_rows, namespace, guard.token.clone())
                 .await
         }
         .await;
-        match result {
+        let normalized = match result {
+            Err(DbError::NotFound(_)) if guard.token.is_cancelled() => Err(DbError::Cancelled),
+            other => other,
+        };
+        match normalized {
             Err(DbError::Cancelled) if timed_out.load(Ordering::SeqCst) => {
                 if is_write {
                     Err(DbError::WriteTimeoutUnknownOutcome(format!(
