@@ -6,7 +6,8 @@
 > - Catio 基线：`main@96b7fbd`（后续文档基线 `e6b3cbf`）
 > - DBX 参考基线：`https://github.com/t8y2/dbx` `main@8ba21ed6`（`v0.6.79+`）
 > - 关联全景 GAP 文档：[docs/catio-vs-dbx-gap-2026-12-12.md](../../catio-vs-dbx-gap-2026-12-12.md)
-> - 关联高保真交互原型（UI 融合契约）：[docs/prototypes/dbx-parity-phase0-2.html](../../prototypes/dbx-parity-phase0-2.html)
+> - 关联高保真交互原型（评审通过 UI 融合契约）：[docs/prototypes/dbx-parity-phase0-2.html](../../prototypes/dbx-parity-phase0-2.html)（`main@bade101`）
+> - 关联实施对齐与五层测试方案：[docs/superpowers/plans/2026-12-12-dbx-phase0-2-alignment-implementation-test-plan.md](./2026-12-12-dbx-phase0-2-alignment-implementation-test-plan.md)
 > - 关联动作归属契约：[docs/design/database-workspace-v0/ACTION-MAP.md](../../design/database-workspace-v0/ACTION-MAP.md)
 
 ---
@@ -46,125 +47,121 @@
 
 ```mermaid
 flowchart TD
-  WU01["WU-01\nDB-over-SSH 与多层传输层"]
-  WU02["WU-02\n只读保护/限时解锁/mTLS/探活"]
-  WU03["WU-03\n声明式能力清单与 db/sql 模块"]
+  WU03["WU-03\n能力清单/db·sql/DbError\ntokens+Icon+verify-db-ui"]
+  WU01["WU-01\nDB-over-SSH与多层传输\nNewConnectionModal双模式壳"]
+  WU02["WU-02\nGuardedDriver只读/解锁\nOwnedWsEventSink/mTLS/水印"]
 
-  WU04["WU-04\nDataGrid 虚拟滚动与大值分块"]
-  WU05["WU-05\nDataGrid 单元格回滚/虚拟行/粘贴/提取器"]
-  WU06["WU-06\nDataGrid Filter/Sort构造器/FK跳转/Hex-JSON查看器"]
-  WU07["WU-07\nSQL 编辑器 Web Worker/Gutter/参数/Hover/多结果/多库"]
-  WU08["WU-08\nSQL 文件库/工作区持久化/⌘K/全库搜/6工具导入"]
+  WU04["WU-04\nDataGrid虚拟滚动(.gridrow)\nUI出口大值分块读写"]
+  WU05["WU-05\nDataGrid编辑增强/乐观锁\n粘贴/查找替换/JOIN回写"]
+  WU07["WU-07\nSQL Web Worker/5模式运行\nDML预检/多结果集/多库合并"]
+  WU06["WU-06\n9项统计/Filter-Sort双向\n外键预览/自动刷新/检查器与洞察"]
+  WU08["WU-08\nSQL文件库/工作区恢复\n⌘K·⌘⇧P/双模全库搜/6工具导入"]
 
-  WU09["WU-09\n原生真实 DDL 与扩展对象元数据/管理"]
-  WU10["WU-10\n多变更表结构设计器与 SQLite 安全重建"]
-  WU11["WU-11\nSchema Diff 结构对比与依赖拓扑部署"]
-  WU12["WU-12\n批量多表流式 Data Compare"]
-  WU13["WU-13\n统一任务中心与流式后端导出"]
-  WU14["WU-14\n多编码/Excel工作表流式导入与 SQL 文件增强"]
-  WU15["WU-15\n多对象结构+数据跨库迁移与作业树"]
+  WU09["WU-09\n原生真实DDL/扩展对象/8页签\n13管理命令与JDBC升级"]
+  WU10["WU-10\n多变更表结构设计器\nSQLite事务外关FK安全重建"]
+  WU11["WU-11\nSchema Diff拓扑对比\n服务端planId缓存与回滚"]
+  WU13["WU-13\n统一作业中心与独占快照\n流式导出与分片ZIP"]
+  WU12["WU-12\n批量多表流式Data Compare\n忽略列与截断安全熔断"]
+  WU14["WU-14\n多编码/新建表流式导入\nPG COPY+SAVEPOINT与SQL文件"]
+  WU15["WU-15\nTransferPane多对象跨库迁移\n任务树与结果直传目标表"]
 
+  WU03 --> WU01
   WU01 --> WU02
-  WU03 --> WU04
-  WU03 --> WU07
-  WU03 --> WU09
-  WU02 --> WU05
-  WU02 --> WU07
-  WU02 --> WU10
-  WU02 --> WU11
-  WU02 --> WU12
-  WU02 --> WU13
-  WU02 --> WU14
-  WU02 --> WU15
+  WU03 --> WU02
 
+  WU02 --> WU04
   WU04 --> WU05
-  WU04 --> WU06
+  WU04 --> WU07
+  WU05 --> WU06
   WU07 --> WU08
 
+  WU02 --> WU09
+  WU08 --> WU09
   WU09 --> WU10
   WU09 --> WU11
   WU09 --> WU13
-  WU09 --> WU15
+  WU13 --> WU12
   WU13 --> WU14
+  WU07 --> WU15
+  WU09 --> WU15
   WU13 --> WU15
 ```
 
-- **Wave 0（基座）**：`WU-01`、`WU-03` 可并行；`WU-02` 紧接 `WU-01` 后完成。
-- **Wave 1（高频核心体验）**：`WU-04` 与 `WU-07` 可并行；`WU-05`、`WU-06` 依赖 `WU-04`；`WU-08` 依赖 `WU-07`。
-- **Wave 2（结构、对比与数据管道）**：`WU-09` 为前置核心；完成后 `WU-10`、`WU-11`、`WU-12`、`WU-13` 四路高度并行；`WU-14`、`WU-15` 依赖 `WU-13`（及 `WU-09`）。
+- **Wave 0（基座）**：`Wave 0a: WU-03` → `Wave 0b: WU-01` → `Wave 0c: WU-02`（无前置依赖冲突、无临时分类器过渡）。
+- **Wave 1（高频核心体验）**：`Wave 1a: WU-04` → `Wave 1b: WU-05 ∥ WU-07` → `Wave 1c: WU-06 ∥ WU-08`（`DataGrid.tsx`、`result.rs` 与 `ResultInsights.tsx` 零并行碰撞）。
+- **Wave 2（结构、对比与数据管道）**：`Wave 2a: WU-09`（在 `WU-08` 之后消除 `SchemaBrowser.tsx` 冲突）→ `Wave 2b: WU-10 ∥ WU-11 ∥ WU-13` → `Wave 2c: WU-12 ∥ WU-14 ∥ WU-15`。
 
 ---
 
 ## 2. Wave 0（Phase 0）：传输层、安全护栏与架构底座
 
-### `WU-01`：DB-over-SSH 隧道与多层传输通道贯通
-- **Depends On**：无
-- **UI 融合锚点**：修复 `src/components/modals/NewConnectionModal.tsx`（第 565–630 行、第 1104–1232 行）中未接通的 DB SSH 隧道空壳（删除硬编码 `10.0.4.2:5432`）；在连接详情/编辑处呈现实时路由拓扑；参考原型 `modal-conn` → `transport` 页签。
+### `WU-01`：DB-over-SSH 隧道、多层传输通道与 1:1 双模式 `NewConnectionModal` 壳体
+- **Depends On**：`WU-03`
+- **UI 融合锚点**：按审定原型 `bade101` 将 `NewConnectionModal.tsx` 升级为 1:1 新建/编辑双模式（新建显主机/数据库双大卡片与 4 透明 DB 子页签壳体、编辑态隐藏双大卡片、文件库隐藏网络/SSL 子页签、`EngineGlyph` 垫底 `--logo-tile-bg`）；修复 DB SSH 隧道空壳（删除硬编码 `10.0.4.2:5432`）；`WorkbenchTabs` `+` 入口直达新建模式、Vault 右键菜单支持编辑连接、Explorer 底栏点击直达 `SSH / 代理` 页签。
 - **Target Files**：
-  - Create: `src-tauri/src/db/transport.rs`, `src/state/dbTunnelProfiles.ts`
-  - Modify: `src-tauri/src/ssh/tunnel.rs`（抽出 `open_local_forward_on_handle`）, `src-tauri/src/ssh/import.rs`（扩展 `ProxyCommand` 解析）, `src-tauri/src/db/driver.rs`, `src-tauri/src/db/mod.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`（含 `dbConnectArgsFromProfile`）, `src/state/dbConnections.ts`, `src/components/modals/NewConnectionModal.tsx`, `src/i18n/{zh,en}.json`
+  - Create: `src-tauri/src/db/transport.rs`, `src-tauri/tests/db_transport_tunnel.rs`, `src/state/dbTunnelProfiles.ts`
+  - Modify: `src-tauri/src/ssh/conn.rs`（跳板机 `known_hosts` 校验）, `src-tauri/src/ssh/tunnel.rs`（抽出 `open_local_forward_on_handle`）, `src-tauri/src/ssh/import.rs`（扩展 `ProxyCommand` 解析，仅 Desktop 且拒绝 `%h`/`%p` shell 元字符）, `src-tauri/src/db/driver.rs`, `src-tauri/src/db/mod.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `tests/database-lab/run.ps1`, `src/services/db.ts`（含 `dbConnectArgsFromProfile`）, `src/state/dbConnections.ts`, `src/components/modals/NewConnectionModal.tsx`, `src/components/shell/Sidebar.tsx`, `src/components/workbench/{WorkbenchTabs,SchemaBrowser}.tsx`, `src/App.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - `ConnectArgs` 新增 `#[serde(default)] pub transport: Option<DbTransportConfig>`（支持：`SshTunnel { host, port, user, auth_method, key_path, secret_in_memory, jump: Option<JumpSpec>, proxy_command: Option<String>, allow_exec_channel_proxy: bool, local_port: Option<u16>, trust_host_key: Option<String> }`、`Proxy { kind: Socks5 | Http, host, port, user, secret_in_memory }`、`SharedProfileRef { profile_id }`；`Debug` 必须隐藏全部 secret）。
-  - **SSH 复用与安全纠偏（禁止调用跳校验的 `connect_authenticated`）**：`src-tauri/src/db/transport.rs` 必须调用 `crate::ssh::conn::connect_checked(args, known_hosts_dir)` 保留 TOFU 主机指纹校验（未知/变更返回 `HostKeyUnknown/Mismatch` 由前端确认），并在 `ssh/tunnel.rs` 抽出接收 `Arc<Mutex<Handle<ClientHandler>>>` 的 `open_local_forward_on_handle` 绑定 `127.0.0.1:<local_port|0>`；`ManagedTransport` 同时持有目标 `Handle` 与 `Option<Handle>` 跳板句柄（`Drop` 时 abort 监听 task 并释放双句柄）。
-  - `ManagedDriver` 包装任意 `Arc<dyn Driver>` 与 `Option<Arc<ManagedTransport>>`：`connect()` 重写目标 `host = 127.0.0.1, port = local_port`；`fork_query_session()` 复用同一 `ManagedTransport` 引用计数；`db_test_connection` 结束时立即 drop 临时隧道。
+  - `ConnectArgs` 新增 `#[serde(default)] pub transport: Option<DbTransportConfig>` 与内部逻辑字段 `tls_server_name: Option<String>`（重写 `host = 127.0.0.1` 前保留原始域名供 `verify-full` TLS SNI 与证书校验；`Debug` 必须隐藏全部 secret）；在 `db/transport.rs` 实现非 HTTP 驱动的 SOCKS5 (RFC 1928/1929) 与 HTTP CONNECT 本地转发器。
+  - **SSH 复用与安全纠偏（禁止调用跳校验的 `connect_authenticated`）**：`src-tauri/src/db/transport.rs` 调用 `crate::ssh::conn::connect_checked(args, known_hosts_dir)`，当返回 `trusted == false` 且未匹配 `trust_host_key` 时立刻 `disconnect` 并返回 `DbError::HostKeyUnknown`（变更返 `HostKeyMismatch`）；在 `ssh/tunnel.rs` 抽出 `open_local_forward_on_handle`；`ManagedTransport` 用 `CancellationToken` 同时终止 accept 循环与桥接子任务并释放目标+跳板双句柄；Web Server 端严禁 `proxy_command`/`key_path`、强制 `local_port = 0`、并拒绝其他用户经 `db_connect` 蹭连本机活跃隧道回环端口。
+  - `ManagedDriver` 转发 `Driver` trait 全部 20+ 方法与 `Option<Arc<ManagedTransport>>`：`fork_query_session()` 返回子驱动继续包裹同一 `Arc<ManagedTransport>`；`db_test_connection` 结束立即 drop 临时隧道。
   - 新增命令：`db_test_transport(transport: DbTransportConfig, target_host: String, target_port: u16) -> Result<TransportTestResult, DbError>`。
 - **DBX Reference**：`crates/dbx-types/src/models/connection.rs`（`TransportLayerConfig`）、`crates/dbx-drivers/src/db/{ssh_tunnel,proxy_tunnel,transport_layer_tunnel}.rs`。
 - **Hard Invariants**：
   - 复用 Catio 已保存 SSH 主机（`sshHostId`）时，仅在连接瞬间于前端组装内存态 `SshTunnel` 凭据并传给后端；`DbProfile` 只保存 `sshHostId` / 非敏感代理 host/port；同步扩展 `dbConnectArgsFromProfile` 确保侧栏/首页重连不丢 `transport`。
   - JDBC sidecar 连接也走 `127.0.0.1:<local_port>`，透明支持 Oracle/达梦/DB2 走 SSH 隧道；严禁默认跳过 `known_hosts` 指纹校验。
 - **Verification Gate**：
-  - Rust 单测：隧道生命周期 Drop 释放端口与跳板双句柄、TOFU 指纹未信任拦截、凭据 Debug 脱敏、无效代理地址 fail-closed。
-  - 集成测试：利用本仓已有 SSH 测试夹具或本地 sshd 验证 `db_test_connection` + `db_connect` + `fork_query_session` + `db_disconnect` 后无遗留监听端口。
-  - 前端：`npx vitest run src/components/modals/NewConnectionModal.test.tsx` + `npx tsc --noEmit`。
+  - Rust 单测与 `db_transport_tunnel.rs`（复用 **`common::test_server::start_forwarding().await`**）：TOFU 未知/变更阻断、转发连接 + `fork_query_session` + `Drop` 端口释放、TLS SNI 保留、凭据 Debug 脱敏、Web 端拒绝 `proxy_command` 与回环隧道劫持。
+  - 前端：`NewConnectionModal.test.tsx` + `NewConnectionModal.fileDatabase.test.tsx` + `verify-db-ui.mjs --suite=wave0-conn` + `npx tsc --noEmit`。
 
-### `WU-02`：只读保护、临时限时写入解锁、mTLS、生产水印与连接探活
-- **Depends On**：`WU-01`
-- **UI 融合锚点**：`NewConnectionModal.tsx` 增加 `SSL / TLS` 与 `安全与超时` 页签（原型 `modal-conn`）+ `URI 粘贴解析` + **通用自定义 JDBC** 入口 + `不保存密码` / `可见库白名单正则`；`SchemaBrowser.tsx` 顶部嵌入克制的中性描边只读/限时解锁条（原型 `#ro-strip` + `#modal-unlock`，拦截时保留挂起操作意图与审计 `reason`）；`DbWorkbench.tsx` 画布层叠可切换半透明生产水印（原型 `#prod-watermark`，开关归属连接安全设置而非 IconRail）；Vault 卡片仅显示克制的细描边 `PROD` 徽标（**禁止左侧竖条**）。
+### `WU-02`：`GuardedDriver` 全链路只读保护、`OwnedWsEventSink`、限时解锁、mTLS、生产水印与连接探活
+- **Depends On**：`WU-01`, `WU-03`
+- **UI 融合锚点**：`NewConnectionModal.tsx` 补齐 `SSL / TLS`（含 `sslMode` 与 `sslNoVerify` 联动）与 `安全与超时` 页签 + `URI 粘贴解析` + **通用自定义 JDBC**（带单色 JDBC SVG 图标兼容 `dbEngines.test.ts`）+ `不保存密码` / `可见库白名单正则`；`SchemaBrowser.tsx` 顶部嵌入克制的中性描边只读/限时解锁条（原型 `#ro-strip` + `#modal-unlock` 顶层不毁下层预览，导出统一 `useWriteGuard()` Hook）；`DbWorkbench.tsx` 画布层叠按连接动态命名的半透明生产水印（`DbProfile.watermark`）；Vault 卡片仅显示细描边 `PROD` 徽标（**禁止左侧竖条**）。
 - **Target Files**：
-  - Create: `src-tauri/src/db/safety.rs`, `src/components/dbviews/WriteUnlockModal.tsx`, `src/services/connectionUri.ts`
-  - Modify: `src-tauri/src/db/driver.rs`, `src-tauri/src/db/manager.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/db/drivers/{postgres,mysql,sqlserver,mongo,redis,http,jdbc,jdbc_config}.rs`, `src-tauri/src/mcp/core.rs`, `src-tauri/src/server.rs`, `src-tauri/src/server_sql_file.rs`, `src-tauri/src/lib.rs`, `src/services/db.ts`（含 `dbConnectArgsFromProfile`）, `src/services/dbEngines.ts`, `src/state/{dbConnections,schemaFilter}.ts`, `src/components/workbench/{DbWorkbench,SchemaBrowser}.tsx`, `src/components/modals/NewConnectionModal.tsx`, `src/i18n/{zh,en}.json`
+  - Create: `src-tauri/src/db/safety.rs`, `src-tauri/tests/db_read_only_gate.rs`, `src/components/dbviews/WriteUnlockModal.tsx`, `src/services/connectionUri.ts`, `src/services/dbEvents.ts`
+  - Modify: `src-tauri/src/db/driver.rs`, `src-tauri/src/db/manager.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/db/query_session_registry.rs`, `src-tauri/src/db/drivers/{postgres,mysql,sqlserver,mongo,redis,http,jdbc,jdbc_config}.rs`, `src-tauri/src/mcp/core.rs`, `src-tauri/src/server.rs`, `src-tauri/src/server_ws.rs`（新增 `OwnedWsEventSink`）, `src-tauri/src/server_sql_file.rs`, `src-tauri/src/lib.rs`, `tests/database-lab/run.ps1`, `src/services/{db,dbEngines,logos}.ts`, `src/state/{dbConnections,schemaFilter}.ts`, `src/components/workbench/{DbWorkbench,SchemaBrowser}.tsx`, `src/components/shell/Sidebar.tsx`, `src/components/modals/NewConnectionModal.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - `ConnectArgs` 新增：`client_cert_path`, `client_key_path`, `read_only: bool`, `is_production: bool`, `production_databases: Vec<String>`, `save_password: bool`, `connect_timeout_secs`, `query_timeout_secs`, `write_timeout_secs`, `manual_transaction_timeout_secs`（默认 300s 自动回滚防长锁）, `idle_disconnect_secs`, `keepalive_interval_secs`, `init_script: Option<String>`, `visible_database_patterns: Vec<String>`, `custom_jdbc_url: Option<String>`, `custom_jdbc_class: Option<String>`, `custom_jdbc_jars: Vec<String>`。
-  - **全路径后端只读门禁（下沉至 `ConnManager` 统一强制拦截）**：`safety::assert_write_allowed(conn_id, target_db, sql_or_op)` 必须覆盖**全部写路径**：
-    1. `commands.rs` 全部写命令（`db_query`/`db_query_page` 写分类语句、`db_query_session_transaction` 提交、`db_apply_edits`、`db_exec_batch`、`db_drop_object`、`db_drop_table_child_object`、`db_rename_object`、`db_truncate_table`、`db_duplicate_table_structure`、`db_save_object_source`、`db_import_table*`、`db_transfer_table`、`db_run_sql_file*`、`db_redis_edit`）；
-    2. **MCP 写入工具**：`src-tauri/src/mcp/core.rs` 的 `tool_write_sql` 与 `tool_insert_rows`；
-    3. **Web Server 独立写路由**：`src-tauri/src/server.rs` 的 `db_import_table_bytes`、`db_query_session_transaction` 与 `src-tauri/src/server_sql_file.rs` 的 `db_run_sql_file_bytes`。
-  - 新增命令：`db_unlock_writes(conn_id, duration_secs, reason)`、`db_lock_writes(conn_id)`、`db_write_unlock_state(conn_id)`、`db_connection_parameters(conn_id)`（查看服务端运行参数）、`db_change_expired_password(args, new_password)`、`db_test_connection_info(args)`（返回版本/字符集/排序规则/大小写规则）；推送事件 `db://connection-liveness`（`{ connId, state: 'lost' | 'idle_closed', atMs }`）。
-  - 复用 `src/state/schemaFilter.ts` 扩展可见库/Schema 白名单正则过滤与系统 Schema 显隐。
+  - `ConnectArgs` 新增：`client_cert_path`, `client_key_path`, `read_only: bool`, `is_production: bool`, `production_databases: Vec<String>`, `save_password: bool`, `connect_timeout_secs`, `query_timeout_secs`, `write_timeout_secs`, `manual_transaction_timeout_secs`（`QuerySessions` 独立记录不受 `ping` 刷新的 `tx_started_at`，默认 300s 自动 `ROLLBACK` 并标 `AutoRolledBack`）, `idle_disconnect_secs`（排除有活跃会话/作业连接）, `keepalive_interval_secs`, `init_script: Option<String>`, `visible_database_patterns: Vec<String>`, `custom_jdbc_url: Option<String>`, `custom_jdbc_class: Option<String>`, `custom_jdbc_jars: Vec<String>`。
+  - **结构性全路径后端只读门禁（`GuardedDriver` + `ConnManager` 双层防线）**：在 `ConnManager::insert` 用 `GuardedDriver` 包裹全部 `Arc<dyn Driver>`，并由 `safety::assert_write_allowed` 按 `DatabaseType` 分派（SQL 走 `WU-03` `db::sql::risk` fail-closed；Redis 走只读白名单；Mongo 拒绝写变体与含 `$out`/`$merge` 的 `Aggregate`；ES 仅放行 `GET`/`SELECT`/`POST /*/_search`/`POST /_sql`），统一覆盖：
+    1. `commands.rs` 全部写命令；
+    2. **MCP 全部 SQL 工具**：`src-tauri/src/mcp/core.rs` 的 **`tool_query_sql`**（无条件只读，拒绝多语句/可写 CTE）、`tool_write_sql`（校验单语句 + 只读门禁）与 `tool_insert_rows`；
+    3. **Web Server 全部独立写路由**：`src-tauri/src/server.rs:893-1211` 全部 10+ 直连写分支（`db_query`, `db_apply_edits`, `db_exec_batch`, `db_redis_edit`, `db_transfer_table`, `db_drop_object`, `db_drop_table_child_object`, `db_rename_object`, `db_truncate_table`, `db_duplicate_table_structure`, `db_save_object_source`, `db_import_table_bytes`, `db_query_session_transaction`）与 `src-tauri/src/server_sql_file.rs` 的 `db_run_sql_file_bytes`。
+  - **驱动与 Web 安全红线**：`sqlserver.rs`（`tiberius 0.12.3` 不支持客户端证书）显式 fail-closed 返回 `DbError::Unsupported`（`capabilities.mtls = false`）；`reqwest` 用 `Identity::from_pem(&combined)`；`mongodb` 补基础 TLS + `0600` 合并 PEM；仅对 `supports_query_cancel()==true` 引擎透传超时；Web `server.rs` 禁用 `*_cert_path`/`custom_jdbc_jars·url` 及任意宿主 `sqlite`/`duckdb` 路径（防读写 `catio.db` 提权）；事件 `db://connection-liveness` 经 **`OwnedWsEventSink`** 推送（严禁传裸 `st.ws.clone()`）。
+  - 新增命令：`db_unlock_writes`, `db_lock_writes`, `db_write_unlock_state`, `db_connection_parameters`, `db_change_expired_password`, `db_test_connection_info`。
 - **DBX Reference**：`crates/dbx-core/src/safety/{production_safety,write_unlock}.rs`、`crates/dbx-core/src/query/read_only_gate.rs`、`apps/desktop/src/components/connection/{ReadOnlySessionControl,ConnectionWatermarkSettings,ConnectionParametersDialog,ExpiredPasswordDialog}.vue`。
 - **Hard Invariants**：
-  - `read_only = true` 时的写拦截必须在 Rust 后端生效（含 MCP 与 Web Server 路由）；仅在内存中存在有效且未过期的 `WriteUnlockGrant` 时放行，到期自动失效。
-  - `save_password = false` 时密码不写入 Keychain 与 Profile，每次建连弹窗输入；`write_timeout_secs` 超时仅停止客户端等待并返回“未知终态，请核验目标”，**不得**宣称已回滚或自动重放。
+  - `read_only = true` 时的写拦截必须在 Rust 后端全链路生效（含 MCP `tool_query_sql` 与 Web `server.rs` 全分支）；仅在内存中存在有效未过期 `WriteUnlockGrant` 时放行，到期或断连自动撤销。
+  - `save_password = false` 时密码不写入 Keychain 与 Profile；`write_timeout_secs` 超时返回 `DbError::WriteTimeoutUnknownOutcome`，不得宣称已回滚或自动重放。
 - **Verification Gate**：
-  - Rust 单测：覆盖全部 `commands.rs` 写入口 + `mcp/core.rs`（`tool_write_sql` / `tool_insert_rows`）+ Web `db_import_table_bytes` / `db_run_sql_file_bytes` 在 `read_only=true` 下均返回 `DbError::ReadOnlyBlocked`；解锁倒计时到期自动重新拦截；mTLS（含 `sqlserver.rs`）与 URI 解析单测；自定义 JDBC 连接 H2 实测。
+  - `db_read_only_gate.rs` + `server_mcp` + `server_ws` + `server_isolation`（`alice_and_bob` 双非 admin）+ `CATIO_TEST_JDBC=1 CATIO_JDBC_PLUGIN_JAR="$PWD/src-tauri/resources/catio-jdbc-plugin.jar"` 实测 `db_jdbc_h2` 自定义 JDBC；前端 `dbEngines.test.ts` + `WriteUnlockModal.test.tsx` + `verify-db-ui.mjs --mode=server|desktop --suite=wave0-ro`。
 
-### `WU-03`：声明式引擎能力清单与独立 `db/sql` 纯函数模块
-- **Depends On**：无
-- **UI 融合锚点**：无直接视觉变更；前端 `DbCapabilities` 类型与门控全面由后端单一真相清单驱动，消除前后端硬编码引擎名分支（如 `TablePane.tsx`、`StructureView.tsx`、`DbWorkbench.tsx` 中散落的 `['mongodb','elasticsearch','redis']` 判定）；顺带在 `src/components/Icon.tsx` 补齐标准 `pin` 路径（修复预览固定图标回退为圆圈的既有缺陷）。
+### `WU-03`：声明式引擎能力清单、`db/sql` 纯函数、结构化 `DbError`、全局样式/图标底座与 UI 验收脚手架
+- **Depends On**：无（Wave 0a 最先合入）
+- **UI 融合锚点**：补齐 `src/styles/tokens.css` 缺失的三主题 Token（`--select-arrow`、全局 `select` 向下箭头、清除 9 个组件 `<select>` `background:` 简写、暗色自定义复选框、暖/森暗色 `--logo-tile-bg`、替换 17 个模态/样式文件的 `color-mix(--cta-bg)` 蒙版为 `--backdrop-bg`）；给 `Sidebar.tsx::ConnRow` / `NewConnectionModal.tsx::EngineGlyph` / DB toast 挂稳定测试选择器；补齐 `src/components/Icon.tsx` 7 个缺失路径（`pin`, `rotate-ccw`, `arrow-left-right`, `bar-chart-2`, `file-text`, `panel-left-close`, 及既有 `SkillsPanel.tsx:331` 已用的 `file-plus`）与 `data-icon-fallback` 属性；前端全面切换消费 `DbCapabilities` 消除引擎名硬编码。
 - **Target Files**：
-  - Create: `src-tauri/src/db/sql/mod.rs`, `src-tauri/src/db/sql/{dialect_profile,identifiers,risk,splitter,types}.rs`
-  - Modify: `src-tauri/src/db/capabilities.rs`, `src-tauri/src/db/dialect.rs`, `src-tauri/src/db/sql_file.rs`, `src-tauri/src/db/mod.rs`, `src/services/db.ts`, `src/components/Icon.tsx`
+  - Create: `src-tauri/src/db/sql/mod.rs`, `src-tauri/src/db/sql/{dialect_profile,identifiers,risk,splitter,types}.rs`, `scripts/verify-db-ui.mjs`
+  - Modify: `src-tauri/src/db/capabilities.rs`, `src-tauri/src/db/dialect.rs`, `src-tauri/src/db/sql_file.rs`, `src-tauri/src/db/drivers/jdbc.rs`（补 `CARGO_MANIFEST_DIR/resources/catio-jdbc-plugin.jar` 回退）, `src-tauri/src/db/mod.rs`（冻结 7 个结构化 `DbError` 变体）, `src-tauri/src/server.rs`（`dispatch()` 返回结构化 `{ error, kind, details }`）, `src/services/{db,transport,dbError}.ts`, `src/styles/tokens.css`, `src/components/Icon.tsx`, `src/components/workbench/{TablePane,DbWorkbench,SchemaBrowser,ComparePane}.tsx`, `src/components/workbench/databaseWorkspace.css`, `src/components/dbviews/{StructureView,DataGrid,SqlConsole,DatabaseStructurePeek,ResultInsights,CreateObjectModal,ObjectAdminModal,SqlFileDialog}.tsx`, `src/components/dbviews/databaseFileFlow.css`, `src/components/modals/{NewConnectionModal,AlertModal,ConfirmModal,ConnectSecretPrompt,HostKeyPrompt,BroadcastConfirmModal,OpticalTransferModal,ConnectingOverlay}.tsx`, `src/components/shell/Sidebar.tsx`, `src/components/panels/{DetailsPanel,SnippetsPanel,HistoryPanel}.tsx`, `src/components/auth/AuthGate.tsx`, `tests/{icon.test.tsx,i18n.test.ts}`
 - **Rust / TS 契约**：
-  - `Capabilities` 扩展字段：`native_ddl`, `table_designer`, `sqlite_rebuild`, `constraints`, `partitions`, `sequences`, `materialized_views`, `triggers`, `schema_diff`, `data_compare`, `structure_transfer`, `explain_plan`, `streaming_export`, `large_value_chunks`, `row_identity`。
-  - **复用抽离**：从 `src-tauri/src/db/sql_file.rs`（L40–270 已有流式跨块 PG `$$`/`$tag$` 与 MySQL `DELIMITER` 切分）抽离 `SqlStatementSplitter` 到 `db/sql/splitter.rs`，增量补齐 **Oracle `q'[...]'` 跨块切分**与 **SQL Server `GO`**。
-  - `db/sql/risk.rs` 统一提供只读/安全写/高危写/DDL 分类（含可写 CTE 识别），供 `WU-02` 只读门禁与多库执行门禁共用。
+  - `Capabilities` 扩展 16 字段：`mtls`, `native_ddl`, `table_designer`, `sqlite_rebuild`, `constraints`, `partitions`, `sequences`, `materialized_views`, `triggers`, `schema_diff`, `data_compare`, `structure_transfer`, `explain_plan`, `streaming_export`, `large_value_chunks`, `row_identity`。
+  - 从 `src-tauri/src/db/sql_file.rs` 抽离 `SqlStatementSplitter` 到 `db/sql/splitter.rs`，增量补齐 **Oracle `q'[...]'` 跨块切分**与 **SQL Server `GO`**；`db/sql/risk.rs` 提供统一只读/安全写/高危写/DDL（含可写 CTE）分类。
+  - `tests/i18n.test.ts` 扩展为递归核验 `zh.json`/`en.json` 叶子 key、值类型与 `{{var}}` 占位符集合全对等；`scripts/verify-db-ui.mjs` 通过 Playwright `route('/api/invoke')` + `routeWebSocket('/ws')` 实现纯浏览器确定性 10 项门禁。
 - **DBX Reference**：`crates/dbx-types/src/database_manifest.rs`、`crates/dbx-sql-core/src/{sql,sql_risk}.rs`、`crates/dbx-sql-dialect/src/sql_dialect/`.
 - **Verification Gate**：
-  - Rust 纯函数单测覆盖上述全部词法/方言边界（含跨 chunk Oracle q-quote）与 11 个协议族能力快照断言；`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --lib` 全绿。
+  - `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --lib -- db::sql db::capabilities db::tests`、`tests/icon.test.tsx`、`tests/i18n.test.ts`、`verify-db-ui.mjs --suite=base` 全绿。
 
 ---
 
 ## 3. Wave 1（Phase 1）：高频核心体验（DataGrid / SQL 编辑器 / SQL 文件库 / 工作区）
 
-### `WU-04`：DataGrid 双向虚拟滚动与大字段流式分块读写
-- **Depends On**：`WU-03`
-- **UI 融合锚点**：`src/components/dbviews/DataGrid.tsx` 表格主体无感替换为虚拟化滚动容器（支持分页 + 无限滚动切换）；超阈值大字段单元格渲染 `BIN · 42.8 KB` / `TEXT · 1.2 MB` 胶囊，点击在右侧抽屉分块查看或下载（原型 `#main-dgrid`）。
+### `WU-04`：DataGrid 双向虚拟滚动（沿用 `.gridrow`）与 UI 出口大字段流式分块读写
+- **Depends On**：`WU-02`, `WU-03`
+- **UI 融合锚点**：`src/components/dbviews/DataGrid.tsx` **沿用既有 CSS Grid `.gridrow`（`data-testid="grid-row"`）** 无感升级虚拟化滚动容器（支持分页 + 无限滚动切换，严禁改写为 `<table>` 破坏现有测试）；超阈值大字段单元格渲染 `BYTEA · 42.8 KB` / `TEXT · 1.2 MB` 胶囊，点击在右侧抽屉分块查看或下载。
 - **Target Files**：
   - Create: `src-tauri/src/db/large_value.rs`, `src/components/dbviews/gridVirtualizer.ts`
-  - Modify: `src-tauri/src/db/result.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/dbviews/DataGrid.tsx`, `src/i18n/{zh,en}.json`
+  - Modify: `src-tauri/src/db/manager.rs`（内聚 `LargeValueStore` 并在 `remove` 清理）, `src-tauri/src/db/result.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/dbviews/DataGrid.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - 查询结果对超过 `64 KiB` 的单单元格值返回截断预览 + `LargeValueRef { handleId, byteLength, mimeHint, isBinary }`（按 `connId` + 租约 TTL 托管并设总内存上限）。
-  - 新增命令：`db_read_large_value_chunk(conn_id, handle_id, offset, length)`、`db_download_large_value(conn_id, handle_id, path)`（Web 模式走 HTTP 流式下载）、`db_release_large_value(conn_id, handle_id)`。
+  - **数据完整性红线**：保持 `Driver::query` / `table_data` 返回完整原始值；仅在 UI 展示型 RPC 出口（`db_query`/`db_query_page`/`db_table_preview`/`db_table_query`）调用 `ConnManager::externalize_large_values` 对超 `64 KiB` 单格生成截断预览 + CSPRNG `LargeValueRef { handleId, byteLength, mimeHint, isBinary }`（绑定 `owner_id` + `conn_id` + TTL + 内存上限 LRU），确保导出/迁移/比对/MCP 永不截断。
+  - 新增命令：`db_read_large_value_chunk(conn_id, handle_id, offset, length)`、`db_download_large_value(conn_id, handle_id, path)`（Web 模式禁传路径，改发随机 `downloadToken` 经 `GET /api/db/large-value/:token` 校验 Cookie + `owner_id` 流式下载）、`db_release_large_value(conn_id, handle_id)`。
 - **DBX Reference**：`src-tauri/src/commands/query.rs`（`read_large_value_chunk`/`download_large_value`）、`apps/desktop/src/lib/dataGrid/{dataGridInfiniteScroll,dataGridLargeValues}.ts`。
 - **Verification Gate**：
   - 单测验证 10,000 行渲染 DOM 节点数恒定 `< 120`；大值句柄在连接断开与超时后自动释放；SQLite/PG 插入 2 MiB BLOB 真实分块读取校验 SHA-256 一致。
@@ -178,19 +175,19 @@ flowchart TD
   - `TablePane.tsx`（L61–77）+ `DataGrid.tsx`（L358–390）**已有 PG `__ctid` 与 `rowKeys`/`keyColumn` 读写机制**，沿用同一契约增量扩展。
 - **Target Files**：
   - Create: `src/components/dbviews/gridPasteParser.ts`, `src/components/dbviews/gridExtractors.ts`, `src/components/dbviews/DataGridExtractorModal.tsx`, `src/components/dbviews/VirtualRowIdPicker.tsx`, `src/components/dbviews/DataGridSearchBar.tsx`, `src/components/dbviews/EnumTemporalCellEditors.tsx`
-  - Modify: `src-tauri/src/db/dml.rs`, `src-tauri/src/db/write_ops.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/db/drivers/{sqlite,postgres,jdbc}.rs`, `src/components/dbviews/{DataGrid,copySql}.tsx`, `src/components/workbench/TablePane.tsx`, `src/i18n/{zh,en}.json`
+  - Modify: `src-tauri/src/db/driver.rs`（新增 `exec_checked_dml_batch`）, `src-tauri/src/db/dml.rs`, `src-tauri/src/db/dialect.rs`, `src-tauri/src/db/write_ops.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src-tauri/src/db/drivers/{sqlite,postgres,jdbc}.rs`, `src/services/db.ts`, `src/components/dbviews/DataGrid.tsx`, `src/components/dbviews/copySql.ts`, `src/components/workbench/TablePane.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - `EditRequest` 新增 `#[serde(default)] pub original_cells: Vec<(String, Value)>`（启用并发冲突保护：`WHERE pk = ? AND col = orig`，受影响行数 `!= 1` 时拒绝提交并回滚事务）。
-  - 虚拟行标识扩展：沿用现有 `rowKeys`/`keyColumn` 契约，在 PG `__ctid` 基础上补齐 SQLite `rowid`（非 `WITHOUT ROWID`）、Oracle `ROWID` 与经当前表唯一索引证实的显式键列。
+  - `EditRequest` 新增 `#[serde(default)] pub original_cells: Vec<(String, Value)>`，通过 `Driver::exec_checked_dml_batch` 在独立事务 `COMMIT` **之前**逐条校验 `rows_affected == 1`（`== 0` 或 `> 1` 均立即 `ROLLBACK` 并返回 `DbError::ConcurrencyConflict`；单行乐观锁编辑同样入事务，禁止 autocommit）。
+  - 虚拟行标识扩展：沿用现有 `rowKeys`/`keyColumn` 契约，在 PG `__ctid` 基础上补齐 SQLite `_rowid_`（`WITHOUT ROWID` 拒写）、Oracle `t.ROWID, t.*`（合法别名语法）与经当前表唯一索引证实的显式键列。
   - 新增命令：`db_analyze_query_editability(conn_id, sql)`（分析单表及 JOIN 查询结果可回写列与基表映射，按基表分组提交 DML）与 `db_execute_conditional_update(conn_id, req)`（面向选中列/筛选条件的批量更新与预览，受 `WU-02` 只读门禁约束）。
   - 前端补齐网格内查找与批量替换条（`⌘F` 悬浮右上角，支持当前页/当前列/选区替换）、枚举下拉与日期时间专用单元格编辑器、剪贴板 TSV/CSV 粘贴转 `newRows` 草稿（严禁直写库）、自定义复制提取器。
 - **DBX Reference**：`apps/desktop/src/components/grid/{DataGridVirtualRowIdentifier,DataGridExtractorDialog,DataGridSearchBar,DataGridBulkEditDialog,EnumCellEditor,TemporalCellEditor}.vue`、`apps/desktop/src/lib/dataGrid/{dataGridInsertPaste,dataGridCopyExtractor,dataGridReplace,joinedRowChanges}.ts`。
 - **Verification Gate**：
   - Vitest 覆盖 `revertCell` 单格撤销与 `⌘Z`、多行 TSV/CSV 粘贴转草稿、查找替换、自定义提取器、并发修改受影响行数 0 回滚；真实 SQLite/PG 验证无主键表 `rowid`/`ctid` 与 JOIN 回写。
 
-### `WU-06`：DataGrid 多格 9 项统计、Filter/Sort 双向联动、外键内联预览与扩展侧栏检查器
-- **Depends On**：`WU-04`
-- **UI 融合锚点**：严格沿用真实 `DataGrid.tsx` 两行式工具栏：`eye` 下拉收纳列显隐/隐藏空列/隐藏相同列/冻结首列/列查找与列布局持久化；`filter` 与 `WHERE`、`arrow-up-down`/点击列头与 `ORDER BY` 严格双向同步；多格选中时在底栏中部浮现紧凑统计芯片（`求和: 4,968.50 ▾` 展开 9 项统计并单点复制）；外键单元格点文字选中、点尾部 `↗` 弹出外键行内联预览卡片 + 跳表；复用现有右侧 `DatabaseRecordInspector` / `DatabaseValueInspector` 升级为 `记录 | 列查找 | Hex / JSON` 多页签抽屉。
+### `WU-06`：DataGrid 多格 9 项统计、Filter/Sort 双向联动、外键内联预览、自动刷新与检查器/洞察升级
+- **Depends On**：`WU-05`
+- **UI 融合锚点**：严格沿用真实 `DataGrid.tsx` 两行式工具栏：`eye` 下拉收纳列显隐/隐藏空列/隐藏相同列/冻结首列/列查找与列布局持久化；补齐自动刷新间隔拆分按钮（`关闭 / 5s / 15s / 30s`，有草稿/请求中自动暂停）；`filter` 与 `WHERE`、`arrow-up-down`/点击列头与 `ORDER BY` 严格双向同步；多格选中时在底栏中部浮现紧凑统计芯片（`求和: 4,968.50 ▾` 展开 9 项统计并单点复制）；外键单元格点文字选中、点尾部 `↗` 弹出外键行内联预览卡片 + 跳表；复用现有右侧 `DatabaseRecordInspector`（保留上下行导航） / `DatabaseValueInspector` 升级为 `记录 | 列查找 | Hex / JSON` 多页签抽屉；**`ResultInsights.tsx` 内部升级唯一归属本 WU**。
 - **已有复用底座（严禁重造）**：
   - `src/components/dbviews/gridSelection.ts`（已有矩形/行多选）直接挂载 9 项选区聚合统计；
   - `src/components/dbviews/gridFilter.ts`（已有 8 操作符 AND/OR 筛选）直接升级支持生成方言安全 `WHERE` 回填 `SqlClauseInput`；
@@ -198,22 +195,22 @@ flowchart TD
   - `ResultInsights.tsx`（已有 `profile / transpose / chart`）直接增强 X/Y 多列与单主色阶梯折线/柱状/饼图。
 - **Target Files**：
   - Create: `src/components/dbviews/gridSelectionMetrics.ts`, `src/components/dbviews/DataGridDistinctPopover.tsx`, `src/components/dbviews/DataGridColumnFinder.tsx`, `src/components/dbviews/DataGridHexViewer.tsx`, `src/components/dbviews/DataGridJsonDiff.tsx`, `src/components/dbviews/ForeignKeyPreviewPopover.tsx`, `src/components/dbviews/columnFormatter.ts`
-  - Modify: `src-tauri/src/db/dialect.rs`, `src-tauri/src/db/commands.rs`, `src/components/dbviews/{DataGrid,gridFilter,DatabaseRecordInspector,DatabaseValueInspector,ResultInsights}.tsx`, `src/i18n/{zh,en}.json`
+  - Modify: `src-tauri/src/db/dialect.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/dbviews/gridFilter.ts`, `src/components/dbviews/{DataGrid,DatabaseRecordInspector,DatabaseValueInspector,ResultInsights}.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - 新增命令：`db_column_distinct_values(conn_id, schema, table, column, where_clause, limit)` 返回 `(value, count)`（上限 200 项）与 `db_fetch_fk_preview(conn_id, ref_schema, ref_table, key_pairs)`（查单条外键被引用记录供内联预览）。
+  - 新增命令：`db_column_distinct_values(conn_id, schema, table, column, where_clause, limit)`（`where_clause` 必须先经 `pagination::read_query` 防注入校验，返回 `(value, count)` 上限 200 项）与 `db_fetch_fk_preview(conn_id, ref_schema, ref_table, key_pairs)`（查单条外键被引用记录供内联预览）。
   - `gridSelectionMetrics.ts` 纯函数计算 9 项指标：`sum / average / median / min / max / count / distinct / cells / rows`，支持记住默认展示指标与一键复制。
   - 列格式化器（Unix 秒/毫秒时间戳、日期模板、二进制显示）与列布局持久化（每连接+表保存列显隐/顺序/像素宽），右键菜单支持高亮重复值与 NULL。
 - **DBX Reference**：`apps/desktop/src/components/grid/{DataGridPagination,DataGridFilterBuilder,DataGridDistinctValuePopover,DataGridCellDetailForeignKey,DataGridCellDetailHexViewer,DataGridValueDiffDialog,DataGridColumnLayoutPopover,DataGridAutoRefreshClock}.vue`、`apps/desktop/src/lib/dataGrid/{gridSelection,columnFormatter,dataGridForeignKeyNavigation}.ts`。
 - **Verification Gate**：
-  - Vitest 覆盖 9 项选区统计边界值、AND/OR Filter Builder 双向同步与方言转义、去重弹窗、隐藏相同列、列格式化/持久化、Hex 字节与 JSON Diff；三主题视觉抽检通过。
+  - Vitest 覆盖 9 项选区统计边界值、AND/OR Filter Builder 双向同步与方言转义、去重弹窗、隐藏相同列、列格式化/持久化、Hex 字节与 JSON Diff；`node scripts/verify-db-ui.mjs --suite=wave1-grid` 全绿。
 
 ### `WU-07`：SQL 编辑器 Web Worker、运行/事务菜单闭环、DML 预检、多结果集与多库合并执行
-- **Depends On**：`WU-02`, `WU-03`
-- **UI 融合锚点**：原型 `docpane-sql`、`#modal-params`、`#modal-multidb`、`#sql-hover-card`（保持 `ACTION-MAP.md` 顶部 2 行紧凑工具栏）：`运行 ▾` 下拉收纳 5 种执行模式（当前语句 / 选中 / 光标向下 / 全部脚本 / 新结果页签 + 无客户端超时选项）；`事务状态 ▾` 下拉收纳显式 `BEGIN / COMMIT(走只读门禁) / ROLLBACK / 重连会话`；补 `更多 (⋯)` 菜单（DML 变更前预览、SQL 压缩、`SELECT *` 展开、运行 SQL 文件、格式化选项）；底部输出栏**保留并升级现有 `洞察`（`ResultInsights`）**，并列 `结果 1..N | 摘要 | 洞察 | 消息 | 耗时 | 执行计划`。
-- **已有复用底座（严禁重造）**：`SqlConsole.tsx` 已有 `statementResults`（多语句切换）与 `洞察` 页签；本 WU 在此基础上扩展单条语句/存储过程返回多 `ResultSet`、Web Worker 分析与多库执行。
+- **Depends On**：`WU-02`, `WU-04`
+- **UI 融合锚点**：原型 `docpane-sql`、`#modal-params`、`#modal-multidb`、`#sql-hover-card`（保持 `ACTION-MAP.md` 顶部 2 行紧凑工具栏）：`运行 ▾` 下拉收纳 5 种执行模式；`事务状态 ▾` 下拉收纳显式 `BEGIN / COMMIT(走只读门禁) / ROLLBACK / 重连会话`；`更多 (⋯)` 保留既有 4 项（查找替换/编辑器设置/结构速览/清空确认）并增补 DML 变更前预览、SQL 压缩、`SELECT *` 展开、运行 SQL 文件；上下文栏保留最大化编辑/结果区按钮；底部输出栏与审定原型统一为 5 页签 **`结果 1..N | 洞察 | 消息 | 耗时 | 执行计划`**（保留 Statement 切换与定位源 SQL）。
+- **已有复用底座（严禁重造）**：`SqlConsole.tsx` 已有 `statementResults`（多语句切换）与 `洞察` 页签；本 WU 仅挂载 `ResultInsights` 不改其内部实现，扩展单条语句/存储过程多 `ResultSet`、Web Worker 分析与多库执行。
 - **Target Files**：
-  - Create: `src/components/dbviews/sqlAnalysis.worker.ts`, `src/components/dbviews/sqlWorkerClient.ts`, `src/components/dbviews/sqlParameters.ts`, `src/components/dbviews/SqlParameterDialog.tsx`, `src/components/dbviews/MultiDbExecuteDialog.tsx`, `src/components/dbviews/QueryTimingPanel.tsx`
-  - Modify: `src-tauri/src/db/result.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/db/drivers/{postgres,mysql,sqlserver,sqlite,duckdb,jdbc}.rs`, `src/components/dbviews/{SqlEditor,SqlConsole,ExplainPlanViewer,ResultInsights}.tsx`, `src/i18n/{zh,en}.json`
+  - Create: `src-tauri/src/db/dml_preview.rs`, `src/components/dbviews/sqlAnalysisCore.ts`, `src/components/dbviews/sqlAnalysis.worker.ts`, `src/components/dbviews/sqlWorkerClient.ts`, `src/components/dbviews/sqlParameters.ts`, `src/components/dbviews/SqlParameterDialog.tsx`, `src/components/dbviews/MultiDbExecuteDialog.tsx`, `src/components/dbviews/QueryTimingPanel.tsx`
+  - Modify: `src-tauri/src/db/result.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src-tauri/src/db/drivers/{postgres,mysql,sqlserver,sqlite,duckdb,jdbc}.rs`, `src/services/db.ts`, `src/components/dbviews/{SqlEditor,SqlConsole,ExplainPlanViewer}.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
   - `QueryResult` 扩展：`result_sets: Option<Vec<ResultSetPage>>`（单语句/过程多结果集）、`messages: Vec<ServerMessage>`（捕获 PG NOTICE / MSSQL PRINT / MySQL Warnings）、`timing: Option<QueryTiming>`、`error_position: Option<{ line, column, offset }>`。
   - 新增命令：`db_preview_dml_changes(conn_id, sql)`（将 `UPDATE`/`DELETE` 重写为等价 `SELECT` 预检受影响行）与 `db_expand_wildcard(conn_id, schema, table)`（`SELECT *` 一键展开列清单）。
@@ -234,9 +231,9 @@ flowchart TD
   - 直接扩展 `src-tauri/src/db/history.rs` 现有 `HistoryEntry`（补 `success / affected_rows / error / activity_kind / rollback_sql`）。
 - **Target Files**：
   - Create: `src-tauri/src/db/sql_library.rs`, `src-tauri/src/db/db_search.rs`, `src/components/workbench/SqlLibraryTree.tsx`, `src/components/dbviews/DatabaseSearchModal.tsx`, `src/state/dbWorkspacePersistence.ts`
-  - Modify: `src-tauri/src/db/{commands,history}.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/connectionImport.ts`, `src/components/modals/ImportConnectionsModal.tsx`, `src/components/workbench/{DbWorkbench,SchemaBrowser,DatabaseCommandPalette}.tsx`, `src/components/panels/HistoryPanel.tsx`, `src/App.tsx`, `src/i18n/{zh,en}.json`
+  - Modify: `src-tauri/Cargo.toml`（Desktop 文件监听如需引入 `notify`）, `src-tauri/src/db/{commands,history}.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/connectionImport.ts`, `src/components/modals/{ImportConnectionsModal,NewConnectionModal}.tsx`, `src/components/workbench/{DbWorkbench,SchemaBrowser,DatabaseCommandPalette}.tsx`, `src/components/panels/HistoryPanel.tsx`（保持右侧 `PanelShell` 侧栏）, `src/components/views/SettingsView.tsx`（接入工作区自动恢复开关）, `src/components/shell/Sidebar.tsx`, `src/App.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - SQL 文件库命令：`db_sql_lib_list`、`db_sql_lib_save_file`、`db_sql_lib_delete_file`、`db_sql_lib_save_folder`、`db_sql_lib_search_content`、`db_sql_lib_watch_dir`（Desktop 监听本地目录，冲突推送 `db://sql-file-changed`）。
+  - SQL 文件库命令：`db_sql_lib_list`、`db_sql_lib_save_file`、`db_sql_lib_delete_file`、`db_sql_lib_save_folder`、`db_sql_lib_search_content`、`db_sql_lib_watch_dir`（基于 `cap-std` 防穿越；Web 端锁定 `<data_dir>/users/<actor.id>/sql_library` 且禁止监听任意宿主路径；冲突经 `OwnedWsEventSink`/`TauriSink` 推送 `db://sql-file-changed`）。
   - 双模全库搜索：`db_search_data(conn_id, schema, keyword, tables, limit_per_table, execution_id)`（数据内容搜索）+ `db_search_structure(conn_id, schema, keyword)`（跨库对象/列结构搜索），均支持 `db_cancel_metadata` 取消。
   - 增强历史与回滚：`HistoryEntry` 扩展 `success`, `affected_rows`, `error`, `activity_kind (query|data_change|schema_change|import|transfer)`, `rollback_sql: Option<String>`，支持按状态/类型/时间区间过滤与一键预览执行 `rollback_sql`（走 `WU-02` 只读门禁）。
   - 工作区恢复：持久化每连接打开标签、未敏感 SQL 草稿（受大小上限保护）、光标位置、侧栏折叠/宽度与各 Tab 独立折叠态；支持 `Ctrl/Cmd+Shift+T` 恢复最近关闭标签与退出前活跃任务防丢提示。
@@ -250,16 +247,16 @@ flowchart TD
 ## 4. Wave 2（Phase 2）：表结构设计器、Schema Diff、Data Compare 与企业级数据管道
 
 ### `WU-09`：原生真实 DDL 内省与扩展对象元数据/生命周期管理
-- **Depends On**：`WU-03`
-- **UI 融合锚点**：`SchemaBrowser.tsx` 按 `Capabilities` 动态展示新增节点（`物化视图`、`序列`、`自定义类型`、`事件`、`扩展`、`规则`）及 Schema/表 `...` 右键菜单（建库/删库/改库属性/Attach DB/建删 Schema/Empty vs Truncate/复制表结构+数据/刷新物化视图/表 Vacuum/依赖关系/统计信息）；`TablePane.tsx` 对象栏扩展至单行 8 项（`数据 | 列 | 索引 | 外键 | 约束 | 触发器 | 分区 | DDL`）；对象源码面板支持存储过程参数化执行。
+- **Depends On**：`WU-02`, `WU-03`, `WU-08`
+- **UI 融合锚点**：`SchemaBrowser.tsx` 按 `Capabilities` 动态展示新增节点（`物化视图`、`序列`、`自定义类型`、`事件`、`扩展`、`规则`）及 Schema/表 `...` 右键菜单（保留 ER 图/新建视图/重命名/删表/复制/固定/插入等既有项，新增建删库/改库属性/Attach DB/建删 Schema/Empty vs Truncate/复制表结构+数据/刷新物化视图/表 Vacuum/依赖关系/统计信息）；`TablePane.tsx` 对象栏扩展至单行 8 项（同步更新 `TablePane.test.tsx:50`）；对象源码面板支持存储过程参数化执行。
 - **Target Files**：
   - Create: `src-tauri/src/db/native_ddl.rs`, `src/components/dbviews/ProcedureRunModal.tsx`, `src/components/dbviews/ObjectDependenciesPanel.tsx`
   - Modify: `src-tauri/src/db/driver.rs`, `src-tauri/src/db/db_admin_sql.rs`（基于已有 `truncate`/`duplicate_structure` 增量扩展）, `src-tauri/src/db/commands.rs`, `src-tauri/src/db/drivers/{postgres,mysql,sqlite,duckdb,sqlserver,clickhouse,jdbc}.rs`, `src-tauri/jdbc-plugin/src/main/java/app/catio/jdbc/{CatioJdbcPlugin,SessionRuntime}.java`, `src-tauri/jdbc-plugin/src/test/java/app/catio/jdbc/CatioJdbcParityTest.java`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/workbench/{SchemaBrowser,TablePane,ObjectPane}.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / Java / TS 契约**：
   - `TableStructure` 扩展结构化字段：`constraints: Vec<ConstraintDef>`、`partitions: Vec<PartitionDef>`、`options: TableOptions`、`indexes` 升级为结构化 `columns: Vec<IndexColumnDef>` + `predicate: Option<String>`。
   - `Driver` trait 新增：`async fn table_ddl(&self, schema, table, include_storage: bool) -> Result<NativeDdlResult, DbError>`（显式标注 `source: "native" | "reconstructed"`）、`async fn list_extended_objects(&self, schema) -> Result<ExtendedObjects, DbError>`（物化视图/序列/自定义类型/扩展/规则/事件/同义词）。
-  - `CatioJdbcPlugin.java` 新增 `getTriggers`、`getConstraints`、`getTableDdl`（Oracle/达梦/DB2/H2 适配），完成后按 `AGENTS.md` 执行 `pwsh scripts/build-jdbc-plugin.ps1` 更新 `src-tauri/resources/catio-jdbc-plugin.jar` 并连同 Java 单测一起提交。
-  - 新增管理命令：`db_create_database`, `db_drop_database`, `db_update_database_properties`, `db_attach_database`（SQLite/DuckDB）, `db_create_schema`, `db_drop_schema`, `db_empty_table`（`DELETE FROM`，区分 `db_truncate_table`）, `db_copy_table_with_data`, `db_refresh_materialized_view`, `db_vacuum_table`, `db_object_dependencies`, `db_object_statistics`, `db_table_ddl`。
+  - `CatioJdbcPlugin.java` 新增 `getTriggers`、`getConstraints`、`getTableDdl`（Oracle/达梦/DB2/H2 适配），完成后按平台执行打包（macOS/Linux：`mvn -q -DskipTests -f src-tauri/jdbc-plugin/pom.xml package && cp src-tauri/jdbc-plugin/target/catio-jdbc-plugin.jar src-tauri/resources/catio-jdbc-plugin.jar`；Windows：`pwsh scripts/build-jdbc-plugin.ps1`）更新 `src-tauri/resources/catio-jdbc-plugin.jar` 并连同 Java 全量单测（3 个测试类）一起提交。
+  - 新增 13 个管理命令全部挂接 `WU-02` 只读门禁；Web Server 端 `db_attach_database` 严禁任意宿主文件路径（仅允许 `:memory:`，防挂载 `catio.db` 提权）。
 - **DBX Reference**：`crates/dbx-tauri-schema/src/commands.rs`、`crates/dbx-sql-schema/src/db_admin_sql.rs`、`apps/desktop/src/components/objects/`.
 - **Verification Gate**：
   - PG / MySQL / SQLite / DuckDB / SQL Server / JDBC H2 真实测试原生 DDL 输出（含 CHECK、分区、注释、storage 开关）与扩展对象/依赖/统计/Attach DB；Java 全量单测通过且 vendored JAR SHA-256 校验非空。
@@ -269,11 +266,11 @@ flowchart TD
 - **UI 融合锚点**：原型 `tsec-struct` 与 `#struct-draft-bar`：将 `StructureView.tsx` 升级为**多变更表格草稿设计器**（保留原有元数据搜索框、匹配计数、`刷新结构`、DDL 来源条与底部表注释栏；列支持双向草稿、行级调序/删列/单行撤销、索引/外键/约束/触发器/分区/表物理属性同属一草稿态，统一底部预览并执行 Alter SQL；SQLite 表按能力门控自动提示安全重建，**非 SQLite 表禁止展示 SQLite 重建按钮**）；复用并升级现有 `CreateObjectModal.tsx` 支持可视化**新建表与新建分区表**。
 - **Target Files**：
   - Create: `src-tauri/src/db/sql/table_alter.rs`, `src-tauri/src/db/sqlite_rebuild.rs`, `src/components/dbviews/structureDraft.ts`
-  - Modify: `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/dbviews/StructureView.tsx`, `src/components/modals/CreateObjectModal.tsx`, `src/i18n/{zh,en}.json`
+  - Modify: `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/dbviews/StructureView.tsx`, `src/components/dbviews/CreateObjectModal.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
   - 定义 `TableCreatePlan` 与 `TableStructureChangePlan`（`add_columns`, `modify_columns`, `drop_columns`, `reorder_columns`, `add_indexes`, `drop_indexes`, `add_fks`, `drop_fks`, `add_constraints`, `drop_constraints`, `table_options_patch`）。
-  - 新增命令：`db_preview_create_table(conn_id, schema, plan)`、`db_apply_create_table(conn_id, schema, plan)`、`db_preview_table_alter(conn_id, schema, table, plan) -> Result<AlterPreview { statements, requiresRebuild, warnings }, DbError>` 与 `db_apply_table_alter(conn_id, schema, table, plan, expected_fingerprint)`。
-  - SQLite 自动重建（`sqlite_rebuild.rs`）：检测到列类型/可空/主键/外键变更时，在单事务内生成 `PRAGMA foreign_keys=OFF → 建临时表 → INSERT SELECT → DROP → RENAME → 重建索引与触发器 → PRAGMA foreign_key_check → COMMIT`，任何一步失败完整回滚。
+  - 新增命令：`db_preview_create_table(conn_id, schema, plan)`、`db_apply_create_table(conn_id, schema, plan)`、`db_preview_table_alter(conn_id, schema, table, plan) -> Result<AlterPreview { statements, requiresRebuild, warnings }, DbError>` 与 `db_apply_table_alter(conn_id, schema, table, plan, expected_fingerprint)`（DDL 经 `fork_query_session()` 执行，严禁走仅限 DML 的 `exec_batch`）。
+  - **SQLite 安全重建（`sqlite_rebuild.rs` 协议铁律）**：在独占物理连接锁上于**事务外**执行 `PRAGMA foreign_keys=OFF`（事务内为 NO-OP）→ `BEGIN IMMEDIATE` → 建临时表 → `INSERT SELECT` → `DROP TABLE old`（禁止先 `RENAME old`）→ `RENAME tmp` → 重建索引与触发器 → **查询 `PRAGMA foreign_key_check` 并读取结果集断言 0 行**（非空即 `ROLLBACK`）→ `COMMIT` → RAII Guard 在退出（含失败/panic）时于事务外恢复 `PRAGMA foreign_keys=ON`。
 - **DBX Reference**：`crates/dbx-sql-schema/src/table_structure_sql/`、`crates/dbx-core/src/schema/table_structure_sql/sqlite_rebuild.rs`、`apps/desktop/src/components/structure/{TableStructureEditor,TablePhysicalOptionsEditor,DdlStorageToggle}.vue`。
 - **Verification Gate**：
   - Rust 纯函数单测覆盖 PG/MySQL/MSSQL/SQLite/DuckDB 新建表/分区表与多变更 Alter SQL 生成；真实 SQLite 集成测试验证「含外键+索引+触发器表修改列类型并删主键」重建后数据/索引/触发器 100% 完整；受 `WU-02` 只读门禁保护。
@@ -285,21 +282,21 @@ flowchart TD
   - Create: `src-tauri/src/db/sql/schema_diff.rs`, `src-tauri/src/db/schema_diff_runner.rs`, `src/components/workbench/SchemaDiffPane.tsx`, `src/components/workbench/SideBySideDdlDiff.tsx`, `src/state/schemaDiffConfigs.ts`
   - Modify: `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/workbench/{DbWorkbench,SchemaBrowser}.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - 新增命令：`db_prepare_schema_diff(source_conn_id, source_schema, target_conn_id, target_schema, options) -> Result<SchemaDiffSnapshot, DbError>`（`options` 含 `selected_tables`, `include_pattern`, `exclude_pattern`, `table_mappings`, `ignore_comments`, `ignore_auto_increment`, `ignore_table_case`, `ignore_column_case`, `compare_column_order`, `compare_charset`, `refresh_metadata`）、`db_build_schema_sync_plan(diff_id, selected_object_ids, enable_rollback) -> Result<SchemaSyncPlan { orderedStatements, rollbackStatements, missingRollbackObjects, impactReport, targetFingerprint }, DbError>`、`db_deploy_schema_sync(target_conn_id, plan)`。
-  - 依赖拓扑排序规则：先创建被引用父表与序列 → 再建子表与外键 → 再建索引/视图/函数/触发器；删除逆序。
+  - 新增命令：`db_prepare_schema_diff(source_conn_id, source_schema, target_conn_id, target_schema, options) -> Result<SchemaDiffSnapshot, DbError>`、`db_build_schema_sync_plan(diff_id, selected_object_ids, enable_rollback) -> Result<SchemaSyncPlan { planId, orderedStatements, rollbackStatements, missingRollbackObjects, impactReport, targetFingerprint }, DbError>`、`db_deploy_schema_sync(diff_id, plan_id, expected_target_fingerprint)`（从服务端缓存按 CSPRNG `plan_id` 读取已审阅计划并实时重算目标指纹，不信任客户端回传 SQL；DDL 经 `fork_query_session()` 执行）。
+  - 依赖拓扑排序规则：先创建被引用父表与序列 → 再建子表与外键 → 再建索引/视图/函数/触发器；删除逆序；**合法放行自引用外键（`A → A`）**，仅对互引用环（`A ↔ B`）显式报错。
   - `impactReport` 必须显式标出所有破坏性变更（`DROP TABLE`、`DROP COLUMN`、类型收窄、新增 `NOT NULL` 无默认值），取消勾选对应对象时实时更新横幅与同步脚本。
 - **DBX Reference**：`crates/dbx-sql-schema/src/schema_diff/`、`src-tauri/src/commands/schema_diff.rs`、`apps/desktop/src/components/diff/SchemaDiff*.vue`。
 - **Verification Gate**：
   - Rust 纯函数单测：拓扑排序（含循环引用报错）、重命名/异名映射、双向交换、回滚脚本与不可逆对象标注、破坏性影响检测；真实 PG↔PG、MySQL↔MySQL、SQLite↔SQLite 闭环验证「对比 → 部署 → 重比零差异」。
 
 ### `WU-12`：批量多表流式 Data Compare 升级（含忽略列与大表截断安全熔断）
-- **Depends On**：`WU-02`, `WU-09`
-- **UI 融合锚点**：原型 `docpane-compare`：升级现有 `src/components/workbench/ComparePane.tsx`（复用其既有 `truncated` 防误删基础），左侧新增多表批量列表与每表差异统计，顶部支持源/目标交换、忽略列配置、字段映射、差异类型筛选、「仅导出同步 SQL」与预览确认后再执行。
+- **Depends On**：`WU-02`, `WU-09`, `WU-13`
+- **UI 融合锚点**：原型 `docpane-compare`：升级现有 `src/components/workbench/ComparePane.tsx`（保留配置栏、`CompareKeyPicker` 与既有 `truncated` 防误删基础，**严禁将原型演示开关 `#btn-cmp-trunc` 搬入生产代码**），左侧新增多表批量列表与每表差异统计，顶部支持源/目标交换、忽略列配置、字段映射、差异类型筛选、「仅导出同步 SQL」与预览确认后再执行。
 - **Target Files**：
   - Create: `src-tauri/src/db/data_compare.rs`, `src/components/workbench/CompareFieldMappingModal.tsx`, `src/state/dataCompareConfigs.ts`
   - Modify: `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/workbench/{ComparePane.tsx,compareTables.ts,compareKeys.ts}`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - 将行对比下沉至后端 `db_data_compare_batch(req: BatchCompareRequest, operation_id)`（支持 `global_ignored_columns`, `table_ignored_columns`, `row_budget`, `enable_checksum`），按主键/唯一键游标分批读取（突破原 5,000 行前端窗口），支持按 `operation_id` 取消，并保留二进制 `binaryCells` 类型保真；新增 `db_build_data_compare_sync_sql(compare_id, selection)` 支持只导出 SQL 不执行。
+  - 将行对比下沉至后端 `db_data_compare_batch(req: BatchCompareRequest, operation_id)`（复用 `WU-13` `OperationRegistry` 与 `db_task_cancel`，CSPRNG `compare_id` 绑定 `owner_id`；`server.rs` 校验嵌套 `req.sourceConnId`/`req.targetConnId`）；新增 `db_build_data_compare_sync_sql(compare_id, selection)`（只导出 SQL）与 **`db_apply_data_compare_sync(compare_id, selection, operation_id)`**（预览后受 `WU-02` 只读门禁执行）。
   - **大表截断熔断硬不变量**：当 `source_truncated || target_truncated`（任一侧触及 `row_budget` 截断）时，后端强制置 `sync_eligible = false` 并**拒绝生成或执行任何同步删除/更新 SQL**，彻底杜绝因未读取全量行导致的误删风险。
   - 利用 `WU-09` 结构化 `indexes` 元数据精确判定非主键组合唯一键（非部分索引 + 全列 `NOT NULL`）才允许写入。
 - **DBX Reference**：`crates/dbx-core/src/data/data_compare.rs`、`apps/desktop/src/components/diff/{DataCompareDialog,FieldMappingDialog}.vue`。
@@ -311,35 +308,34 @@ flowchart TD
 - **UI 融合锚点**：TitleBar 主题按钮左侧**条件显隐**作业队列图标 + `#pop-jobs`（仅存在运行中或近期作业时显示，按 `operationId` 追踪进度、取消留痕 `已取消` 与历史记录）；DataGrid `导出 ▾` 保留原有 5 格式轻量快捷下拉并在底部增加「高级导出…」进入流式多步导出向导（`DatabaseExportDialog.tsx`）。
 - **Target Files**：
   - Create: `src-tauri/src/db/task_history.rs`, `src-tauri/src/db/streaming_export.rs`, `src/components/dbviews/DataJobsPopover.tsx`, `src/state/dataJobs.ts`
-  - Modify: `src-tauri/src/db/export.rs`, `src-tauri/src/db/xlsx_export.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/dbviews/{DatabaseExportDialog,DataGrid}.tsx`, `src/components/workbench/DbWorkbench.tsx`, `src/components/shell/Sidebar.tsx`, `src/i18n/{zh,en}.json`
+  - Modify: `src-tauri/Cargo.toml`（为 `zip` 增加公开纯 Rust 特性 `features = ["deflate"]`）, `src-tauri/src/db/export.rs`, `src-tauri/src/db/xlsx_export.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/dbviews/{DatabaseExportDialog,DataGrid}.tsx`, `src/components/workbench/DbWorkbench.tsx`, `src/components/shell/Sidebar.tsx`（`TitleBar` 位于本文件）, `src/App.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - 新增统一任务管理：`db_task_history_list`、`db_task_cancel(operation_id)`；统一事件 `db://task-progress`（载荷强绑定 `operationId`, `kind`, `phase`, `processedRows`, `totalRows`, `status`, `error`, `outputPath`）。
-  - 流式导出命令：`db_start_export(req: StreamingExportRequest, operation_id)` 支持范围（`currentPage | selectedRows | fullQuery | fullTable | multiTable`）、格式（`sql | csv | json | markdown | html | xlsx`）、`use_native_ddl`（调用 `WU-09`）、**一致性事务快照 (`consistent_snapshot: bool`)**、**按表分文件打包 ZIP (`zip_by_table`) 与按体积分片 (`split_max_mb`)**、**每表限量抽样 (`row_limit_per_table`, `sort_col`, `desc`)**、SQL 选项（`include_create_database`, `drop_table_if_exists`, `omit_database_qualifier`, `omit_auto_increment`）、Excel 工程选项（`bigint_as_text`, `header_comment_rows`, `auto_filter`）与跳过全表 COUNT 开关。
-  - Desktop 直接流式写目标文件；Web 写会话受控临时文件并通过 `GET /api/db/export-download/:token` 流式下载并在下载或超时后清理。
+  - 新增统一任务管理：`db_task_history_list`（Web 端按 `user_data_dir` 隔离）、`db_task_cancel(operation_id)`（校验 `owner_id`）；统一事件 `db://task-progress` 经 `OwnedWsEventSink`/`TauriSink` 推送（载荷强绑定 `operationId`, `kind`, `phase`, `processedRows`, `totalRows`, `status`, `error`, `downloadToken`）。
+  - 流式导出命令：`db_start_export(req: StreamingExportRequest, operation_id)`（`consistent_snapshot` 必须经 `fork_query_session()` 获取单一独占物理会话并在 Drop/Cancel 时关闭；XLSX 超 `1,048,576` 行显式报错）；Desktop 直写目标文件，Web 忽略客户端路径、写临时文件并经 `GET /api/db/export-download/:token`（Cookie + `owner_id` 双校验）流式下载后清理。
 - **DBX Reference**：`crates/dbx-core/src/persistence/task_history.rs`、`crates/dbx-core/src/data/{database_export,table_export,query_result_export,csv_export}.rs`、`apps/desktop/src/components/export/`.
 - **Verification Gate**：
-  - 100 万行 SQLite/PG 流式导出峰值内存受控且支持计数期/写入期取消；分片 ZIP / `bigint_as_text` / 一致性快照单测与真库验证通过；Web 模式流式下载字节完整；任务历史重启后持久化可读。
+  - L1 `CountingWriter` 断言流式导出边读边写且单次缓冲 `<= 4 MiB`；L3 SQLite 10 万行（Tier 2 PG `generate_series(1, 200000)`，全规模 100 万行挂 `CATIO_TEST_EXPORT_1M=1`）导出计数期/写入期取消 `< 1s` 退出且 0 临时残留；分片 ZIP / `bigint_as_text` / 一致性快照 / XLSX 超 `1,048,576` 行显式拒单测与真库验证通过；Web 模式流式下载字节完整；任务历史重启后持久化可读。
 
 ### `WU-14`：多编码 / 新建表自动推断流式导入与 SQL 文件批量执行增强
 - **Depends On**：`WU-02`, `WU-13`
 - **UI 融合锚点**：升级现有 4 步向导 `TableImportDialog.tsx`（保持 `ACTION-MAP.md` 多步安全确认：`REPLACE` 强制精准重输表名，执行后停留在回执页；新增目标模式「导入已有表 / 新建表（自动推断类型并预览 DDL）」）与 `SqlFileDialog.tsx`（入口在 SQL 工具栏 `更多 ⋯`），全路径接入 `WU-02` 只读门禁与 `WU-13` 统一任务中心。
 - **Target Files**：
-  - Modify: `src-tauri/Cargo.toml`（**新增 `encoding_rs` 依赖**）, `src-tauri/src/db/table_import.rs`, `src-tauri/src/db/write_ops.rs`, `src-tauri/src/db/sql_file.rs`, `src-tauri/src/db/sql_file_io.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src-tauri/src/server_sql_file.rs`, `src/components/dbviews/{TableImportDialog,ImportParsingOptions,SqlFileDialog}.tsx`, `src/i18n/{zh,en}.json`
+  - Modify: `src-tauri/Cargo.toml`（新增 `encoding_rs = "0.8"` 并将 `bytes = "1"` 移入 `[dependencies]`）, `src-tauri/src/db/driver.rs`（新增 `bulk_import` / `copy_in` 由 `ManagedDriver`/`GuardedDriver` 透传）, `src-tauri/src/db/table_import.rs`, `src-tauri/src/db/write_ops.rs`, `src-tauri/src/db/sql_file.rs`, `src-tauri/src/db/sql_file_io.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src-tauri/src/server_sql_file.rs`, `src/services/db.ts`, `src/components/dbviews/{TableImportDialog,ImportParsingOptions,SqlFileDialog}.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - `ImportParseOptions` 扩展：`encoding`（`utf-8 | gbk | gb18030 | utf-16le | shift_jis`）、`sheet_name: Option<String>`、`end_row: Option<usize>`、`target_mode: Existing | CreateNewTable`（扫描前 100 行推断列类型并生成可审阅 `CREATE TABLE` DDL）、`conflict_strategy: Abort | Skip | Upsert`、`continue_on_error: bool`（失败批降级逐行采集带行号与原因的失败列表上限 1,000 条并支持导出错误行）；保持 SHA-256 预览指纹强校验，PostgreSQL 优先走 `COPY` 高速通道，写入流式分批并支持 `db_task_cancel(operation_id)`。
-  - SQL 文件执行升级：`db_run_sql_files(file_paths, ...)` 多文件顺序执行、`SOURCE` / `\i` Include 展开（限相对安全目录防循环引用）、失败语句落盘独立失败日志并提供 `db_export_sql_failure_log` 导出、新增 `db_inspect_sql_file_tables` 支持从 Dump 文件勾选单表恢复。
+  - `ImportParseOptions` 扩展：`encoding`（`utf-8 | gbk | gb18030 | utf-16le | shift_jis`，正确处理多字节字符跨 64 KiB chunk 边界）、`sheet_name: Option<String>`、`end_row: Option<usize>`、`target_mode: Existing | CreateNewTable`（扫描前 100 行推断列类型并生成可审阅 `CREATE TABLE` DDL）、`conflict_strategy: Abort | Skip | Upsert`、`continue_on_error: bool`（PG 必须使用 `SAVEPOINT` + `ROLLBACK TO SAVEPOINT` 防 `25P02` 事务中止雪崩；上限 1,000 条错误行导出 CSV）；保持 SHA-256 预览指纹强校验，PostgreSQL 走 `COPY FROM STDIN`，支持 `db_task_cancel(operation_id)`。
+  - SQL 文件执行升级：`db_run_sql_files`、Desktop 端 `SOURCE` / `\i` 经 `canonicalize()` 限基准目录防 `../`/`..\`/UNC/软链逃逸与深度 >8 循环引用（**Web 端 `server_sql_file.rs` 强制 `allow_includes: false` 彻底禁用 `\i`/`SOURCE` 防跨用户读 `/tmp`**）、失败日志导出与 `db_inspect_sql_file_tables`（Web 端均走受控 `*_bytes` / `downloadToken`）。
 - **DBX Reference**：`crates/dbx-core/src/data/table_import.rs`、`crates/dbx-core/src/data/sql_file_import/{includes,failure_log,table_restore}.rs`。
 - **Verification Gate**：
   - GBK/GB18030 中文 CSV、多 Sheet Excel 起止行范围、新建表类型自动推断、Skip/Upsert、`continue_on_error` 错误行报告、PG `COPY` 高速写入、以及含 `\i` Include + 失败日志导出的 SQL 文件全量单测与真库回归通过。
 
 ### `WU-15`：多对象结构 + 数据跨库迁移与持久化作业树
-- **Depends On**：`WU-02`, `WU-09`, `WU-13`
-- **UI 融合锚点**：将现有 4 步 `DataTransferDialog.tsx` 演进为 `DbWorkbench.tsx` 内统一的 **`kind: 'transfer'` 文档标签页**（更新 `WorkbenchTab` 联合类型与 `tabIdOf`，同时保留表节点 `...` 菜单一键带入单表预选与 Schema `...` 菜单多对象迁移；原型 `docpane-transfer`：左侧可保存迁移任务树 + 右侧 3 步向导，含每表 `WHERE` 源过滤、目标表/列名大小写转换、点击 `需复核` 展开 DDL 复核、覆盖模式重输目标名确认、严格走 `WU-02` 只读门禁与 `WU-13` 统一作业中心）；SQL 控制台输出栏接入「结果集直传目标表」弹窗。
+- **Depends On**：`WU-02`, `WU-07`, `WU-09`, `WU-13`
+- **UI 融合锚点**：将现有 4 步 `DataTransferDialog.tsx` 演进为 `DbWorkbench.tsx` 内统一的 **`kind: 'transfer'` 文档标签页**（旧 `DataTransferDialog.tsx` 转为打开 `TransferPane` 的薄转发或迁完测试后移除，禁止双入口并存；保留表节点 `...` 菜单一键带入单表预选与 Schema `...` 菜单多对象迁移；原型 `docpane-transfer`：左侧可保存迁移任务树 + 右侧 3 步向导，含每表 `WHERE` 源过滤、目标表/列名大小写转换、点击 `需复核` 展开 DDL 复核、覆盖模式重输目标名确认、严格走 `WU-02` 只读门禁与 `WU-13` 统一作业中心）；SQL 控制台输出栏接入「传至目标表」弹窗 `QueryResultTransferModal`。
 - **Target Files**：
   - Create: `src-tauri/src/db/transfer_structure_plan.rs`, `src-tauri/src/db/transfer_runner.rs`, `src/components/workbench/TransferPane.tsx`, `src/components/dbviews/TransferTaskTree.tsx`, `src/components/dbviews/QueryResultTransferModal.tsx`, `src/state/transferTasks.ts`
   - Modify: `src-tauri/src/db/transfer.rs`, `src-tauri/src/db/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/server.rs`, `src/services/db.ts`, `src/components/workbench/{DbWorkbench,SchemaBrowser}.tsx`, `src/components/dbviews/{DataTransferDialog,SqlConsole}.tsx`, `src/i18n/{zh,en}.json`
 - **Rust / TS 契约**：
-  - 新增命令：`db_plan_transfer(req: MultiObjectTransferPlanRequest) -> Result<TransferPlanSummary { orderedObjects, typeMappings, ddlPreview, warnings, targetFingerprint }, DbError>`（支持 `table_filters: HashMap<String, String>` 每表 `WHERE` 过滤、`target_table_names` 逐表重命名、`target_table_name_case` / `target_column_name_case` 大小写转换）、`db_start_transfer(plan_id, operation_id)`。
+  - 新增命令：`db_plan_transfer(req: MultiObjectTransferPlanRequest) -> Result<TransferPlanSummary { planId, orderedObjects, typeMappings, ddlPreview, warnings, targetFingerprint }, DbError>`（`table_filters` 每表 `WHERE` 必须经 `pagination::read_query` 防注入校验；检测大小写转换重名碰撞；拓扑排序放行自引用外键）、`db_start_transfer(plan_id, expected_target_fingerprint, operation_id)`（CSPRNG `plan_id` 绑定 `owner_id`，服务端重算指纹）、**`db_transfer_query_result(req, operation_id)`**（SQL 输出集直传建表并写入目标库）。
   - 支持同实例高速通道（同 `conn_id` 下走服务端 `INSERT INTO target SELECT ...`）、跨引擎数据类型映射表（PG ↔ MySQL ↔ SQLite ↔ DuckDB ↔ MSSQL ↔ JDBC）、执行前服务端目标结构快照重验、按 `operation_id` 取消、以及查询结果集直接建表并写入目标库。
   - 持久化迁移任务库仅保存 `sourceProfileId`、`targetProfileId`、对象清单与映射规则（绝不存密码）。
 - **DBX Reference**：`crates/dbx-core/src/data/transfer/{structure_plan,ddl_plan,mysql_local_copy}.rs`、`crates/dbx-core/src/data/transfer_runner.rs`、`apps/desktop/src/components/transfer/`.
@@ -353,14 +349,13 @@ flowchart TD
 只有满足以下**全部**机器可检验条件，才允许声明 Phase 0–2 达标：
 
 1. **静态与单元回归**：
-   - `npx tsc --noEmit` 退出码 `0`
-   - `npm run build` 退出码 `0`
-   - `npm run test` 全量 Vitest 通过且覆盖全部 `WU-01`–`WU-15` 新增用例
+   - `npx tsc --noEmit` 与 `npm run build` 与 `npm run test` 全量通过
+   - `cargo check --manifest-path src-tauri/Cargo.toml --no-default-features --features desktop` 与 `cargo check --manifest-path src-tauri/Cargo.toml --no-default-features --features server --bin catio-server` 独立编译通过
    - `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --lib` 全量通过
-   - `src-tauri/jdbc-plugin` Maven 单元全量通过且 `src-tauri/resources/catio-jdbc-plugin.jar` 与最新 Java 源码同步
-2. **真实数据库集成矩阵**（按 `deploy/test/README.md` 环境变量门控实测）：
-   - PostgreSQL、MySQL、SQLite、DuckDB、SQL Server、JDBC/H2 六条真实路径全部通过核心闭环（SSH 隧道连库、只读阻断/限时解锁、大值分块、单元格回滚、多变更 Alter/SQLite 重建、Schema Diff 部署、批量 Data Compare、流式导出、多编码导入、多对象迁移）。
+   - `mvn -f src-tauri/jdbc-plugin/pom.xml test`（全部 3 个 Java 测试类）通过且 `src-tauri/resources/catio-jdbc-plugin.jar` 非空同步
+2. **真实数据库集成矩阵**（基于 `tests/database-lab/compose.yml` 与 `tests/database-lab/run.ps1` 及 `CATIO_TEST_JDBC=1 CATIO_JDBC_PLUGIN_JAR="$PWD/src-tauri/resources/catio-jdbc-plugin.jar"`）：
+   - PostgreSQL、MySQL、SQLite、DuckDB、SQL Server、JDBC/H2 六条真实路径全部通过核心闭环（含 `db_transport_tunnel` 与 `db_read_only_gate`）。
 3. **双端 & 三主题 & 无回归核验**：
-   - Desktop (Tauri) 与 Web Server 模式核心 RPC 与流式下载均实测通过，零跨用户越权。
-   - Dawn / Amber / Grove 三主题与 `zh`/`en` 双语无硬编码色值、无缺失 i18n key、无 `ACTION-MAP.md` 重复主入口违例。
-   - Catio 既有 SSH / SFTP / VNC / RDP / MCP / 25 内置 Skill / 扫描向导回归零破坏。
+   - Desktop (Tauri) 与 Web Server 模式核心 RPC、`OwnedWsEventSink` 与流式下载均实测通过，`alice_and_bob` 非 admin 双向跨用户隔离零越权。
+   - `node scripts/verify-db-ui.mjs --suite=all`（Dawn / Amber / Grove 三主题 × `1440×900` & `1280×800`）与 `tests/i18n.test.ts`（含 `{{var}}` 对等）全绿。
+   - Catio 既有 SSH / SFTP（`sftp_backend` / `sftp_transfer` / `server_sftp`）/ VNC / RDP / MCP / 25 内置 Skill / 扫描向导回归零破坏。
