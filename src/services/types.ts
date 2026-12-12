@@ -137,9 +137,21 @@ export interface ResultColumn {
   comment?: string
 }
 export type BinaryCell = [row: number, column: number]
+export interface LargeValueRef {
+  handleId: string
+  byteLength: number
+  mimeHint: string
+  isBinary: boolean
+}
+export interface LargeValueCell extends LargeValueRef {
+  row: number
+  column: number
+}
 export interface QueryResult {
   /** Actual storage metadata; undefined means a legacy/untyped result. */
   binaryCells?: BinaryCell[]
+  /** Externalized large values (> 64 KiB) populated at UI display RPC exits only. */
+  largeValues?: LargeValueCell[]
   columns: ResultColumn[]
   rows: unknown[][]
   rowsAffected?: number

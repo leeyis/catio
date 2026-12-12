@@ -7,8 +7,8 @@ import type { StructureSection } from '../dbviews/StructureView'
 import { DataGrid, StructureView, RedisKeyspaceView } from '../dbviews'
 import { useData } from '../../state/DataContext'
 import { tablePreview, tableStructure, dbErrMsg, type DbCapabilities } from '../../services/db'
-import { removeBinaryColumn } from '../dbviews/binaryValue'
-import type { Connection, ResultColumn, BinaryCell } from '../../services/types'
+import { removeBinaryColumn, removeLargeValueColumn } from '../dbviews/binaryValue'
+import type { Connection, ResultColumn, BinaryCell, LargeValueCell } from '../../services/types'
 
 /** Initial page size for the live table preview (matches DataGrid's default). */
 const PREVIEW_PAGE = 100
@@ -34,7 +34,7 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
   const [structureSection, setStructureSection] = useState<StructureSection>('columns')
 
   // ---- Live table-data fetch(平移自 DbWorkbench,语义不变)----
-  const [live, setLive] = useState<{ columns: ResultColumn[]; rows: unknown[][]; binaryCells?: BinaryCell[]; truncated?: boolean } | null>(null)
+  const [live, setLive] = useState<{ columns: ResultColumn[]; rows: unknown[][]; binaryCells?: BinaryCell[]; largeValues?: LargeValueCell[]; truncated?: boolean } | null>(null)
   const [liveErr, setLiveErr] = useState<string | null>(null)
   const [rowKeys, setRowKeys] = useState<string[] | null>(null)
   // True while (re)fetching a table's preview — drives the result-area loading
@@ -76,7 +76,13 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
           const pk = pkNames.has(c.name) || undefined
           return (comment !== undefined || pk) ? { ...c, ...(pk ? { pk: true } : {}), ...(comment !== undefined ? { comment } : {}) } : c
         })
-        setLive({ columns, rows: rws, binaryCells: removeBinaryColumn(res.binaryCells, ctidIdx), truncated: res.truncated })
+        setLive({
+          columns,
+          rows: rws,
+          binaryCells: removeBinaryColumn(res.binaryCells, ctidIdx),
+          largeValues: removeLargeValueColumn(res.largeValues, ctidIdx),
+          truncated: res.truncated,
+        })
         setRowKeys(keys)
       })
       .catch(e => { if (!cancelled) { setLiveErr(dbErrMsg(e)); setRowKeys(null) } })
@@ -141,6 +147,7 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
               columns={(live?.columns ?? [])}
               rows={(live?.rows ?? [])}
               binaryCells={live?.binaryCells}
+              largeValues={live?.largeValues}
               statusTones={D.statusTones} density={density} key={`${connId}.${schema ?? ''}.${table}`}
               writable={caps.writable && sqlDml} transactions={caps.transactions} connId={connId} table={table} schema={schema} engine={conn.engine}
               rowKeys={rowKeys ?? undefined} keyColumn={rowKeys ? 'ctid' : undefined}

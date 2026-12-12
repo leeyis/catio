@@ -369,6 +369,12 @@ function createRpcHandler() {
             { name: 'customer_id', typeName: 'bigint', nullable: false, default: null, key: 'FK', comment: 'Customer FK' },
             { name: 'status', typeName: 'text', nullable: false, default: "'paid'", key: '', comment: 'Order status' },
             { name: 'amount', typeName: 'numeric(12,2)', nullable: false, default: '0', key: '', comment: 'USD amount' },
+            { name: 'receipt_blob', typeName: 'bytea', nullable: true, default: null, key: '', comment: 'Binary receipt' },
+            { name: 'payload_note', typeName: 'text', nullable: true, default: null, key: '', comment: 'Audit payload' },
+            { name: 'region', typeName: 'text', nullable: false, default: "'us-east'", key: '', comment: 'Region' },
+            { name: 'currency', typeName: 'text', nullable: false, default: "'USD'", key: '', comment: 'Currency' },
+            { name: 'channel', typeName: 'text', nullable: false, default: "'web'", key: '', comment: 'Channel' },
+            { name: 'created_at', typeName: 'timestamptz', nullable: false, default: 'now()', key: '', comment: 'Created at' },
           ],
           indexes: [{ name: 'orders_pkey', columns: 'id', unique: true, method: 'btree' }],
           fks: [{ column: 'customer_id', references: 'public.customers.id', onDelete: 'RESTRICT', onUpdate: 'NO ACTION', constraintName: 'fk_orders_customer' }],
@@ -377,21 +383,90 @@ function createRpcHandler() {
       case 'db_table_preview':
       case 'db_table_query':
       case 'db_query':
-      case 'db_query_page':
+      case 'db_query_page': {
+        const statuses = ['paid', 'pending', 'shipped', 'refunded']
+        const regions = ['us-east-1', 'eu-west-1', 'ap-east-1', 'us-west-2']
+        const channels = ['web', 'ios', 'api', 'pos']
+        const rows = Array.from({ length: 100 }, (_, i) => [
+          1001 + i,
+          42 + (i % 19),
+          statuses[i % statuses.length],
+          Number((84 + i * 13.75).toFixed(2)),
+          i % 3 === 0 ? '0x89504e470d0a1a0a0000000d49484452' : '0xdeadbeef',
+          i % 3 === 1 ? '{"event":"order_settled","items":128}…' : `Order #${1001 + i} settled`,
+          regions[i % regions.length],
+          'USD',
+          channels[i % channels.length],
+          `2026-12-${String((i % 28) + 1).padStart(2, '0')} 10:${String(i % 60).padStart(2, '0')}:00`,
+        ])
+        const binaryCells = rows.map((_, i) => [i, 4])
+        const largeValues = [
+          { row: 0, column: 4, handleId: 'lv-mock-bytea-0', byteLength: 43827, mimeHint: 'image/png', isBinary: true },
+          { row: 1, column: 5, handleId: 'lv-mock-text-1', byteLength: 131072, mimeHint: 'application/json', isBinary: false },
+          { row: 3, column: 4, handleId: 'lv-mock-bytea-3', byteLength: 2097152, mimeHint: 'application/octet-stream', isBinary: true },
+        ]
         return {
           columns: [
             { name: 'id', type: 'bigint', pk: true },
             { name: 'customer_id', type: 'bigint', fk: true },
             { name: 'status', type: 'text' },
             { name: 'amount', type: 'numeric(12,2)' },
+            { name: 'receipt_blob', type: 'bytea' },
+            { name: 'payload_note', type: 'text' },
+            { name: 'region', type: 'text' },
+            { name: 'currency', type: 'text' },
+            { name: 'channel', type: 'text' },
+            { name: 'created_at', type: 'timestamptz' },
           ],
-          rows: [
-            [1001, 42, 'paid', 199.5],
-            [1002, 43, 'pending', 84.0],
-            [1003, 44, 'shipped', 420.25],
-          ],
-          truncated: false,
+          rows,
+          binaryCells,
+          largeValues,
+          truncated: true,
         }
+      }
+      case 'db_read_large_value_chunk': {
+        const isText = String(args.handleId || '').includes('text')
+        const offset = Number(args.offset || 0)
+        if (isText) {
+          const sample = JSON.stringify({ event: 'order_settled', offset, chunk: 'streamed-json-segment' })
+          return {
+            handleId: args.handleId,
+            offset,
+            length: sample.length,
+            totalBytes: 131072,
+            isBinary: false,
+            mimeHint: 'application/json',
+            hasMore: offset + sample.length < 131072,
+            dataBase64: Buffer.from(sample, 'utf8').toString('base64'),
+            text: sample,
+          }
+        }
+        const rawBytes = Buffer.from([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+          0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+          0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe,
+          0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        ])
+        return {
+          handleId: args.handleId,
+          offset,
+          length: rawBytes.length,
+          totalBytes: 43827,
+          isBinary: true,
+          mimeHint: 'image/png',
+          hasMore: offset + rawBytes.length < 43827,
+          dataBase64: rawBytes.toString('base64'),
+        }
+      }
+      case 'db_download_large_value':
+        return {
+          byteLength: 43827,
+          mimeHint: 'image/png',
+          downloadToken: 'mock-dl-token-128bit',
+          downloadUrl: '/api/db/large-value/mock-dl-token-128bit',
+        }
+      case 'db_release_large_value':
+        return null
       case 'db_column_catalog':
         return {
           tables: [
@@ -435,6 +510,11 @@ async function setupContext(browser, mode, viewport, theme) {
 
   // Avoid flaky browser speculative /favicon.ico 404 against vite preview (real assets still 404)
   await page.route('**/favicon.ico', route => route.fulfill({ status: 204, body: '' }))
+  await page.route('**/api/db/large-value/*', route => route.fulfill({
+    status: 200,
+    contentType: 'application/octet-stream',
+    body: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+  }))
 
   if (mode === 'server') {
     await page.addInitScript((initialTheme) => {
@@ -804,7 +884,7 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
     agg.wcagFailures += modalCheck.metrics.wcagFailures
 
     // Capture Create-DB basic view BEFORE switching sub-tabs so screenshot shows pristine initial state
-    if (screenshotsDir && viewport.width === 1440) {
+    if (screenshotsDir && viewport.width === 1440 && (suite === 'base' || suite === 'wave0-conn' || suite === 'wave0' || suite === 'all')) {
       fs.mkdirSync(screenshotsDir, { recursive: true })
       const prefix = suite === 'wave0-conn' ? 'wu01' : 'wu03'
       await page.screenshot({ path: path.join(screenshotsDir, `${prefix}-${mode}-${theme}-modal-new-db.png`), animations: 'disabled' })
@@ -1103,6 +1183,7 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
     await page.waitForSelector('[data-testid="wbtab-table:public.orders"]', { timeout: 5000 })
 
     // Verify DataGrid view (<select> page size, icons, zero stripes, no overflow)
+    await page.waitForSelector('[data-testid="grid-row"]', { timeout: 5000 })
     const gridCheck = await evaluateUiInvariants(page, {
       theme,
       expectModal: false,
@@ -1117,7 +1198,133 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
     agg.leftStripes += gridCheck.metrics.leftStripes
     agg.wcagFailures += gridCheck.metrics.wcagFailures
 
-    if (screenshotsDir && viewport.width === 1440 && !runWave0Conn && !runWave0Ro) {
+    const runWave1Grid = suite === 'wave1-grid' || suite === 'wave1' || suite === 'all'
+    if (runWave1Grid) {
+      await page.waitForSelector('[data-testid="large-value-pill"]', { timeout: 5000 })
+      const wave1GridCheck = await page.evaluate(() => {
+        const errs = []
+        const rows = [...document.querySelectorAll('[data-testid="grid-row"]')]
+        if (rows.length === 0) {
+          errs.push('matched 0 [data-testid="grid-row"] elements')
+        } else if (rows.length >= 120) {
+          errs.push(`mounted ${rows.length} grid rows, expected < 120 via virtualization`)
+        }
+        // Monochrome restraint: zero colored status dots inside DataGrid rows
+        const statusDots = document.querySelectorAll('[data-testid="grid-row"] .dot')
+        if (statusDots.length > 0) {
+          errs.push(`found ${statusDots.length} forbidden colored status .dot elements inside DataGrid`)
+        }
+        // Zero left vertical stripes on grid cells
+        const cells = [...document.querySelectorAll('[data-testid="grid-row"] > *')]
+        for (const c of cells) {
+          const st = getComputedStyle(c)
+          if (parseFloat(st.borderLeftWidth) >= 2) {
+            errs.push(`grid cell has forbidden vertical left border (${st.borderLeftWidth})`)
+          }
+        }
+        // Verify BYTEA capsule presence & zero clipping inside its fixed column track
+        const byteaPills = [...document.querySelectorAll('[data-testid="large-value-pill"][data-large-kind="binary"]')]
+        if (byteaPills.length === 0) {
+          errs.push('matched 0 BYTEA large-value pills')
+        }
+        for (const pill of [...document.querySelectorAll('[data-testid="large-value-pill"]')]) {
+          const text = (pill.textContent || '').trim()
+          if (pill.scrollWidth > pill.clientWidth + 1) {
+            errs.push(`large-value pill "${text}" text clipped (scrollWidth=${pill.scrollWidth} > clientWidth=${pill.clientWidth})`)
+          }
+          const cell = pill.parentElement
+          if (cell) {
+            const pRect = pill.getBoundingClientRect()
+            const cRect = cell.getBoundingClientRect()
+            if (pRect.width <= 0 || pRect.left < cRect.left - 1 || pRect.right > cRect.right + 1 || pRect.top < cRect.top - 1 || pRect.bottom > cRect.bottom + 1) {
+              errs.push(`large-value pill "${text}" clipped against cell bounds (pill=${Math.round(pRect.left)}..${Math.round(pRect.right)} vs cell=${Math.round(cRect.left)}..${Math.round(cRect.right)})`)
+            }
+          }
+        }
+        return errs
+      })
+      allFailures.push(...wave1GridCheck.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:pills] ${f}`))
+
+      // Programmatic vertical + horizontal scroll: verify header & row first-column alignment <= 1px
+      const scrollAlign = await page.evaluate(async () => {
+        const scroller = document.querySelector('[data-testid="grid-scroll-container"]')
+        if (!scroller) return ['missing [data-testid="grid-scroll-container"]']
+        scroller.scrollTop = 720
+        scroller.scrollLeft = 220
+        scroller.dispatchEvent(new Event('scroll'))
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+
+        const errs = []
+        const mountedRows = [...document.querySelectorAll('[data-testid="grid-row"]')]
+        if (mountedRows.length === 0 || mountedRows.length >= 120) {
+          errs.push(`after scroll mounted ${mountedRows.length} rows (expected > 0 && < 120)`)
+        }
+        const firstRow = mountedRows[0]
+        if (!firstRow) return errs
+        const firstIdx = Number(firstRow.getAttribute('data-row-index') || '0')
+        if (firstIdx <= 0) {
+          errs.push(`vertical virtualizer did not advance row index after scrollTop=720 (firstIdx=${firstIdx})`)
+        }
+
+        const headerRownum = document.querySelector('[data-testid="grid-header-rownum"]')
+        const rowRownum = firstRow.querySelector('[data-row-select]')
+        if (headerRownum && rowRownum) {
+          const delta = Math.abs(headerRownum.getBoundingClientRect().left - rowRownum.getBoundingClientRect().left)
+          if (delta > 1) {
+            errs.push(`sticky # column header/row drift=${delta.toFixed(2)}px (> 1px)`)
+          }
+        } else {
+          errs.push('missing header or row sticky # cell')
+        }
+
+        const firstHeaderCol = document.querySelector('[data-grid-header] [data-col-index]')
+        if (!firstHeaderCol) {
+          errs.push('missing [data-grid-header] [data-col-index]')
+        } else {
+          const colIdx = firstHeaderCol.getAttribute('data-col-index')
+          const matchingRowCol = firstRow.querySelector(`[data-col-index="${colIdx}"]`)
+          if (!matchingRowCol) {
+            errs.push(`row missing matching data-col-index="${colIdx}"`)
+          } else {
+            const delta = Math.abs(firstHeaderCol.getBoundingClientRect().left - matchingRowCol.getBoundingClientRect().left)
+            if (delta > 1) {
+              errs.push(`first data column (col=${colIdx}) header/row left drift=${delta.toFixed(2)}px (> 1px)`)
+            }
+          }
+        }
+
+        // Scroll back to origin for visual inspection & drawer test
+        scroller.scrollTop = 0
+        scroller.scrollLeft = 0
+        scroller.dispatchEvent(new Event('scroll'))
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+        return errs
+      })
+      allFailures.push(...scrollAlign.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:scroll] ${f}`))
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu04-${mode}-${theme}-grid.png`), animations: 'disabled' })
+      }
+
+      // Click BYTEA capsule -> verify chunked large-value inspector opens & loads streamed chunk bytes
+      await page.locator('[data-testid="large-value-pill"][data-large-kind="binary"]').first().click()
+      await page.locator('[data-testid="large-value-load-more"]').waitFor({ state: 'visible', timeout: 5000 })
+      const inspectorText = (await page.locator('[data-testid="db-value-content"]').textContent()) || ''
+      if (!/00000000\s+89 50 4e 47/i.test(inspectorText)) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-grid:inspector] expected streamed 8-byte hex dump in inspector, got: "${inspectorText.slice(0, 80)}"`)
+      }
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        await page.screenshot({ path: path.join(screenshotsDir, `wu04-${mode}-${theme}-inspector.png`), animations: 'disabled' })
+      }
+
+      // Close large-value inspector
+      await page.locator('aside[role="complementary"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="db-value-content"]', { state: 'hidden', timeout: 5000 })
+    }
+
+    if (screenshotsDir && viewport.width === 1440 && !runWave0Conn && !runWave0Ro && !runWave1Grid) {
       await page.screenshot({ path: path.join(screenshotsDir, `wu03-${mode}-${theme}-grid.png`) })
     }
 

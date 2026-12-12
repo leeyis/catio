@@ -13,6 +13,9 @@ const tablePreview = vi.fn()
 const tableQuery = vi.fn()
 const exportFile = vi.fn()
 const exportXlsx = vi.fn()
+const readLargeValueChunk = vi.fn()
+const downloadLargeValue = vi.fn()
+const releaseLargeValue = vi.fn()
 vi.mock('../../services/db', () => ({
   previewDml: (...a: unknown[]) => previewDml(...a),
   applyEdits: (...a: unknown[]) => applyEdits(...a),
@@ -21,6 +24,9 @@ vi.mock('../../services/db', () => ({
   tableQuery: (...a: unknown[]) => tableQuery(...a),
   exportFile: (...a: unknown[]) => exportFile(...a),
   exportXlsx: (...a: unknown[]) => exportXlsx(...a),
+  readLargeValueChunk: (...a: unknown[]) => readLargeValueChunk(...a),
+  downloadLargeValue: (...a: unknown[]) => downloadLargeValue(...a),
+  releaseLargeValue: (...a: unknown[]) => releaseLargeValue(...a),
   dbErrMsg: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }))
 
@@ -767,6 +773,66 @@ describe('DataGrid generic rows', () => {
       fireEvent.keyDown(where, { key: 'Enter' })
       await waitFor(() => expect(tablePreview).toHaveBeenCalled())
       expect(tableQuery).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('virtual scrolling (.gridrow) and monochrome restraint (WU-04)', () => {
+    it('virtualizes 10,000 rows with clientHeight=600 keeping mounted [data-testid="grid-row"] > 0 && < 120 and slides on scrollTop', () => {
+      const cols: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'label', type: 'text' },
+      ]
+      const bigRows: unknown[][] = Array.from({ length: 10_000 }, (_, i) => [i + 1, `item-${i + 1}`])
+      const { container } = wrap(<DataGrid columns={cols} rows={bigRows} density="comfortable" />)
+
+      const scrollEl = container.querySelector('[data-testid="grid-scroll-container"]') as HTMLElement
+      expect(scrollEl).toBeTruthy()
+      Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 600 })
+      Object.defineProperty(scrollEl, 'clientWidth', { configurable: true, value: 900 })
+      scrollEl.scrollTop = 0
+      fireEvent.scroll(scrollEl)
+
+      const initialRows = container.querySelectorAll('[data-testid="grid-row"]')
+      expect(initialRows.length).toBeGreaterThan(0)
+      expect(initialRows.length).toBeLessThan(120)
+      expect(initialRows[0].classList.contains('gridrow')).toBe(true)
+      expect(initialRows[0].getAttribute('data-row-index')).toBe('0')
+
+      // Scroll deep into the 10,000-row table (row ~5000: 5000 * 36px = 180000px)
+      scrollEl.scrollTop = 5_000 * 36
+      fireEvent.scroll(scrollEl)
+
+      const scrolledRows = container.querySelectorAll('[data-testid="grid-row"]')
+      expect(scrolledRows.length).toBeGreaterThan(0)
+      expect(scrolledRows.length).toBeLessThan(120)
+      const firstMountedIdx = Number(scrolledRows[0].getAttribute('data-row-index'))
+      const lastMountedIdx = Number(scrolledRows[scrolledRows.length - 1].getAttribute('data-row-index'))
+      expect(firstMountedIdx).toBeGreaterThan(4_900)
+      expect(firstMountedIdx).toBeLessThanOrEqual(5_000)
+      expect(lastMountedIdx).toBeGreaterThanOrEqual(5_010)
+      expect(screen.getByText('item-5001')).toBeInTheDocument()
+      expect(screen.queryByText('item-1')).toBeNull()
+    })
+
+    it('renders monochrome cells without colored status dots or blue customer_id (§1.1 #3)', () => {
+      const cols: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'customer_id', type: 'int', fk: true },
+        { name: 'status', type: 'text' },
+      ]
+      const { container } = wrap(
+        <DataGrid
+          columns={cols}
+          rows={[[101, 42, 'paid']]}
+          statusTones={{ paid: '#22c55e' }}
+          density="comfortable"
+        />,
+      )
+      const row = container.querySelector('[data-testid="grid-row"]') as HTMLElement
+      expect(row).toBeTruthy()
+      expect(row.querySelector('.dot')).toBeNull()
+      const customerSpan = within(row).getByText('42')
+      expect(customerSpan.style.color).not.toContain('signal-blue')
     })
   })
 })

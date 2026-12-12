@@ -1,13 +1,14 @@
 /* ported from ref-ui/_extract/blob6.txt — verbatim per plan T1-T7; E3 adds edit→preview→apply + pagination */
-import { useState, useMemo, useEffect, useRef } from 'react'
+import { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
 import { Btn, IconBtn } from '../atoms'
-import { previewDml, applyEdits, queryPage, tablePreview, tableQuery, exportFile, exportXlsx, exportXlsxBytes, dbErrMsg, type EditRequest } from '../../services/db'
+import { previewDml, applyEdits, queryPage, tablePreview, tableQuery, exportFile, exportXlsx, exportXlsxBytes, releaseLargeValue, dbErrMsg, type EditRequest } from '../../services/db'
 import { useWriteGuard } from './WriteUnlockModal'
 import { isServer } from '../../services/transport'
-import { validBinaryHex, removeBinaryColumn } from './binaryValue'
-import type { ResultColumn, BinaryCell } from '../../services/types'
+import { validBinaryHex, removeBinaryColumn, removeLargeValueColumn, formatByteSize } from './binaryValue'
+import type { ResultColumn, BinaryCell, LargeValueCell, LargeValueRef } from '../../services/types'
+import { computeVerticalWindow, computeHorizontalWindow } from './gridVirtualizer'
 import { reduceCellSelection, reduceRowSelection, isCellInRange, normalizeRange, cellsInRange, type GridSelection } from './gridSelection'
 import { filterRows, filterModeNeedsValue, type FilterRule, type FilterMode } from './gridFilter'
 import { buildInsertSql, buildUpdateSql, copyDialectFor } from './copySql'
@@ -27,6 +28,7 @@ export interface DataGridProps {
   columns: ResultColumn[]
   rows: unknown[][]
   binaryCells?: BinaryCell[]
+  largeValues?: LargeValueCell[]
   statusTones?: Record<string, string>
   density?: 'comfortable' | 'compact'
   /** Read-only engines (per capabilities.writable) disable cell editing + Save. Defaults true so mock/demo stays editable. */
@@ -77,8 +79,8 @@ export interface DataGridProps {
   loadError?: string
 }
 
-const thStyle: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, padding: '0 10px', height: 34, cursor: 'pointer', borderRight: '1px solid var(--border-hairline)', userSelect: 'none' }
-const tdStyle: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, padding: '0 10px', borderRight: '1px solid var(--border-hairline)', overflow: 'hidden', whiteSpace: 'nowrap' }
+const thStyle: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, padding: '0 10px', height: 34, cursor: 'pointer', borderRight: '1px solid var(--border-hairline)', userSelect: 'none', minWidth: 0, boxSizing: 'border-box', overflow: 'hidden' }
+const tdStyle: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, padding: '0 10px', borderRight: '1px solid var(--border-hairline)', overflow: 'hidden', whiteSpace: 'nowrap', minWidth: 0, boxSizing: 'border-box' }
 
 /** Render a cell value as display text. Nested documents/arrays (MongoDB
  *  sub-docs, Postgres JSON columns) are JSON-encoded instead of becoming the
@@ -107,7 +109,7 @@ function colIcon(col: ResultColumn): string {
   return 'type'
 }
 
-export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones = {}, density = 'comfortable', writable = true, transactions, connId, table = connId ? '' : 'orders', schema, engine, sql, defaultNamespace, querySessionId, livePreview, loadColumnMetadata, onRefresh, truncated, loadError, resultLabel, rowKeys, keyColumn }: DataGridProps) {
+export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues, density = 'comfortable', writable = true, transactions, connId, table = connId ? '' : 'orders', schema, engine, sql, defaultNamespace, querySessionId, livePreview, loadColumnMetadata, onRefresh, truncated, loadError, resultLabel, rowKeys, keyColumn }: DataGridProps) {
   const { t } = useTranslation()
   const writeGuard = useWriteGuard()
   const [serverColumns, setServerColumns] = useState<ResultColumn[] | null>(null)
@@ -139,9 +141,14 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
   const [importOpen, setImportOpen] = useState(false)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(100)
+  const [scrollMode, setScrollMode] = useState<'paged' | 'infinite'>(() => (rows.length > 100 ? 'infinite' : 'paged'))
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [viewport, setViewport] = useState({ height: 0, width: 0 })
+  const [scrollPos, setScrollPos] = useState({ top: 0, left: 0 })
   // server-side page rows (when connId set); null → use client-side slice of `rows`
   const [serverRows, setServerRows] = useState<unknown[][] | null>(null)
   const [serverBinaryCells, setServerBinaryCells] = useState<BinaryCell[] | undefined>(undefined)
+  const [serverLargeValues, setServerLargeValues] = useState<LargeValueCell[] | undefined>(undefined)
   const [serverTruncated, setServerTruncated] = useState(false)
   // server-side per-row keys for the ctid path (aligned to serverRows), when the
   // grid paginates a PK-less Postgres table itself. Null → use the prop `rowKeys`.
@@ -154,17 +161,37 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
   const activeEditorKind = useRef<'date' | 'datetime' | 'time' | 'text'>('text')
   useEffect(() => {
     pageRequest.current++
-    setKeyMetadataUnavailable(false); setServerColumns(null); setServerRows(null); setServerBinaryCells(undefined); setServerRowKeys(null); setPage(1); setRefreshing(false)
+    setKeyMetadataUnavailable(false); setServerColumns(null); setServerRows(null); setServerBinaryCells(undefined); setServerLargeValues(undefined); setServerRowKeys(null); setPage(1); setRefreshing(false)
     setEdits({}); setNewRows([]); setDeleted(new Set()); setEditing(null); setPreview(null)
     setPageError(null)
+    setScrollPos({ top: 0, left: 0 })
+    if (scrollRef.current) { scrollRef.current.scrollTop = 0; scrollRef.current.scrollLeft = 0 }
     return () => { pageRequest.current++ }
   }, [connId, schema, table, sql, defaultNamespace, querySessionId])
   useEffect(() => {
     // A new parent result supersedes a page fetched from the old result.
     pageRequest.current++
-    setServerColumns(null); setServerRows(null); setServerBinaryCells(undefined); setServerRowKeys(null)
+    setServerColumns(null); setServerRows(null); setServerBinaryCells(undefined); setServerLargeValues(undefined); setServerRowKeys(null)
     setKeyMetadataUnavailable(false); setRefreshing(false); setPage(1)
+    if (rows.length > 100) setScrollMode('infinite')
   }, [inputColumns, rows])
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const sync = () => {
+      setViewport(prev =>
+        prev.height === el.clientHeight && prev.width === el.clientWidth
+          ? prev
+          : { height: el.clientHeight, width: el.clientWidth },
+      )
+    }
+    sync()
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(sync)
+      ro.observe(el)
+      return () => ro.disconnect()
+    }
+  }, [])
   const [filterOpen, setFilterOpen] = useState(false)
   const [filterText, setFilterText] = useState('')
   // 列级结构化筛选规则(8 种操作符 + AND/OR)。叠加在全局文本搜索之上,二者同时生效。
@@ -204,10 +231,11 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
   const rowH = density === 'compact' ? 30 : 36
   const PAGE = pageSize
 
-  // 单列的启发式初始宽度（沿用原 gridTemplate 的写死宽度）。
-  function heuristicWidth(name: string): number {
+  // 单列的启发式初始宽度（固定列 track 防止大值胶囊撑破或裁切）。
+  function heuristicWidth(name: string, type?: string): number {
     if (name === 'channel' || name === 'currency') return 92
     if (name === 'created_at' || name === 'updated_at' || name === 'customer_id') return 150
+    if (/bytea|blob|binary|varbin|^image$/i.test(type ?? '')) return 180
     return 160
   }
 
@@ -217,7 +245,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
       let changed = false
       const next = { ...prev }
       for (const c of columns) {
-        if (next[c.name] === undefined) { next[c.name] = heuristicWidth(c.name); changed = true }
+        if (next[c.name] === undefined) { next[c.name] = heuristicWidth(c.name, c.type); changed = true }
       }
       return changed ? next : prev
     })
@@ -252,6 +280,44 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
   // base rows: server page (if fetched) else the full client-side set
   const baseRows = serverRows ?? rows
   const activeBinaryCells = serverRows === null ? binaryCells : serverBinaryCells
+  const activeLargeValues = serverRows === null ? largeValues : serverLargeValues
+  const largeValueMap = useMemo(() => {
+    const map = new Map<string, LargeValueRef>()
+    for (const lv of activeLargeValues ?? []) {
+      map.set(`${lv.row}:${lv.column}`, {
+        handleId: lv.handleId,
+        byteLength: lv.byteLength,
+        mimeHint: lv.mimeHint,
+        isBinary: lv.isBinary,
+      })
+    }
+    return map
+  }, [activeLargeValues])
+
+  // Deterministic large-value handle cleanup on page switch, refresh, result replacement, or unmount.
+  const trackedHandlesRef = useRef<{ connId?: string; ids: Set<string> }>({ connId, ids: new Set() })
+  useEffect(() => {
+    const nextIds = new Set((activeLargeValues ?? []).map(lv => lv.handleId))
+    const prev = trackedHandlesRef.current
+    if (prev.connId) {
+      for (const id of prev.ids) {
+        if (prev.connId !== connId || !nextIds.has(id)) {
+          void Promise.resolve(releaseLargeValue(prev.connId, id)).catch(() => {})
+        }
+      }
+    }
+    trackedHandlesRef.current = { connId, ids: nextIds }
+  }, [connId, activeLargeValues])
+  useEffect(() => () => {
+    const current = trackedHandlesRef.current
+    if (current.connId) {
+      for (const id of current.ids) {
+        void Promise.resolve(releaseLargeValue(current.connId, id)).catch(() => {})
+      }
+    }
+    trackedHandlesRef.current = { connId: undefined, ids: new Set() }
+  }, [])
+
   const binaryMetadataKnown = activeBinaryCells !== undefined
   const binaryIndexes = useMemo(()=>new Set((activeBinaryCells ?? []).map(([r,c])=>`${r}:${c}`)),[activeBinaryCells])
   function isBinaryCell(row: number, column: number): boolean {
@@ -317,7 +383,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
     [filterRules],
   )
   const filterActive = filterOpen && (filterText.trim().length > 0 || hasActiveRules)
-  const pageRows = (serverRows || filterActive) ? sorted : sorted.slice((page - 1) * PAGE, page * PAGE)
+  const pageRows = (serverRows || filterActive || scrollMode === 'infinite') ? sorted : sorted.slice((page - 1) * PAGE, page * PAGE)
   const pages = serverRows ? page + (serverTruncated ? 1 : 0) : Math.max(1, Math.ceil(filtered.length / PAGE) + (truncated && connId && (livePreview || sql) ? 1 : 0))
   const showTruncated = serverRows ? serverTruncated : !!truncated
 
@@ -363,9 +429,9 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
   // too, or the values shift one column left of their headers. Detect it from the
   // fetched columns rather than from `keyColumn` (which is only set for PK-less
   // tables); capture its values as the per-row keys for ctid-based editing.
-  function applyServerPage(res: { columns?: ResultColumn[]; rows: unknown[][]; binaryCells?: BinaryCell[]; truncated?: boolean }, metadata?: ResultColumn[]) {
+  function applyServerPage(res: { columns?: ResultColumn[]; rows: unknown[][]; binaryCells?: BinaryCell[]; largeValues?: LargeValueCell[]; truncated?: boolean }, metadata?: ResultColumn[], append = false) {
     const hasCtid = res.columns?.[0]?.name === '__ctid' && !(metadata ?? inputColumns).some(c => c.name === '__ctid')
-    if (res.columns) {
+    if (res.columns && !append) {
       const resultColumns = hasCtid ? res.columns.slice(1) : res.columns
       const annotations = metadata ?? inputColumns
       const nextColumns = resultColumns.map(c => {
@@ -381,15 +447,66 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
       setSortCol(previous => previous && names.has(previous) ? previous : null)
       setCellViewer(null); setCtxMenu(null); setBulkOpen(false)
     }
-    if (hasCtid) {
-      setServerRowKeys(res.rows.map(r => String(r[0])))
-      setServerRows(res.rows.map(r => r.slice(1)))
+    const strippedRows = hasCtid ? res.rows.map(r => r.slice(1)) : res.rows
+    const strippedBinary = removeBinaryColumn(res.binaryCells, hasCtid ? 0 : -1)
+    const strippedLarge = removeLargeValueColumn(res.largeValues, hasCtid ? 0 : -1)
+    if (append) {
+      const baseLen = baseRows.length
+      if (hasCtid) {
+        const nextKeys = res.rows.map(r => String(r[0]))
+        setServerRowKeys(prev => [...(prev ?? rowKeys ?? []), ...nextKeys])
+      }
+      setServerRows(prev => [...(prev ?? rows), ...strippedRows])
+      setServerBinaryCells(prev => {
+        const existing = prev ?? binaryCells ?? []
+        const shifted: BinaryCell[] = (strippedBinary ?? []).map(([r, c]) => [baseLen + r, c])
+        return existing.length || shifted.length ? [...existing, ...shifted] : undefined
+      })
+      setServerLargeValues(prev => {
+        const existing = prev ?? largeValues ?? []
+        const shifted: LargeValueCell[] = (strippedLarge ?? []).map(lv => ({ ...lv, row: baseLen + lv.row }))
+        return existing.length || shifted.length ? [...existing, ...shifted] : undefined
+      })
     } else {
-      setServerRowKeys(null)
-      setServerRows(res.rows)
+      if (hasCtid) {
+        setServerRowKeys(res.rows.map(r => String(r[0])))
+        setServerRows(strippedRows)
+      } else {
+        setServerRowKeys(null)
+        setServerRows(strippedRows)
+      }
+      setServerBinaryCells(strippedBinary)
+      setServerLargeValues(strippedLarge)
     }
-    setServerBinaryCells(removeBinaryColumn(res.binaryCells, hasCtid ? 0 : -1))
     setServerTruncated(!!res.truncated)
+  }
+
+  async function appendInfiniteBatch() {
+    if (!fetchPage || refreshing || !showTruncated || pendingTotal > 0 || editing || applying) return
+    const request = ++pageRequest.current
+    setRefreshing(true); setPageError(null)
+    try {
+      const offset = baseRows.length
+      const res = await fetchPage(PAGE, offset)
+      if (request !== pageRequest.current) return
+      applyServerPage(res, undefined, true)
+    } catch (e) {
+      if (request === pageRequest.current) setPageError(dbErrMsg(e))
+    } finally {
+      if (request === pageRequest.current) setRefreshing(false)
+    }
+  }
+
+  function handleGridScroll(e: React.UIEvent<HTMLDivElement>) {
+    const el = e.currentTarget
+    const nextH = el.clientHeight
+    const nextW = el.clientWidth
+    setViewport(prev => (prev.height === nextH && prev.width === nextW ? prev : { height: nextH, width: nextW }))
+    setScrollPos(prev => (prev.top === el.scrollTop && prev.left === el.scrollLeft ? prev : { top: el.scrollTop, left: el.scrollLeft }))
+    if (scrollMode === 'infinite' && fetchPage && showTruncated && !refreshing && el.scrollHeight > 0) {
+      const remaining = el.scrollHeight - el.scrollTop - el.clientHeight
+      if (remaining < 200) void appendInfiniteBatch()
+    }
   }
 
   function mayReplaceRows() {
@@ -686,6 +803,22 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
   }
 
   function startEdit(rIdx: number, cIdx: number, _rowIdx: number, _col: string, val: unknown) {
+    if (rIdx >= 0) {
+      const lv = largeValueMap.get(`${rIdx}:${cIdx}`)
+      if (lv) {
+        setCellViewer({
+          label: columns[cIdx]?.name ?? _col,
+          value: val,
+          type: columns[cIdx]?.type ?? '',
+          binary: lv.isBinary,
+          binaryKnown: true,
+          connId,
+          largeValue: lv,
+        })
+        setPageError(t('dbviews.largeValueReadOnlyEdit'))
+        return
+      }
+    }
     if ((rIdx < 0 ? !canInsert : !canEdit) || refreshing || applying) return
     if (rIdx >= 0 && rowPk(rIdx, baseRows[rIdx] ?? []).length === 0) { setPageError(t('dbviews.noStableRowKey')); return }
     if (!binaryMetadataKnown && (binaryColumn(columns[cIdx]?.type) || (engine === 'sqlite' && hexKey(val)))) { setPageError(t('dbviews.binaryWriteUnsupported')); return }
@@ -1106,10 +1239,54 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
   // Row count shown in the toolbar: when a filter is active, reflect the filtered
   // count; otherwise live path reflects the loaded page rows, mock keeps rows.length.
   const rowCount = filterActive ? filtered.length : (connId ? baseRows.length : rows.length)
-  // Fixed per-column widths so the row is exactly as wide as the sum of its
-  // columns and the grid scrolls horizontally — no flex/1fr stretch that would
-  // blow up a couple of columns to fill the viewport and hide the rest.
-  const gridTemplate = '46px ' + visibleColumns.map(c => (colWidths[c.name] ?? heuristicWidth(c.name)) + 'px').join(' ') + (showActionCol ? ' 44px' : '')
+  // Fixed per-column tracks + 2D virtualization (strictly preserving CSS Grid `.gridrow`).
+  const effectiveViewportHeight = viewport.height > 0
+    ? viewport.height
+    : (pageRows.length <= 100 ? Math.max(600, pageRows.length * rowH) : 600)
+  const vWindow = useMemo(
+    () => computeVerticalWindow({
+      totalRows: pageRows.length,
+      rowHeight: rowH,
+      scrollTop: scrollPos.top,
+      viewportHeight: effectiveViewportHeight,
+    }),
+    [pageRows.length, rowH, scrollPos.top, effectiveViewportHeight],
+  )
+  const visiblePageRows = useMemo(
+    () => pageRows.slice(vWindow.startIndex, vWindow.endIndex),
+    [pageRows, vWindow.startIndex, vWindow.endIndex],
+  )
+  const visibleColWidths = useMemo(
+    () => visibleColumns.map(c => colWidths[c.name] ?? heuristicWidth(c.name, c.type)),
+    [visibleColumns, colWidths],
+  )
+  const effectiveViewportWidth = viewport.width > 0
+    ? viewport.width
+    : (visibleColumns.length <= 24 ? 0 : 1200)
+  const hWindow = useMemo(
+    () => computeHorizontalWindow({
+      columnWidths: visibleColWidths,
+      scrollLeft: scrollPos.left,
+      viewportWidth: effectiveViewportWidth,
+      pinnedLeftWidth: 46,
+    }),
+    [visibleColWidths, scrollPos.left, effectiveViewportWidth],
+  )
+  const renderedColumns = useMemo(
+    () => visibleColumns.slice(hWindow.startCol, hWindow.endCol),
+    [visibleColumns, hWindow.startCol, hWindow.endCol],
+  )
+  const gridTemplate = useMemo(() => {
+    const tracks: string[] = ['46px']
+    if (hWindow.leftSpacerWidth > 0) tracks.push(`${hWindow.leftSpacerWidth}px`)
+    for (const c of renderedColumns) {
+      tracks.push(`${colWidths[c.name] ?? heuristicWidth(c.name, c.type)}px`)
+    }
+    if (hWindow.rightSpacerWidth > 0) tracks.push(`${hWindow.rightSpacerWidth}px`)
+    if (showActionCol) tracks.push('44px')
+    return tracks.join(' ')
+  }, [hWindow.leftSpacerWidth, hWindow.rightSpacerWidth, renderedColumns, colWidths, showActionCol])
+  const totalGridWidth = 46 + hWindow.totalWidth + (showActionCol ? 44 : 0)
 
   // 列宽拖动：在 document 上挂 mousemove/mouseup，避免鼠标移出表头丢事件；
   // 拖动期间根据 clientX 位移动态更新该列宽度，最小 60px。
@@ -1117,7 +1294,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
     e.stopPropagation() // 避免触发该列的排序 toggleSort
     e.preventDefault()
     const startX = e.clientX
-    const startW = colWidths[name] ?? heuristicWidth(name)
+    const colObj = columns.find(c => c.name === name)
+    const startW = colWidths[name] ?? heuristicWidth(name, colObj?.type)
     function onMove(ev: MouseEvent) {
       const w = Math.max(60, startW + (ev.clientX - startX))
       setColWidths(prev => ({ ...prev, [name]: w }))
@@ -1146,7 +1324,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
     if (!entry || !col) return null
     const k = cellKey(sel.r, col.name)
     const raw = edits[k] !== undefined ? edits[k] : entry.row[sel.c]
-    return { label: col.name, raw, full: cellText(raw),type:col.type,binary:isBinaryCell(sel.r,sel.c) }
+    const lv = edits[k] === undefined ? largeValueMap.get(`${sel.r}:${sel.c}`) : undefined
+    return { label: col.name, raw, full: cellText(raw), type: col.type, binary: lv ? lv.isBinary : isBinaryCell(sel.r, sel.c), largeValue: lv }
   })()
 
   return (
@@ -1360,15 +1539,24 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
       )}
 
       <div className="db-grid-content">
-      {/* grid */}
-      <div className="grow mono scrollon" tabIndex={0} onKeyDown={onGridKeyDown} style={{ overflow: 'auto', fontSize: 12.5, outline: 'none', minWidth:0 }}>
-        <div style={{ minWidth: 'max-content' }}>
+      {/* grid (CSS Grid .gridrow 2D virtualized container — §0.2B #5) */}
+      <div
+        ref={scrollRef}
+        data-testid="grid-scroll-container"
+        className="grow mono scrollon"
+        tabIndex={0}
+        onScroll={handleGridScroll}
+        onKeyDown={onGridKeyDown}
+        style={{ overflow: 'auto', fontSize: 12.5, outline: 'none', minWidth: 0 }}
+      >
+        <div style={{ width: totalGridWidth, minWidth: 'max-content' }}>
           {/* header */}
-          <div data-grid-header style={{ display: 'grid', gridTemplateColumns: gridTemplate, position: 'sticky', top: 0, zIndex: 2, background: 'var(--surface-subtle)', borderBottom: '1px solid var(--border-hairline-alt)' }}>
-            <div style={{ ...thStyle, justifyContent: 'center', color: 'var(--text-faint)', position: 'sticky', left: 0, zIndex: 3, background: 'var(--surface-subtle)' }}>#</div>
-            {visibleColumns.map((col) => (
-              <div key={col.name} style={{ ...thStyle, position: 'relative' }} onClick={() => toggleSort(col.name)} className="gridhead">
-                <Icon name={col.icon ?? colIcon(col)} size={12} style={{ color: col.pk ? 'var(--signal-amber)' : col.fk ? 'var(--signal-blue)' : 'var(--text-faint)' }} />
+          <div data-grid-header style={{ display: 'grid', gridTemplateColumns: gridTemplate, position: 'sticky', top: 0, zIndex: 4, background: 'var(--surface-subtle)', borderBottom: '1px solid var(--border-hairline-alt)' }}>
+            <div data-testid="grid-header-rownum" style={{ ...thStyle, justifyContent: 'center', color: 'var(--text-faint)', position: 'sticky', left: 0, zIndex: 5, background: 'var(--surface-subtle)' }}>#</div>
+            {hWindow.leftSpacerWidth > 0 && <div aria-hidden="true" />}
+            {renderedColumns.map((col, visibleIdx) => (
+              <div key={col.name} data-col-index={hWindow.startCol + visibleIdx} style={{ ...thStyle, position: 'relative' }} onClick={() => toggleSort(col.name)} className="gridhead">
+                <Icon name={col.icon ?? colIcon(col)} size={12} style={{ color: col.pk ? 'var(--signal-amber)' : 'var(--text-faint)' }} />
                 <span className="ell" style={{ color: 'var(--text-secondary)', fontWeight: 600 }}
                   title={commentMode && col.comment ? col.comment : col.sourceName !== undefined ? t('dbviews.originalColumn', { name: col.sourceName || '""' }) : undefined}>{headLabel(col)}</span>
                 {col.pk && <span style={{ fontSize: 9, color: 'var(--signal-amber)', fontWeight: 700 }}>PK</span>}
@@ -1378,18 +1566,22 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
                   style={{ position: 'absolute', top: 0, right: 0, width: 5, height: '100%', cursor: 'col-resize', zIndex: 1 }} />
               </div>
             ))}
+            {hWindow.rightSpacerWidth > 0 && <div aria-hidden="true" />}
             {showActionCol && <div style={{ ...thStyle, justifyContent: 'center', borderRight: 'none' }} />}
           </div>
+          {/* top vertical virtualization spacer */}
+          {vWindow.paddingTop > 0 && <div data-testid="grid-spacer-top" style={{ height: vWindow.paddingTop }} aria-hidden="true" />}
           {/* body */}
-          {pageRows.map(({ row, origIdx }, ri) => {
-            const globalIdx = (page - 1) * PAGE + ri
+          {visiblePageRows.map(({ row, origIdx }, sliceOffset) => {
+            const ri = vWindow.startIndex + sliceOffset
+            const globalIdx = scrollMode === 'infinite' ? ri : (page - 1) * PAGE + ri
             const isDel = deleted.has(origIdx)
             return (
-              <div key={origIdx} style={{ display: 'grid', gridTemplateColumns: gridTemplate, height: rowH, background: isDel ? 'color-mix(in srgb, var(--danger-fg) 12%, transparent)' : ri % 2 ? 'var(--surface-subtle)' : 'transparent', opacity: isDel ? 0.6 : 1, textDecoration: isDel ? 'line-through' : 'none' }}
+              <div key={origIdx} data-testid="grid-row" data-row-index={globalIdx} style={{ display: 'grid', gridTemplateColumns: gridTemplate, height: rowH, background: isDel ? 'color-mix(in srgb, var(--danger-fg) 12%, transparent)' : ri % 2 ? 'var(--surface-subtle)' : 'transparent', opacity: isDel ? 0.6 : 1, textDecoration: isDel ? 'line-through' : 'none' }}
                 className="gridrow">
                 <div data-row-select onClick={e => onRowSelect(ri, e)}
                   onContextMenu={e => { e.preventDefault(); if (!gridSel.rows.has(ri)) setGridSel(reduceRowSelection({ ...gridSel }, ri, { lastRow: lastRowRef.current }, {})); setCtxMenu({ x: e.clientX, y: e.clientY, col: 0 }) }}
-                  style={{ ...tdStyle, justifyContent: 'center', color: 'var(--text-faint)', fontSize: 11, background: gridSel.rows.has(ri) ? 'var(--accent-soft)' : 'var(--surface-sunken)', borderRight: '1px solid var(--border-hairline)', position: 'sticky', left: 0, zIndex: 1, cursor: 'pointer' }}>
+                  style={{ ...tdStyle, justifyContent: 'center', color: 'var(--text-faint)', fontSize: 11, background: gridSel.rows.has(ri) ? 'var(--accent-soft)' : 'var(--surface-sunken)', borderRight: '1px solid var(--border-hairline)', position: 'sticky', left: 0, zIndex: 2, cursor: 'pointer' }}>
                   {globalIdx + 1}
                   {/* 悬浮行时浮出"查看明细"按钮，居中悬浮于行号上方；点击打开该行的纵向明细弹窗。
                       codex P2-1：按钮只占图标大小（22x22）并居中定位，不再 inset:0/100% 铺满整格，
@@ -1400,52 +1592,72 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
                     <Icon name="maximize-2" size={13} style={{ color: 'var(--accent-primary)' }} />
                   </button>
                 </div>
-                {visibleColumns.map((col) => {
+                {hWindow.leftSpacerWidth > 0 && <div aria-hidden="true" />}
+                {renderedColumns.map((col, visibleIdx) => {
                   // ci 取「原始列下标」(进 row/selection 坐标系),不随列显隐改变,
                   // 与右键复制/批量编辑/复制为 SQL 使用的 columns 下标保持一致。
                   const ci = colIndexOf(col.name)
                   const k = cellKey(origIdx, col.name)
                   const isEdited = edits[k] !== undefined
                   const val = isEdited ? edits[k] : row[ci]
+                  const lv = !isEdited ? largeValueMap.get(`${origIdx}:${ci}`) : undefined
                   const isSel = sel.r === origIdx && sel.c === ci
                   // 多选高亮：单元格落在矩形内，或该行被行多选选中。
                   const inRange = isCellInRange(ri, ci, gridSel.anchor && gridSel.focus ? normalizeRange(gridSel.anchor, gridSel.focus) : null)
                   const inMultiSel = inRange || gridSel.rows.has(ri)
                   const isEditing = editing && editing.r === origIdx && editing.c === ci
                   return (
-                    <div key={col.name} data-cell-type={isBinaryCell(origIdx,ci) ? 'binary' : undefined} onClick={e => onCellSelect(ri, ci, origIdx, e)}
+                    <div key={col.name} data-col-index={hWindow.startCol + visibleIdx} data-cell-type={lv?.isBinary || isBinaryCell(origIdx, ci) ? 'binary' : undefined}
+                      className={isEdited && !isEditing ? 'db-grid-cell-edited' : undefined}
+                      onClick={e => onCellSelect(ri, ci, origIdx, e)}
                       onContextMenu={e => onCellContext(ri, ci, origIdx, e)}
                       onDoubleClick={() => startEdit(origIdx, ci, origIdx, col.name, val)}
                       style={{
                         ...tdStyle,
-                        cursor: canEdit ? 'cell' : 'default',
-                        background: isEditing ? 'var(--surface-card)' : isEdited ? 'color-mix(in srgb, var(--signal-amber) 14%, transparent)' : isSel ? 'var(--accent-soft-alt)' : inMultiSel ? 'var(--accent-soft)' : 'transparent',
-                        boxShadow: isSel && !isEditing ? 'inset 0 0 0 1.5px var(--accent-primary)' : isEdited ? 'inset 0 0 0 1px color-mix(in srgb, var(--signal-amber) 40%, transparent)' : 'none',
-                        color: 'var(--text-secondary)',
+                        cursor: lv ? 'pointer' : canEdit ? 'cell' : 'default',
+                        background: isEditing ? 'var(--surface-card)' : isEdited ? 'color-mix(in srgb, var(--signal-amber) 9%, transparent)' : isSel ? 'var(--accent-soft-alt)' : inMultiSel ? 'var(--accent-soft)' : 'transparent',
+                        boxShadow: isSel && !isEditing ? 'inset 0 0 0 1.5px var(--accent-primary)' : 'none',
+                        color: 'var(--text-primary)',
                       }}>
                       {isEditing ? (
                         <input autoFocus step="any" type={activeEditorKind.current === 'datetime' ? 'datetime-local' : activeEditorKind.current}
-                          aria-label={isBinaryCell(origIdx,ci) ? t('dbviews.binaryEditorLabel') : undefined}
-                          placeholder={isBinaryCell(origIdx,ci) ? '0x00ff' : undefined}
+                          aria-label={isBinaryCell(origIdx, ci) ? t('dbviews.binaryEditorLabel') : undefined}
+                          placeholder={isBinaryCell(origIdx, ci) ? '0x00ff' : undefined}
                           value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
                           onBlur={() => commitEdit(origIdx, col.name)}
                           onKeyDown={e => { if (e.key === 'Enter') commitEdit(origIdx, col.name); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
                           style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', font: 'inherit', color: 'var(--text-primary)' }} />
-                      ) : val === null ? (<span style={{ color: 'var(--text-faint)', fontStyle: 'italic' }}>NULL</span>) : col.name === 'status' ? (
-                        <span className="row gap6" style={{ minWidth: 0 }}>
-                          <span className="dot" style={{ background: statusTones[String(val)] || 'var(--text-faint)' }} />
-                          <span className="ell" style={{ color: 'var(--text-primary)' }}>{cellText(val)}</span>
-                        </span>
+                      ) : lv ? (
+                        <button
+                          type="button"
+                          className="db-large-val-pill mono"
+                          data-testid="large-value-pill"
+                          data-large-kind={lv.isBinary ? 'binary' : 'text'}
+                          title={t('dbviews.largeValueInspectHint')}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onCellSelect(ri, ci, origIdx, e)
+                            setCellViewer({
+                              label: col.name,
+                              value: val,
+                              type: col.type,
+                              binary: lv.isBinary,
+                              binaryKnown: true,
+                              connId,
+                              largeValue: lv,
+                            })
+                          }}
+                        >
+                          {lv.isBinary ? 'BYTEA' : 'TEXT'} · {formatByteSize(lv.byteLength)}
+                        </button>
+                      ) : val === null ? (
+                        <span style={{ color: 'var(--text-faint)', fontStyle: 'italic' }}>NULL</span>
                       ) : !connId && col.name === 'total_cents' ? (
-                        <span className="ell" style={{ color: isEdited ? 'var(--signal-amber)' : 'var(--text-primary)', fontWeight: 500, marginLeft: 'auto' }}>{Number(val).toLocaleString()}</span>
-                      ) : col.name === 'id' ? (
-                        <span className="ell" style={{ color: 'var(--text-tertiary)' }}>{cellText(val)}</span>
-                      ) : col.name === 'customer_id' ? (
-                        <span className="ell" style={{ color: 'var(--signal-blue)' }}>{cellText(val)}</span>
+                        <span className="ell" style={{ color: 'var(--text-primary)', fontWeight: 500, marginLeft: 'auto' }}>{Number(val).toLocaleString()}</span>
                       ) : (
-                        <span className="ell">{cellText(val)}</span>
+                        <span className="ell" style={{ color: col.name === 'id' ? 'var(--text-secondary)' : 'var(--text-primary)' }}>{cellText(val)}</span>
                       )}
-                      {!isEditing && isBinaryCell(origIdx,ci) && val != null && <span title={t('dbviews.binaryEditorLabel')} style={{fontSize:9,color:'var(--accent-primary)',marginLeft:'auto'}}>HEX</span>}
+                      {!isEditing && !lv && isBinaryCell(origIdx, ci) && val != null && <span title={t('dbviews.binaryEditorLabel')} style={{ fontSize: 9, color: 'var(--accent-primary)', marginLeft: 'auto' }}>HEX</span>}
                       {isEdited && !isEditing && (
                         <button className="icon-btn bare cell-revert" style={{ width: 18, height: 18, marginLeft: 'auto', flex: 'none' }}
                           title={t('dbviews.revertCell')}
@@ -1456,18 +1668,22 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
                     </div>
                   )
                 })}
+                {hWindow.rightSpacerWidth > 0 && <div aria-hidden="true" />}
                 {showActionCol && <div style={{ ...tdStyle, justifyContent: 'center', borderRight: 'none', textDecoration: 'none' }} />}
               </div>
             )
           })}
+          {/* bottom vertical virtualization spacer */}
+          {vWindow.paddingBottom > 0 && <div data-testid="grid-spacer-bottom" style={{ height: vWindow.paddingBottom }} aria-hidden="true" />}
           {/* pending new rows (rendered after existing rows; become INSERTs on Save) */}
           {canInsert && newRows.map(nr => {
             const r = -(nr.id + 1)
             return (
               <div key={`new-${nr.id}`} style={{ display: 'grid', gridTemplateColumns: gridTemplate, height: rowH, background: 'color-mix(in srgb, var(--signal-green) 12%, transparent)' }}
                 className="gridrow">
-                <div style={{ ...tdStyle, justifyContent: 'center', color: 'var(--signal-green)', fontSize: 11, background: 'var(--surface-sunken)', borderRight: '1px solid var(--border-hairline)', position: 'sticky', left: 0, zIndex: 1 }}>+</div>
-                {visibleColumns.map((col) => {
+                <div style={{ ...tdStyle, justifyContent: 'center', color: 'var(--signal-green)', fontSize: 11, background: 'var(--surface-sunken)', borderRight: '1px solid var(--border-hairline)', position: 'sticky', left: 0, zIndex: 2 }}>+</div>
+                {hWindow.leftSpacerWidth > 0 && <div aria-hidden="true" />}
+                {renderedColumns.map((col) => {
                   const ci = colIndexOf(col.name)
                   const val = nr.cells[col.name] ?? ''
                   const isEditing = editing && editing.r === r && editing.c === ci
@@ -1487,6 +1703,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
                     </div>
                   )
                 })}
+                {hWindow.rightSpacerWidth > 0 && <div aria-hidden="true" />}
                 <div style={{ ...tdStyle, justifyContent: 'center', borderRight: 'none' }}>
                   <button className="icon-btn bare" style={{ width: 22, height: 22 }}
                     title={t('dbviews.removeRow')} onClick={() => removeNewRow(nr.id)}>
@@ -1501,7 +1718,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
 
       {detailEntry&&<DatabaseRecordInspector number={detailNumber} canPrev={detailIdx!==null&&detailIdx>0} canNext={detailIdx!==null&&detailIdx<pageRows.length-1}
         onPrev={detailPrev} onNext={detailNext} onClose={()=>setDetailIdx(null)} onInspect={setCellViewer}
-        cells={columns.map((col,ci)=>{const k=cellKey(detailEntry.origIdx,col.name);return {label:col.name,type:col.type,value:edits[k]!==undefined?edits[k]:detailEntry.row[ci],binary:isBinaryCell(detailEntry.origIdx,ci),binaryKnown:binaryMetadataKnown}})}/>}
+        cells={columns.map((col,ci)=>{const k=cellKey(detailEntry.origIdx,col.name);const lv=edits[k]===undefined?largeValueMap.get(`${detailEntry.origIdx}:${ci}`):undefined;return {label:col.name,type:col.type,value:edits[k]!==undefined?edits[k]:detailEntry.row[ci],binary:lv?lv.isBinary:isBinaryCell(detailEntry.origIdx,ci),binaryKnown:binaryMetadataKnown||!!lv,connId,largeValue:lv}})}/>}
       </div>
       {/* status bar / pagination */}
       <div className="row db-grid-status" style={{ justifyContent: 'space-between', padding: '7px 12px', borderTop: '1px solid var(--border-hairline)', fontSize: 11.5, color: 'var(--text-tertiary)' }}>
@@ -1513,7 +1730,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
             <span className="mono ell" style={{ color: 'var(--text-secondary)', minWidth: 0 }}>{selCell ? (clip(selCell.full, 120) || '—') : '—'}</span>
             {selCell && (
               <button className="icon-btn bare" title={t('dbviews.viewFull')} style={{ width: 18, height: 18, flex: 'none' }}
-                onClick={() => setCellViewer({label:selCell.label,value:selCell.raw,type:selCell.type,binary:selCell.binary,binaryKnown:binaryMetadataKnown})}>
+                onClick={() => setCellViewer({label:selCell.label,value:selCell.raw,type:selCell.type,binary:selCell.binary,binaryKnown:binaryMetadataKnown||!!selCell.largeValue,connId,largeValue:selCell.largeValue})}>
                 <Icon name="external-link" size={12} />
               </button>
             )}
@@ -1534,15 +1751,35 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
             <span title={t('dbviews.statDeleted', { count: deletedCount })} style={{ color: 'var(--danger-fg)', cursor: 'default', fontSize: 12 }}>●</span>
           </span>
           <div style={{ width: 1, height: 14, background: 'var(--border-hairline)' }} />
+          {/* 分页 / 无限滚动模式切换（置于翻页按钮之前，保持末按钮为下一页） */}
+          <button
+            type="button"
+            className="btn btn-ghost sm"
+            data-testid="dg-scroll-mode"
+            data-scroll-mode={scrollMode}
+            title={t('dbviews.scrollModeToggle')}
+            disabled={pendingTotal > 0 || refreshing || !!editing || applying}
+            onClick={() => {
+              setScrollMode(m => (m === 'paged' ? 'infinite' : 'paged'))
+              setPage(1)
+            }}
+            style={{ height: 24, padding: '0 7px', fontSize: 11, color: 'var(--text-secondary)' }}
+          >
+            {scrollMode === 'infinite' ? t('dbviews.scrollModeInfinite') : t('dbviews.scrollModePaged')}
+          </button>
           {/* 每页行数：下拉框 */}
           <select value={String(pageSize)} disabled={pendingTotal > 0 || refreshing || !!editing || applying} onChange={e => changePageSize(e.target.value)}
             title={t('dbviews.pageSize')} aria-label={t('dbviews.pageSize')}
             style={{ height: 24, border: '1px solid var(--border-hairline)', borderRadius: 7, backgroundColor: 'var(--surface-sunken)', color: 'var(--text-secondary)', fontSize: 11.5, padding: '0 24px 0 6px', outline: 'none', fontFamily: 'inherit', cursor: 'pointer' }}>
             {[50, 100, 500].map(n => <option key={n} value={n}>{n}</option>)}
           </select>
-          <button className="icon-btn bare" style={{ width: 22, height: 22 }} aria-label={t('dbviews.previousPage')} disabled={page <= 1 || refreshing || pendingTotal > 0 || !!editing || applying} onClick={() => gotoPage(page - 1)}><Icon name="chevron-left" size={14} /></button>
-          <span className="mono">{page} / {pages}</span>
-          <button className="icon-btn bare" style={{ width: 22, height: 22 }} aria-label={t('dbviews.nextPage')} disabled={page >= pages || refreshing || pendingTotal > 0 || !!editing || applying} onClick={() => gotoPage(page + 1)}><Icon name="chevron-right" size={14} /></button>
+          {scrollMode === 'paged' && (
+            <>
+              <button className="icon-btn bare" style={{ width: 22, height: 22 }} aria-label={t('dbviews.previousPage')} disabled={page <= 1 || refreshing || pendingTotal > 0 || !!editing || applying} onClick={() => gotoPage(page - 1)}><Icon name="chevron-left" size={14} /></button>
+              <span className="mono">{page} / {pages}</span>
+              <button className="icon-btn bare" style={{ width: 22, height: 22 }} aria-label={t('dbviews.nextPage')} disabled={page >= pages || refreshing || pendingTotal > 0 || !!editing || applying} onClick={() => gotoPage(page + 1)}><Icon name="chevron-right" size={14} /></button>
+            </>
+          )}
         </div>
       </div>
 

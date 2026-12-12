@@ -375,7 +375,7 @@ async fn pg_query_on_client(
             _ => {}
         }
     }
-    Ok(QueryResult { binary_cells, columns, rows, rows_affected: affected, truncated })
+    Ok(QueryResult { binary_cells, large_values: Vec::new(), columns, rows, rows_affected: affected, truncated })
 }
 
 /// 协议族默认库名（照搬 dbx models/connection.rs default_database）。

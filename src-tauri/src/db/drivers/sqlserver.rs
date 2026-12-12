@@ -443,6 +443,7 @@ impl Driver for SqlServerDriver {
 
             Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
                 binary_cells: Vec::new(),
+                large_values: Vec::new(),
                 columns,
                 rows,
                 rows_affected: None,
@@ -457,6 +458,7 @@ impl Driver for SqlServerDriver {
             let affected: u64 = result.rows_affected().iter().sum();
             Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
                 binary_cells: Vec::new(),
+                large_values: Vec::new(),
                 columns: vec![],
                 rows: vec![],
                 rows_affected: Some(affected),

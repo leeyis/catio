@@ -22,7 +22,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
-    extract::{ws::{Message, WebSocket, WebSocketUpgrade}, DefaultBodyLimit, Json, Multipart, Query, State},
+    body::{Body, Bytes},
+    extract::{ws::{Message, WebSocket, WebSocketUpgrade}, DefaultBodyLimit, Json, Multipart, Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -238,6 +239,7 @@ pub fn build_router(state: AppState) -> Router {
         // SFTP binary transfers can't go through JSON /api/invoke: download streams the remote
         // file to the browser, upload takes an HTML5 multipart body (M4).
         .route("/api/sftp/download", get(sftp_download_handler))
+        .route("/api/db/large-value/:token", get(large_value_download_handler))
         // Disable axum's 2 MiB body limit for uploads: the handler STREAMS the multipart field to
         // SFTP chunk-by-chunk (never buffering the whole file), so multi-GB uploads work without a
         // cap or OOM. The session gate + the remote host's own disk are the real bounds.
@@ -366,7 +368,10 @@ async fn invoke(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<
 
     match dispatch(&st, &user, &req.cmd, req.args).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(e.into_json())).into_response(),
+        Err(e) => {
+            let status = e.status.unwrap_or(StatusCode::BAD_REQUEST);
+            (status, Json(e.into_json())).into_response()
+        }
     }
 }
 
@@ -566,6 +571,7 @@ fn user_delete(st: &AppState, args: &Value, actor: &User) -> Response {
             // purge their detached job records (sending best-effort remote cancellation before SSH
             // teardown), and asynchronously disconnect all live SSH sessions & DB connections.
             purge_user_sessions(st, id);
+            st.conns.remove_large_values_for_owner(id);
             revoke_user_mcp(st, id);
             let detached_to_cancel = st
                 .jobs
@@ -799,15 +805,32 @@ pub(crate) struct InvokeError {
     error: String,
     kind: Option<&'static str>,
     details: Option<Value>,
+    status: Option<StatusCode>,
 }
 
 impl InvokeError {
     pub(crate) fn structured(error: impl Into<String>, kind: &'static str, details: Value) -> Self {
-        Self { error: error.into(), kind: Some(kind), details: Some(details) }
+        Self { error: error.into(), kind: Some(kind), details: Some(details), status: None }
+    }
+
+    pub(crate) fn with_status(status: StatusCode, error: impl Into<String>, kind: &'static str, details: Value) -> Self {
+        Self { error: error.into(), kind: Some(kind), details: Some(details), status: Some(status) }
     }
 
     pub(crate) fn not_found() -> Self {
         Self::structured("connection not found", "NotFound", json!({}))
+    }
+
+    fn from_large_value(err: crate::db::large_value::LargeValueAccessError) -> Self {
+        use crate::db::large_value::LargeValueAccessError;
+        match err {
+            LargeValueAccessError::Forbidden(msg) => {
+                Self::with_status(StatusCode::FORBIDDEN, msg, "NotFound", json!({}))
+            }
+            LargeValueAccessError::NotFound(msg) => {
+                Self::with_status(StatusCode::NOT_FOUND, msg, "NotFound", json!({}))
+            }
+        }
     }
 
     fn into_json(self) -> Value {
@@ -824,11 +847,11 @@ impl InvokeError {
 }
 
 impl From<String> for InvokeError {
-    fn from(error: String) -> Self { Self { error, kind: None, details: None } }
+    fn from(error: String) -> Self { Self { error, kind: None, details: None, status: None } }
 }
 
 impl From<&str> for InvokeError {
-    fn from(error: &str) -> Self { Self { error: error.to_string(), kind: None, details: None } }
+    fn from(error: &str) -> Self { Self { error: error.to_string(), kind: None, details: None, status: None } }
 }
 
 impl From<DbError> for InvokeError {
@@ -837,6 +860,7 @@ impl From<DbError> for InvokeError {
             error: e.to_string(),
             kind: Some(e.kind()),
             details: Some(e.details().unwrap_or_else(|| json!({}))),
+            status: None,
         }
     }
 }
@@ -1110,9 +1134,21 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
     // Any command that references a live `connId`/`sessionId` (top-level or nested under `req`)
     // must be issued by the OWNER of that resource (admins may use any). Centralized here so every
     // db/ssh/sftp op is covered uniformly and a crafted id can't reach another user's connection.
+    let is_large_value_cmd = matches!(
+        cmd,
+        "db_read_large_value_chunk" | "db_download_large_value" | "db_release_large_value"
+    );
     for field in ["connId", "sourceConnId", "targetConnId"] {
         if let Some(conn_id) = args.get(field).and_then(Value::as_str) {
             if !owns_resource(&st.conn_owners, conn_id, actor) {
+                if is_large_value_cmd {
+                    return Err(InvokeError::with_status(
+                        StatusCode::NOT_FOUND,
+                        "connection not found",
+                        "NotFound",
+                        json!({}),
+                    ));
+                }
                 return Err(InvokeError::not_found());
             }
         }
@@ -1242,8 +1278,9 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let max_rows = u32_or(&args, "maxRows", 1000);
             let ns = opt_str(&args, "defaultNamespace");
             let started = Instant::now();
-            let result = conns.query_in_session(conn_id, sql, max_rows, ns, opt_str(&args, "executionId"),
+            let mut result = conns.query_in_session(conn_id, sql, max_rows, ns, opt_str(&args, "executionId"),
                 args.get("timeoutMs").and_then(Value::as_u64), opt_str(&args,"querySessionId")).await?;
+            conns.externalize_large_values(conn_id, Some(actor.id), &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
             record_history(st, actor, conn_id, sql, format!("{}ms", started.elapsed().as_millis()), &args);
             to_json_val(result)
         }
@@ -1265,15 +1302,19 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         "db_query_session_status" => to_json_val(conns.query_session_status(require(&args,"connId")?,require(&args,"querySessionId")?).await?),
         "db_query_session_transaction" => to_json_val(conns.query_session_transaction(require(&args,"connId")?,require(&args,"querySessionId")?,from_arg(&args,"action")?).await?),
         "db_query_page" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            let conn_id = require(&args, "connId")?;
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
             let sql = require(&args, "sql")?;
             let limit = u32_or(&args, "limit", 1000);
             let offset = u32_or(&args, "offset", 0);
             let ns = opt_str(&args, "defaultNamespace");
-            let result=if let Some(session)=opt_str(&args,"querySessionId") {
-                conns.query_page_in_session(require(&args,"connId")?,session,sql,limit,offset,ns).await
-            } else {drv.paginated_query_with_default_namespace(sql,limit,offset,ns).await};
-            to_json_val(result?)
+            let mut result = if let Some(session) = opt_str(&args, "querySessionId") {
+                conns.query_page_in_session(conn_id, session, sql, limit, offset, ns).await?
+            } else {
+                drv.paginated_query_with_default_namespace(sql, limit, offset, ns).await?
+            };
+            conns.externalize_large_values(conn_id, Some(actor.id), &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
+            to_json_val(result)
         }
         "db_explain" => {
             let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
@@ -1345,19 +1386,66 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
 
         // ── Table data preview / filtered query ─────────────────────────────────
         "db_table_preview" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            let conn_id = require(&args, "connId")?;
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
             let schema = opt_str(&args, "schema");
             let table = require(&args, "table")?;
             let limit = u32_or(&args, "limit", 200);
             let offset = u32_or(&args, "offset", 0);
-            to_json_val(drv.table_data(schema, table, limit, offset).await?)
+            let mut result = drv.table_data(schema, table, limit, offset).await?;
+            conns.externalize_large_values(conn_id, Some(actor.id), &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
+            to_json_val(result)
         }
         "db_table_query" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
-            let result = drv.table_query(opt_str(&args, "schema"), require(&args, "table")?,
+            let conn_id = require(&args, "connId")?;
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
+            let mut result = drv.table_query(opt_str(&args, "schema"), require(&args, "table")?,
                 opt_str(&args, "whereClause"), opt_str(&args, "orderBy"),
                 u32_or(&args, "limit", 200), u32_or(&args, "offset", 0)).await?;
+            conns.externalize_large_values(conn_id, Some(actor.id), &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
             to_json_val(result)
+        }
+        "db_read_large_value_chunk" => {
+            let conn_id = require(&args, "connId")?;
+            let handle_id = require(&args, "handleId")?;
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let length = args.get("length").and_then(Value::as_u64).unwrap_or(65_536);
+            let chunk = conns
+                .read_large_value_chunk_checked(conn_id, Some(actor.id), handle_id, offset, length)
+                .map_err(InvokeError::from_large_value)?;
+            to_json_val(chunk)
+        }
+        "db_download_large_value" => {
+            let conn_id = require(&args, "connId")?;
+            let handle_id = require(&args, "handleId")?;
+            // Web Server security red line: forbid writing to any local server filesystem path.
+            if let Some(p) = args.get("path") {
+                if !p.is_null() {
+                    return Err(DbError::Unsupported(
+                        "Writing large values to a server filesystem path is disabled in web server mode".into(),
+                    )
+                    .into());
+                }
+            }
+            let (token, byte_length, mime_hint) = conns
+                .issue_large_value_download_token_checked(conn_id, Some(actor.id), handle_id)
+                .map_err(InvokeError::from_large_value)?;
+            let download_url = format!("/api/db/large-value/{token}");
+            to_json_val(crate::db::large_value::LargeValueDownloadResult {
+                byte_length,
+                mime_hint,
+                path: None,
+                download_token: Some(token),
+                download_url: Some(download_url),
+            })
+        }
+        "db_release_large_value" => {
+            let conn_id = require(&args, "connId")?;
+            let handle_id = require(&args, "handleId")?;
+            conns
+                .release_large_value_checked(conn_id, Some(actor.id), handle_id)
+                .map_err(InvokeError::from_large_value)?;
+            Ok(Value::Null)
         }
 
         // ── Grid edits (preview / apply) + Data-Compare sync batch ───────────────
@@ -2204,6 +2292,61 @@ fn content_disposition_attachment(name: &str) -> String {
 struct DownloadQuery {
     session_id: String,
     path: String,
+}
+
+/// `GET /api/db/large-value/:token` — stream an externalized large value to its authenticated owner.
+/// Validates BOTH the `authed_user` session Cookie AND `token.owner_id == user.id` before consuming
+/// the one-time token (unauthorized attempts return 403 without burning the owner's token).
+async fn large_value_download_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    use crate::db::large_value::{extension_for_mime, LargeValueAccessError};
+
+    let Some(user) = authed_user(&st, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    let (data, mime_hint, _is_binary) = match st
+        .conns
+        .consume_large_value_download_token(&token, Some(user.id))
+    {
+        Ok(entry) => entry,
+        Err(LargeValueAccessError::Forbidden(msg)) => {
+            return (StatusCode::FORBIDDEN, msg).into_response();
+        }
+        Err(LargeValueAccessError::NotFound(msg)) => {
+            return (StatusCode::NOT_FOUND, msg).into_response();
+        }
+    };
+
+    let total_len = data.len();
+    let ext = extension_for_mime(&mime_hint);
+    let cd = content_disposition_attachment(&format!("large-value.{ext}"));
+    let content_type = if mime_hint.contains('\r') || mime_hint.contains('\n') {
+        "application/octet-stream".to_string()
+    } else {
+        mime_hint
+    };
+
+    const STREAM_CHUNK: usize = 64 * 1024;
+    let total_chunks = (total_len + STREAM_CHUNK - 1) / STREAM_CHUNK;
+    let data_for_stream = data.clone();
+    let stream = futures_util::stream::iter((0..total_chunks.max(1)).map(move |idx| {
+        let start = idx * STREAM_CHUNK;
+        let end = (start + STREAM_CHUNK).min(data_for_stream.len());
+        Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&data_for_stream[start..end]))
+    }));
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_DISPOSITION, cd)
+        .header(header::CONTENT_LENGTH, total_len.to_string())
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "stream error").into_response())
 }
 
 /// `GET /api/sftp/download?sessionId=&path=` — read the remote file and stream it to the browser

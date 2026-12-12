@@ -98,6 +98,7 @@ fn sqlite_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<Q
             let affected = if dml.load(Ordering::Relaxed) && !command.load(Ordering::Relaxed) && conn.total_changes() != before { direct } else { 0 };
             return Ok(QueryResult {
                 binary_cells: Vec::new(),
+                large_values: Vec::new(),
                 columns: vec![],
                 rows: vec![],
                 rows_affected: Some(affected as u64),
@@ -136,7 +137,7 @@ fn sqlite_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<Q
             rows.push(out);
         }
 
-        Ok(QueryResult { binary_cells, columns, rows, rows_affected: None, truncated })
+        Ok(QueryResult { binary_cells, large_values: Vec::new(), columns, rows, rows_affected: None, truncated })
 }
 
 #[async_trait]

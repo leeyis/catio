@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// 查询结果列（区别于前端 schema 浏览的 TableCol）。
@@ -11,6 +11,26 @@ pub struct ColumnInfo {
     pub pk: bool,
 }
 
+/// Out-of-band handle describing an externalized large cell (> 64 KiB) at a UI RPC exit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeValueRef {
+    pub handle_id: String,
+    pub byte_length: u64,
+    pub mime_hint: String,
+    pub is_binary: bool,
+}
+
+/// Page-local coordinate + `LargeValueRef` metadata for a truncated cell in `QueryResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeValueCell {
+    pub row: usize,
+    pub column: usize,
+    #[serde(flatten)]
+    pub value_ref: LargeValueRef,
+}
+
 /// 通用查询结果：行=与 columns 对齐的有序值数组。
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +40,10 @@ pub struct QueryResult {
     /// Actual binary storage, not inferred from display text; coordinates are page-local.
     /// Out-of-band metadata cannot collide with genuine JSON objects or hex-looking text.
     pub binary_cells: Vec<[usize; 2]>,
+    /// Externalized large values (> 64 KiB) populated ONLY at UI display RPC exits.
+    /// Raw Driver queries / exports / transfers / MCP leave this empty with full values intact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub large_values: Vec<LargeValueCell>,
     pub rows_affected: Option<u64>,
     pub truncated: bool,
 }

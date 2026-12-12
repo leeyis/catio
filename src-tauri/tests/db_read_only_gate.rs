@@ -46,6 +46,7 @@ impl Driver for StubNonSqlDriver {
     async fn query(&self, _sql: &str, _max_rows: u32) -> Result<QueryResult, DbError> {
         Ok(QueryResult {
             binary_cells: vec![],
+            large_values: vec![],
             columns: vec![],
             rows: vec![],
             rows_affected: Some(1),

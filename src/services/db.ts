@@ -1048,3 +1048,63 @@ export async function testConnectionInfo(args: DbConnectArgs): Promise<Connectio
   if (!isTauri() && !isServer()) throw new Error('Connection diagnostics require an active backend')
   return rpc<ConnectionTestInfo>('db_test_connection_info', { args })
 }
+
+// ---- Large-value chunked streaming & download (WU-04) ----
+
+export interface LargeValueChunk {
+  handleId: string
+  offset: number
+  length: number
+  totalBytes: number
+  isBinary: boolean
+  mimeHint: string
+  hasMore: boolean
+  dataBase64: string
+  text?: string
+}
+
+export interface LargeValueDownloadResult {
+  byteLength: number
+  mimeHint: string
+  path?: string
+  downloadToken?: string
+  downloadUrl?: string
+}
+
+export async function readLargeValueChunk(
+  connId: string,
+  handleId: string,
+  offset: number,
+  length: number,
+): Promise<LargeValueChunk> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Reading large value chunks requires an active backend')
+  }
+  return rpc<LargeValueChunk>('db_read_large_value_chunk', {
+    connId,
+    handleId,
+    offset,
+    length,
+  })
+}
+
+export async function downloadLargeValue(
+  connId: string,
+  handleId: string,
+  path?: string,
+): Promise<LargeValueDownloadResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Downloading large values requires an active backend')
+  }
+  const args: Record<string, unknown> = { connId, handleId }
+  if (path !== undefined) args.path = path
+  return rpc<LargeValueDownloadResult>('db_download_large_value', args)
+}
+
+export async function releaseLargeValue(
+  connId: string,
+  handleId: string,
+): Promise<void> {
+  if (!isTauri() && !isServer()) return
+  await rpc<void>('db_release_large_value', { connId, handleId })
+}

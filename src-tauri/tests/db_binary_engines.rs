@@ -85,3 +85,86 @@ async fn rqlite_transaction_failure_restores_original_data() {
     roundtrip(ConnectArgs{host:String::new(),user:"sa".into(),secret:Some(String::new()),driver_profile:Some("h2".into()),
         database:Some("mem:typed_binary;DB_CLOSE_DELAY=-1".into()),..args(DatabaseType::Jdbc)}).await;
 }
+
+async fn large_blob_streaming_roundtrip(a: ConnectArgs) {
+    use base64::Engine as _;
+    use catio_lib::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD;
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::DbError;
+    use ring::digest::{digest, SHA256};
+
+    const BLOB_SIZE: usize = 2 * 1024 * 1024;
+    const CHUNK_SIZE: u64 = 64 * 1024;
+    let db = a.db_type;
+    let payload: Vec<u8> = (0..BLOB_SIZE).map(|i| ((i.wrapping_mul(73).wrapping_add(29)) & 0xff) as u8).collect();
+    let expected_sha = digest(&SHA256, &payload);
+    let mut hex_str = String::with_capacity(2 + payload.len() * 2);
+    hex_str.push_str("0x");
+    for b in &payload {
+        use std::fmt::Write;
+        let _ = write!(&mut hex_str, "{b:02x}");
+    }
+
+    let d = connect(&a).await.unwrap();
+    let table = format!("catio_large_blob_{}", std::process::id());
+    let q = |s: &str| quote_ident(db, s);
+    let col_type = match db {
+        DatabaseType::Postgres => "BYTEA",
+        DatabaseType::Mysql => "LONGBLOB",
+        _ => "BLOB",
+    };
+    let _ = d.query(&format!("DROP TABLE IF EXISTS {}", q(&table)), 0).await;
+    d.query(&format!("CREATE TABLE {} ({} INTEGER PRIMARY KEY, {} {col_type})", q(&table), q("id"), q("payload")), 0).await.unwrap();
+
+    let insert: EditRequest = serde_json::from_value(json!({
+        "table": table,
+        "kind": "insert",
+        "pk": [],
+        "cells": [["id", 1], ["payload", hex_str]],
+        "binaryColumns": ["payload"]
+    })).unwrap();
+    assert_eq!(write_ops::apply_edits(d.as_ref(), &[insert]).await.unwrap(), 1);
+
+    let mut ui_res = d.query(&format!("SELECT {}, {} FROM {} WHERE {} = 1", q("id"), q("payload"), q(&table), q("id")), 10).await.unwrap();
+    assert_eq!(ui_res.rows[0][1].as_str().unwrap().len(), 2 + BLOB_SIZE * 2, "raw driver query must not truncate");
+
+    let mgr = ConnManager::default();
+    let conn_id = format!("conn-large-{db:?}");
+    mgr.insert(conn_id.clone(), std::sync::Arc::from(d)).await;
+    mgr.externalize_large_values(&conn_id, None, &mut ui_res, DEFAULT_LARGE_VALUE_THRESHOLD);
+    assert_eq!(ui_res.large_values.len(), 1);
+    let handle_id = ui_res.large_values[0].value_ref.handle_id.clone();
+
+    let mut assembled = Vec::with_capacity(BLOB_SIZE);
+    let mut offset = 0u64;
+    loop {
+        let chunk = mgr.read_large_value_chunk(&conn_id, None, &handle_id, offset, CHUNK_SIZE).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&chunk.data_base64).unwrap();
+        assembled.extend_from_slice(&bytes);
+        offset += chunk.length;
+        if !chunk.has_more { break; }
+    }
+    assert_eq!(assembled.len(), BLOB_SIZE);
+    assert_eq!(digest(&SHA256, &assembled).as_ref(), expected_sha.as_ref());
+
+    // Cleanup table before disconnect
+    let drv = mgr.get(&conn_id).await.unwrap();
+    let _ = drv.query(&format!("DROP TABLE {}", q(&table)), 0).await;
+    drop(drv);
+
+    assert!(mgr.remove(&conn_id).await);
+    let err = mgr.read_large_value_chunk(&conn_id, None, &handle_id, 0, CHUNK_SIZE).unwrap_err();
+    assert!(matches!(err, DbError::NotFound(_)), "stale handle after disconnect must fail with NotFound: {err:?}");
+}
+
+#[tokio::test]
+async fn sqlite_large_blob_chunked_sha256_and_disconnect() {
+    large_blob_streaming_roundtrip(args(DatabaseType::Sqlite)).await;
+}
+
+#[tokio::test]
+async fn postgres_large_blob_chunked_sha256_and_disconnect() {
+    if let Some(a) = external(DatabaseType::Postgres, "CATIO_TEST_PG_URL") {
+        large_blob_streaming_roundtrip(a).await;
+    }
+}

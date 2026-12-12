@@ -319,7 +319,8 @@ pub async fn db_query(conn_id: String, sql: String, max_rows: Option<u32>, defau
     conn_name: Option<String>, engine: Option<String>, profile_id: Option<String>, execution_id: Option<String>, timeout_ms: Option<u64>, query_session_id: Option<String>,
     mgr: tauri::State<'_, ConnManager>, app: tauri::AppHandle) -> Result<QueryResult, DbError> {
     let started = Instant::now();
-    let result = mgr.query_in_session(&conn_id, &sql, max_rows.unwrap_or(1000), default_namespace.as_deref(), execution_id.as_deref(), timeout_ms, query_session_id.as_deref()).await?;
+    let mut result = mgr.query_in_session(&conn_id, &sql, max_rows.unwrap_or(1000), default_namespace.as_deref(), execution_id.as_deref(), timeout_ms, query_session_id.as_deref()).await?;
+    mgr.externalize_large_values(&conn_id, None, &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
     let dur = format!("{}ms", started.elapsed().as_millis());
 
     // Best-effort: record a history entry on success. Never fail the query if
@@ -776,9 +777,14 @@ pub async fn db_duplicate_table_structure(conn_id: String, schema: Option<String
 #[tauri::command]
 pub async fn db_query_page(conn_id: String, sql: String, limit: u32, offset: u32, default_namespace: Option<String>, query_session_id: Option<String>,
     mgr: tauri::State<'_, ConnManager>) -> Result<QueryResult, DbError> {
-    if let Some(session)=query_session_id {return mgr.query_page_in_session(&conn_id,&session,&sql,limit,offset,default_namespace.as_deref()).await;}
-    let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id))?;
-    drv.paginated_query_with_default_namespace(&sql, limit, offset, default_namespace.as_deref()).await
+    let mut result = if let Some(session) = query_session_id {
+        mgr.query_page_in_session(&conn_id, &session, &sql, limit, offset, default_namespace.as_deref()).await?
+    } else {
+        let drv = mgr.get(&conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+        drv.paginated_query_with_default_namespace(&sql, limit, offset, default_namespace.as_deref()).await?
+    };
+    mgr.externalize_large_values(&conn_id, None, &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
+    Ok(result)
 }
 
 /// 执行计划(EXPLAIN)。按连接的引擎方言拼出 EXPLAIN (FORMAT JSON) / EXPLAIN
@@ -808,8 +814,10 @@ pub async fn db_explain(conn_id: String, sql: String, default_namespace: Option<
 #[tauri::command]
 pub async fn db_table_preview(conn_id: String, schema: Option<String>, table: String,
     limit: u32, offset: u32, mgr: tauri::State<'_, ConnManager>) -> Result<QueryResult, DbError> {
-    let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id))?;
-    drv.table_data(schema.as_deref(), &table, limit, offset).await
+    let drv = mgr.get(&conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+    let mut result = drv.table_data(schema.as_deref(), &table, limit, offset).await?;
+    mgr.externalize_large_values(&conn_id, None, &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
+    Ok(result)
 }
 
 /// 服务端 WHERE / ORDER BY 的表数据查询(对齐 dbx 网格的 whereFilterInput/orderByInput)。
@@ -826,8 +834,57 @@ pub async fn db_table_preview(conn_id: String, schema: Option<String>, table: St
 pub async fn db_table_query(conn_id: String, schema: Option<String>, table: String,
     where_clause: Option<String>, order_by: Option<String>, limit: u32, offset: u32,
     mgr: tauri::State<'_, ConnManager>) -> Result<QueryResult, DbError> {
-    let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id))?;
-    drv.table_query(schema.as_deref(), &table, where_clause.as_deref(), order_by.as_deref(), limit, offset).await
+    let drv = mgr.get(&conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+    let mut result = drv.table_query(schema.as_deref(), &table, where_clause.as_deref(), order_by.as_deref(), limit, offset).await?;
+    mgr.externalize_large_values(&conn_id, None, &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
+    Ok(result)
+}
+
+// ── Large-value chunked read / download / release (WU-04) ────────────────────
+
+#[tauri::command]
+pub async fn db_read_large_value_chunk(
+    conn_id: String,
+    handle_id: String,
+    offset: u64,
+    length: u64,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::large_value::LargeValueChunk, DbError> {
+    mgr.read_large_value_chunk(&conn_id, None, &handle_id, offset, length)
+}
+
+#[tauri::command]
+pub async fn db_download_large_value(
+    conn_id: String,
+    handle_id: String,
+    path: Option<String>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::large_value::LargeValueDownloadResult, DbError> {
+    let dest = path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| DbError::QueryFailed("destination path is required in desktop mode".into()))?;
+    let (data, mime_hint, _is_binary) = mgr.read_large_value_all(&conn_id, None, &handle_id)?;
+    let byte_length = data.len() as u64;
+    tokio::fs::write(&dest, &*data)
+        .await
+        .map_err(|e| DbError::Io(e.to_string()))?;
+    Ok(crate::db::large_value::LargeValueDownloadResult {
+        byte_length,
+        mime_hint,
+        path: Some(dest),
+        download_token: None,
+        download_url: None,
+    })
+}
+
+#[tauri::command]
+pub async fn db_release_large_value(
+    conn_id: String,
+    handle_id: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<(), DbError> {
+    mgr.release_large_value(&conn_id, None, &handle_id)
 }
 
 /// Write `contents` to `path` on disk. Used by the grid's CSV/JSON export, which

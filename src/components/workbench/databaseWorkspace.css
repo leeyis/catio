@@ -93,6 +93,25 @@
 .db-record-field-label small { color:var(--text-faint); font-size:10px; margin-left:auto; overflow-wrap:anywhere; }
 .db-record-field pre { margin:0; font-size:12px; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65; color:var(--text-primary); }
 .db-record-type { display:inline-flex; font-size:9px; color:var(--text-tertiary); border:1px solid var(--border-hairline); padding:1px 4px; border-radius:3px; margin-bottom:5px; }
+/* Large value capsule (BYTEA / TEXT) — fixed-track safe, monochrome restrained, WCAG >= 4.5:1 */
+.db-large-val-pill {
+  display:inline-flex; align-items:center; gap:4px; flex:none; max-width:100%;
+  padding:2px 7px; border-radius:4px; border:1px solid var(--border-hairline);
+  background:var(--surface-sunken); color:var(--text-primary);
+  font-size:11px; line-height:1.3; font-weight:500; white-space:nowrap; cursor:pointer;
+}
+.db-large-val-pill:hover { background:var(--surface-subtle); border-color:var(--border-hairline-alt); }
+.db-large-val-pill:focus-visible { outline:1.5px solid var(--accent-primary); outline-offset:1px; }
+/* Dirty cell top-right 4px amber dot (zero left vertical stripe per §1.1 #3) */
+.db-grid-cell-edited { position:relative; }
+.db-grid-cell-edited::after {
+  content:''; position:absolute; top:4px; right:4px; width:4px; height:4px;
+  border-radius:999px; background:var(--signal-amber); pointer-events:none;
+}
+.db-grid-cell-edited:hover::after { display:none; }
+.db-grid-cell-edited .cell-revert { opacity:0; transition:opacity .12s; }
+.db-grid-cell-edited:hover .cell-revert,
+.db-grid-cell-edited:focus-within .cell-revert { opacity:1; }
 @container (max-width:720px) {
   .db-query-actions .db-action-label { display:none; }
   .db-query-actions .btn.db-secondary-action { width:29px; padding:0; justify-content:center; }

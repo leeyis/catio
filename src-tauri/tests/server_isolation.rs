@@ -349,3 +349,177 @@ async fn web_mode_blocks_host_file_db_catio_db_cert_paths_custom_jdbc_and_duckdb
     })).await;
     assert_eq!(st, 400, "web DuckDB must block host file reads: {read_err}");
 }
+
+#[tokio::test]
+async fn bob_cannot_access_alices_large_value_handle_or_download_token_and_web_rejects_path() {
+    use ring::digest::{digest, SHA256};
+
+    let base = start().await;
+    let (alice, bob) = alice_and_bob(&base).await;
+
+    // 1. Alice connects to SQLite :memory: and inserts a 128 KiB deterministic BLOB (> 64 KiB threshold).
+    let (st, alice_conn_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{alice_conn_body}");
+    let alice_conn = alice_conn_body["connId"].as_str().unwrap().to_string();
+
+    let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 53 + 11) & 0xff) as u8).collect();
+    let expected_sha = digest(&SHA256, &payload);
+    let mut hex_literal = String::with_capacity(payload.len() * 2);
+    for b in &payload {
+        use std::fmt::Write;
+        let _ = write!(&mut hex_literal, "{b:02x}");
+    }
+
+    let (st, _) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_conn,
+        "sql": "CREATE TABLE lv_blobs (id INTEGER PRIMARY KEY, data BLOB)"
+    })).await;
+    assert_eq!(st, 200);
+
+    let (st, _) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_conn,
+        "sql": format!("INSERT INTO lv_blobs (id, data) VALUES (1, X'{hex_literal}')")
+    })).await;
+    assert_eq!(st, 200);
+
+    // 2. Alice queries via UI exit `db_query` -> externalized handleId + truncated preview.
+    let (st, query_res) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_conn,
+        "sql": "SELECT id, data FROM lv_blobs WHERE id = 1"
+    })).await;
+    assert_eq!(st, 200, "{query_res}");
+    let large_values = query_res["largeValues"].as_array().expect("largeValues array");
+    assert_eq!(large_values.len(), 1, "{query_res}");
+    let handle_id = large_values[0]["handleId"].as_str().unwrap().to_string();
+    assert_eq!(large_values[0]["byteLength"].as_u64(), Some(128 * 1024));
+    assert_eq!(large_values[0]["isBinary"].as_bool(), Some(true));
+
+    // 3. Web mode MUST reject passing a local filesystem `path` to `db_download_large_value`.
+    let (st, path_err) = invoke(&alice, &base, "db_download_large_value", json!({
+        "connId": alice_conn,
+        "handleId": handle_id,
+        "path": "/tmp/should-be-blocked.bin"
+    })).await;
+    assert_eq!(st, 400, "web mode must reject local path: {path_err}");
+    assert_eq!(path_err["kind"], "Unsupported", "{path_err}");
+
+    // 4. Alice requests a Web downloadToken (no path).
+    let (st, dl_res) = invoke(&alice, &base, "db_download_large_value", json!({
+        "connId": alice_conn,
+        "handleId": handle_id
+    })).await;
+    assert_eq!(st, 200, "{dl_res}");
+    let token = dl_res["downloadToken"].as_str().expect("downloadToken").to_string();
+    assert!(token.len() >= 32);
+
+    // 5. Bob opens his own connection and tries using Alice's handleId with BOTH Alice's connId and Bob's own connId.
+    let (st, bob_conn_body) = invoke(&bob, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{bob_conn_body}");
+    let bob_conn = bob_conn_body["connId"].as_str().unwrap().to_string();
+
+    for target_conn in [&alice_conn, &bob_conn] {
+        let (st, body) = invoke(&bob, &base, "db_read_large_value_chunk", json!({
+            "connId": target_conn,
+            "handleId": handle_id,
+            "offset": 0,
+            "length": 65536
+        })).await;
+        assert!(st == 403 || st == 404, "bob chunk read via {target_conn} must be 403/404, got {st}: {body}");
+
+        let (st, body) = invoke(&bob, &base, "db_download_large_value", json!({
+            "connId": target_conn,
+            "handleId": handle_id
+        })).await;
+        assert!(st == 403 || st == 404, "bob download via {target_conn} must be 403/404, got {st}: {body}");
+
+        let (st, body) = invoke(&bob, &base, "db_release_large_value", json!({
+            "connId": target_conn,
+            "handleId": handle_id
+        })).await;
+        assert!(st == 403 || st == 404, "bob release via {target_conn} must be 403/404, got {st}: {body}");
+    }
+
+    // 6. Bob tries GET /api/db/large-value/:token -> MUST return 403/404 and NOT consume Alice's token!
+    let bob_dl = bob.get(format!("{base}/api/db/large-value/{token}")).send().await.unwrap();
+    let bob_st = bob_dl.status().as_u16();
+    assert!(bob_st == 403 || bob_st == 404, "bob GET large-value token must be 403/404, got {bob_st}");
+
+    // 7. Unauthenticated client tries GET /api/db/large-value/:token -> 401.
+    let anon = jar();
+    let anon_dl = anon.get(format!("{base}/api/db/large-value/{token}")).send().await.unwrap();
+    assert_eq!(anon_dl.status().as_u16(), 401);
+
+    // 8. Alice's own GET /api/db/large-value/:token succeeds and streams exact bytes matching SHA-256!
+    let alice_dl = alice.get(format!("{base}/api/db/large-value/{token}")).send().await.unwrap();
+    assert_eq!(alice_dl.status().as_u16(), 200);
+    let downloaded = alice_dl.bytes().await.unwrap();
+    assert_eq!(downloaded.len(), payload.len());
+    assert_eq!(digest(&SHA256, &downloaded).as_ref(), expected_sha.as_ref());
+
+    // 9. One-time token cannot be replayed after consumption -> 404.
+    let replay = alice.get(format!("{base}/api/db/large-value/{token}")).send().await.unwrap();
+    assert_eq!(replay.status().as_u16(), 404);
+
+    // 10. Alice can explicitly release her handle; subsequent read fails with 404.
+    let (st, _) = invoke(&alice, &base, "db_release_large_value", json!({
+        "connId": alice_conn,
+        "handleId": handle_id
+    })).await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(&alice, &base, "db_read_large_value_chunk", json!({
+        "connId": alice_conn,
+        "handleId": handle_id,
+        "offset": 0,
+        "length": 1024
+    })).await;
+    assert!(st == 403 || st == 404, "released handle must return 404, got {st}");
+}
+
+#[tokio::test]
+async fn user_delete_immediately_invalidates_large_value_handles_and_tokens() {
+    let base = start().await;
+    let (admin, bob) = admin_and_bob(&base).await;
+
+    let (st, bob_conn_body) = invoke(&bob, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{bob_conn_body}");
+    let bob_conn = bob_conn_body["connId"].as_str().unwrap().to_string();
+
+    let (st, qres) = invoke(&bob, &base, "db_query", json!({
+        "connId": bob_conn,
+        "sql": "SELECT zeroblob(80000) AS big_blob"
+    })).await;
+    assert_eq!(st, 200, "{qres}");
+    let handle_id = qres["largeValues"][0]["handleId"].as_str().unwrap().to_string();
+    let (st, dl_res) = invoke(&bob, &base, "db_download_large_value", json!({
+        "connId": bob_conn,
+        "handleId": handle_id
+    })).await;
+    assert_eq!(st, 200, "{dl_res}");
+    let token = dl_res["downloadToken"].as_str().unwrap().to_string();
+
+    // Find bob's user id and delete bob as admin.
+    let (st, users) = invoke(&admin, &base, "user_list", json!({})).await;
+    assert_eq!(st, 200, "{users}");
+    let bob_id = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "bob")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (st, del_res) = invoke(&admin, &base, "user_delete", json!({ "id": bob_id })).await;
+    assert_eq!(st, 200, "{del_res}");
+
+    // Bob's session & token are both invalidated immediately (401 for deleted session, 404 for purged token if tried by admin).
+    let bob_resp = bob.get(format!("{base}/api/db/large-value/{token}")).send().await.unwrap();
+    assert_eq!(bob_resp.status().as_u16(), 401);
+    let admin_resp = admin.get(format!("{base}/api/db/large-value/{token}")).send().await.unwrap();
+    assert_eq!(admin_resp.status().as_u16(), 404, "user_delete must immediately purge download tokens");
+}

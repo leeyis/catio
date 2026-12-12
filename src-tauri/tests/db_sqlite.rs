@@ -54,3 +54,82 @@ async fn sqlite_edit_roundtrip() {
     let r = drv.query("SELECT name FROM t WHERE id = 1", 1).await.unwrap();
     assert_eq!(r.rows[0][0], serde_json::json!("new"));
 }
+
+#[tokio::test]
+async fn sqlite_2mib_blob_chunked_sha256_and_disconnect_cleanup() {
+    use base64::Engine as _;
+    use catio_lib::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD;
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::DbError;
+    use ring::digest::{digest, SHA256};
+
+    const BLOB_SIZE: usize = 2 * 1024 * 1024;
+    const CHUNK_SIZE: u64 = 64 * 1024;
+    let payload: Vec<u8> = (0..BLOB_SIZE).map(|i| ((i.wrapping_mul(131).wrapping_add(17)) & 0xff) as u8).collect();
+    let expected_sha = digest(&SHA256, &payload);
+    let mut hex_literal = String::with_capacity(payload.len() * 2);
+    for b in &payload {
+        use std::fmt::Write;
+        let _ = write!(&mut hex_literal, "{b:02x}");
+    }
+
+    let drv = connect(&mem_args()).await.expect("connect");
+    drv.query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)", 0).await.unwrap();
+    drv.query(&format!("INSERT INTO blobs (id, data) VALUES (1, X'{hex_literal}')"), 0).await.unwrap();
+
+    // Data integrity red line: raw Driver::query & Driver::table_data return full untruncated payload.
+    let raw_query = drv.query("SELECT id, data FROM blobs WHERE id = 1", 10).await.unwrap();
+    assert!(raw_query.large_values.is_empty());
+    let raw_hex = raw_query.rows[0][1].as_str().unwrap();
+    assert_eq!(raw_hex.len(), 2 + BLOB_SIZE * 2);
+
+    let mut ui_res = drv.table_data(Some("main"), "blobs", 10, 0).await.unwrap();
+    assert_eq!(ui_res.rows[0][1].as_str().unwrap().len(), 2 + BLOB_SIZE * 2);
+
+    let mgr = ConnManager::default();
+    let conn_id = "conn-sqlite-2m".to_string();
+    mgr.insert(conn_id.clone(), std::sync::Arc::from(drv)).await;
+
+    // UI exit externalization truncates preview and registers a 128-bit CSPRNG handle.
+    mgr.externalize_large_values(&conn_id, None, &mut ui_res, DEFAULT_LARGE_VALUE_THRESHOLD);
+    assert_eq!(ui_res.large_values.len(), 1);
+    let lv = &ui_res.large_values[0];
+    assert_eq!(lv.row, 0);
+    assert_eq!(lv.column, 1);
+    assert_eq!(lv.value_ref.byte_length, BLOB_SIZE as u64);
+    assert!(lv.value_ref.is_binary);
+    assert!(lv.value_ref.handle_id.len() >= 32);
+    assert!(ui_res.rows[0][1].as_str().unwrap().len() < 1024, "preview in UI result must be truncated");
+
+    // Reassemble 2 MiB via 64 KiB chunks and verify SHA-256 matches 100%.
+    let mut assembled = Vec::with_capacity(BLOB_SIZE);
+    let mut offset = 0u64;
+    let mut chunks = 0usize;
+    loop {
+        let chunk = mgr
+            .read_large_value_chunk(&conn_id, None, &lv.value_ref.handle_id, offset, CHUNK_SIZE)
+            .expect("chunk read");
+        assert_eq!(chunk.offset, offset);
+        assert_eq!(chunk.total_bytes, BLOB_SIZE as u64);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&chunk.data_base64)
+            .expect("base64 chunk");
+        assert_eq!(decoded.len() as u64, chunk.length);
+        assembled.extend_from_slice(&decoded);
+        offset += chunk.length;
+        chunks += 1;
+        if !chunk.has_more {
+            break;
+        }
+    }
+    assert_eq!(chunks, 32);
+    assert_eq!(assembled.len(), BLOB_SIZE);
+    assert_eq!(digest(&SHA256, &assembled).as_ref(), expected_sha.as_ref());
+
+    // After disconnect (`mgr.remove`), reading the old handleId returns NotFound.
+    assert!(mgr.remove(&conn_id).await);
+    let err = mgr
+        .read_large_value_chunk(&conn_id, None, &lv.value_ref.handle_id, 0, CHUNK_SIZE)
+        .unwrap_err();
+    assert!(matches!(err, DbError::NotFound(_)), "expected NotFound after disconnect, got {err:?}");
+}

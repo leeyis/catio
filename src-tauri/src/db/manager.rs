@@ -10,6 +10,9 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::db::driver::{ConnectArgs, Driver};
+use crate::db::large_value::{
+    LargeValueAccessError, LargeValueChunk, LargeValueStore,
+};
 use crate::db::query_control::{QueryGuard, RunningQueries};
 use crate::db::query_session::{QuerySessionInfo, TransactionAction, TransactionState};
 use crate::db::query_session_registry::{QuerySessions, SESSION_LEASE_SECONDS};
@@ -61,6 +64,7 @@ pub struct ConnManager {
     pub conns: Arc<Mutex<HashMap<String, Arc<dyn Driver>>>>,
     safety: Arc<parking_lot::Mutex<HashMap<String, Arc<ConnectionSafetyState>>>>,
     meta: Arc<parking_lot::Mutex<HashMap<String, ConnectionMeta>>>,
+    large_values: Arc<LargeValueStore>,
     pub running: RunningQueries,
     pub sessions: QuerySessions,
 }
@@ -72,6 +76,7 @@ impl Default for ConnManager {
             conns: Arc::new(Mutex::new(HashMap::new())),
             safety: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             meta: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            large_values: Arc::new(LargeValueStore::default()),
             sessions: QuerySessions::new(running.clone()),
             running,
         }
@@ -147,6 +152,7 @@ impl ConnManager {
             let weak_conns = Arc::downgrade(&self.conns);
             let weak_safety = Arc::downgrade(&self.safety);
             let weak_meta = Arc::downgrade(&self.meta);
+            let weak_large_values = Arc::downgrade(&self.large_values);
             let running = self.running.clone();
             let sessions = self.sessions.clone();
             let activity = last_activity.clone();
@@ -193,6 +199,9 @@ impl ConnManager {
                             }
                             if let Some(st) = safety_arc.lock().remove(&conn_id) {
                                 st.revoke();
+                            }
+                            if let Some(lv) = weak_large_values.upgrade() {
+                                lv.remove_for_connection(&conn_id);
                             }
                             let removed = conns_arc.lock().await.remove(&conn_id);
                             running.cancel_connection(&conn_id);
@@ -482,6 +491,8 @@ impl ConnManager {
         if let Some(state) = self.safety.lock().remove(id) {
             state.revoke();
         }
+        // Deterministically purge all large-value handles & download tokens bound to this connection.
+        self.large_values.remove_for_connection(id);
         // Dropping ConnectionMeta aborts any keepalive/idle watchdog immediately.
         self.meta.lock().remove(id);
 
@@ -898,5 +909,98 @@ impl ConnManager {
             return Err(DbError::NotFound(connection.into()));
         }
         self.running.cancel(&format!("metadata:{connection}"), execution)
+    }
+
+    // ── Large-value externalization & streaming (WU-04) ──────────────────────
+
+    /// Externalize oversized cells (`> threshold_bytes`) at UI display RPC exits only.
+    pub fn externalize_large_values(
+        &self,
+        conn_id: &str,
+        owner_id: Option<i64>,
+        result: &mut QueryResult,
+        threshold_bytes: usize,
+    ) {
+        self.large_values
+            .externalize_query_result(conn_id, owner_id, result, threshold_bytes);
+    }
+
+    pub fn read_large_value_chunk(
+        &self,
+        conn_id: &str,
+        owner_id: Option<i64>,
+        handle_id: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<LargeValueChunk, DbError> {
+        self.large_values
+            .read_chunk(conn_id, owner_id, handle_id, offset, length)
+            .map_err(DbError::from)
+    }
+
+    pub fn read_large_value_chunk_checked(
+        &self,
+        conn_id: &str,
+        owner_id: Option<i64>,
+        handle_id: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<LargeValueChunk, LargeValueAccessError> {
+        self.large_values
+            .read_chunk(conn_id, owner_id, handle_id, offset, length)
+    }
+
+    pub fn read_large_value_all(
+        &self,
+        conn_id: &str,
+        owner_id: Option<i64>,
+        handle_id: &str,
+    ) -> Result<(Arc<Vec<u8>>, String, bool), DbError> {
+        self.large_values
+            .read_all(conn_id, owner_id, handle_id)
+            .map_err(DbError::from)
+    }
+
+    pub fn issue_large_value_download_token_checked(
+        &self,
+        conn_id: &str,
+        owner_id: Option<i64>,
+        handle_id: &str,
+    ) -> Result<(String, u64, String), LargeValueAccessError> {
+        self.large_values
+            .issue_download_token(conn_id, owner_id, handle_id)
+    }
+
+    pub fn consume_large_value_download_token(
+        &self,
+        token: &str,
+        requester_owner_id: Option<i64>,
+    ) -> Result<(Arc<Vec<u8>>, String, bool), LargeValueAccessError> {
+        self.large_values
+            .consume_download_token(token, requester_owner_id)
+    }
+
+    pub fn release_large_value(
+        &self,
+        conn_id: &str,
+        owner_id: Option<i64>,
+        handle_id: &str,
+    ) -> Result<(), DbError> {
+        self.large_values
+            .release(conn_id, owner_id, handle_id)
+            .map_err(DbError::from)
+    }
+
+    pub fn release_large_value_checked(
+        &self,
+        conn_id: &str,
+        owner_id: Option<i64>,
+        handle_id: &str,
+    ) -> Result<(), LargeValueAccessError> {
+        self.large_values.release(conn_id, owner_id, handle_id)
+    }
+
+    pub fn remove_large_values_for_owner(&self, owner_id: i64) -> usize {
+        self.large_values.remove_for_owner(owner_id)
     }
 }

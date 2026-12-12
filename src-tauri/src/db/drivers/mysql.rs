@@ -382,6 +382,7 @@ async fn mysql_query_on_conn(
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         return Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
             binary_cells: Vec::new(),
+            large_values: Vec::new(),
             columns: vec![],
             rows: vec![],
             rows_affected: Some(affected),
@@ -421,7 +422,7 @@ async fn mysql_query_on_conn(
 
     }
     result.drop_result().await.map_err(|e| DbError::QueryFailed(e.to_string()))?;
-    Ok(crate::db::typed_value::mark_binary_columns(QueryResult { binary_cells: Vec::new(), columns, rows, rows_affected: None, truncated }))
+    Ok(crate::db::typed_value::mark_binary_columns(QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected: None, truncated }))
 }
 
 fn quote_mysql_ident(s: &str) -> String {
