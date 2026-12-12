@@ -166,6 +166,140 @@ impl Driver for SqliteDriver {
         }).await.map_err(|e| DbError::QueryFailed(e.to_string()))?
     }
 
+    async fn exec_checked_dml_batch(
+        &self,
+        statements: &[crate::db::driver::CheckedStatement],
+    ) -> Result<Vec<u64>, DbError> {
+        let validated = crate::db::driver::validate_checked_dml_statements(DatabaseType::Sqlite, statements)?;
+        if validated.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.blocking_lock();
+            let tx = conn.transaction().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let mut counts = Vec::with_capacity(validated.len());
+            for (idx, (sql, expected)) in validated.iter().enumerate() {
+                let affected = tx
+                    .execute(sql.as_str(), [])
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))? as u64;
+                if let Err(err) = crate::db::driver::check_expected_rows(idx, affected, *expected) {
+                    let _ = tx.rollback();
+                    return Err(err);
+                }
+                counts.push(affected);
+            }
+            tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            Ok(counts)
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn table_has_row_identity(&self, schema: Option<&str>, table: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().await;
+        let ns = schema.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("main");
+        let safe_ns = ns.replace('"', "\"\"");
+        let safe_table = table.replace('"', "\"\"");
+
+        // Must be a real table (not a view) and NOT declared WITHOUT ROWID.
+        let ddl: Option<String> = conn
+            .query_row(
+                &format!("SELECT sql FROM \"{safe_ns}\".sqlite_master WHERE type = 'table' AND name = ?1"),
+                [table],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        let Some(ddl) = ddl else {
+            return Ok(false);
+        };
+        if ddl.to_ascii_uppercase().contains("WITHOUT ROWID") {
+            return Ok(false);
+        }
+
+        // Only expose hidden _rowid_ when the table has NO explicit primary key and no colliding column name.
+        let mut info = conn
+            .prepare(&format!("PRAGMA \"{safe_ns}\".table_info(\"{safe_table}\")"))
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let cols: Vec<(String, i32)> = info
+            .query_map([], |row| Ok((row.get::<_, String>("name")?, row.get::<_, i32>("pk")?)))
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        if cols.is_empty()
+            || cols.iter().any(|(_, pk)| *pk > 0)
+            || cols.iter().any(|(name, _)| {
+                let low = name.to_ascii_lowercase();
+                matches!(low.as_str(), "__rowid" | "__ctid" | "_rowid_")
+            })
+        {
+            return Ok(false);
+        }
+
+        // Confirm SQLite actually exposes `_rowid_` on this table (excludes virtual tables without rowid).
+        let probe = format!("SELECT _rowid_ FROM \"{safe_ns}\".\"{safe_table}\" LIMIT 0");
+        let ok = conn.prepare(&probe).is_ok();
+        Ok(ok)
+    }
+
+    async fn validate_virtual_row_key(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        pk_columns: &[&str],
+    ) -> Result<(), DbError> {
+        let uses_rowid = pk_columns.iter().any(|c| {
+            matches!(c.to_ascii_lowercase().as_str(), "_rowid_" | "rowid" | "oid")
+        });
+        if !uses_rowid {
+            return Ok(());
+        }
+        let conn = self.conn.lock().await;
+        let ns = schema.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("main");
+        let safe_ns = ns.replace('"', "\"\"");
+        let safe_table = table.replace('"', "\"\"");
+
+        // If the user actually declared a real column with that name, allow it.
+        let mut info = conn
+            .prepare(&format!("PRAGMA \"{safe_ns}\".table_info(\"{safe_table}\")"))
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let declared: Vec<String> = info
+            .query_map([], |row| row.get::<_, String>("name"))
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let all_real = pk_columns
+            .iter()
+            .filter(|c| matches!(c.to_ascii_lowercase().as_str(), "_rowid_" | "rowid" | "oid"))
+            .all(|c| declared.iter().any(|d| d.eq_ignore_ascii_case(c)));
+        if all_real {
+            return Ok(());
+        }
+
+        let ddl: Option<String> = conn
+            .query_row(
+                &format!("SELECT sql FROM \"{safe_ns}\".sqlite_master WHERE type = 'table' AND name = ?1"),
+                [table],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        if ddl.as_deref().is_some_and(|s| s.to_ascii_uppercase().contains("WITHOUT ROWID")) {
+            return Err(DbError::Unsupported(
+                "SQLite WITHOUT ROWID tables do not support _rowid_ writes; use the explicit primary key".into(),
+            ));
+        }
+        let probe = format!("SELECT _rowid_ FROM \"{safe_ns}\".\"{safe_table}\" LIMIT 0");
+        let probe_ok = conn.prepare(&probe).is_ok();
+        if !probe_ok {
+            return Err(DbError::Unsupported(
+                "This SQLite table does not expose a writable _rowid_ locator".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn supports_query_cancel(&self) -> bool { true }
     fn close(&self) {self.closed.store(true,std::sync::atomic::Ordering::SeqCst);}
     async fn fork_query_session(&self) -> Result<Arc<dyn Driver>,DbError> {

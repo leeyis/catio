@@ -467,6 +467,10 @@ impl Driver for GuardedDriver {
         self.inner.db_type()
     }
 
+    fn driver_profile(&self) -> Option<&str> {
+        self.inner.driver_profile()
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
@@ -585,6 +589,39 @@ impl Driver for GuardedDriver {
         } else {
             self.inner.exec_statement_batch(statements).await
         }
+    }
+
+    async fn exec_checked_dml_batch(
+        &self,
+        statements: &[crate::db::driver::CheckedStatement],
+    ) -> Result<Vec<u64>, DbError> {
+        self.safety
+            .assert_write_allowed("transactional optimistic-lock batch execution", None)?;
+        if let Some(secs) = self.safety.config().write_timeout_secs.filter(|s| *s > 0) {
+            tokio::time::timeout(
+                Duration::from_secs(secs),
+                self.inner.exec_checked_dml_batch(statements),
+            )
+            .await
+            .map_err(|_| {
+                DbError::WriteTimeoutUnknownOutcome(format!(
+                    "optimistic-lock batch write timed out after {secs}s; outcome is unknown — verify database state before retrying"
+                ))
+            })?
+        } else {
+            self.inner.exec_checked_dml_batch(statements).await
+        }
+    }
+
+    async fn validate_virtual_row_key(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        pk_columns: &[&str],
+    ) -> Result<(), DbError> {
+        self.inner
+            .validate_virtual_row_key(schema, table, pk_columns)
+            .await
     }
 
     async fn paginated_query(

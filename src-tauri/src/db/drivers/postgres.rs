@@ -837,6 +837,30 @@ impl Driver for PostgresDriver {
         Ok(affected)
     }
 
+    async fn exec_checked_dml_batch(
+        &self,
+        statements: &[crate::db::driver::CheckedStatement],
+    ) -> Result<Vec<u64>, DbError> {
+        let validated = crate::db::driver::validate_checked_dml_statements(DatabaseType::Postgres, statements)?;
+        if validated.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut client = self.pool.get().await
+            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let tx = client.transaction().await.map_err(|e| pg_query_err(&e))?;
+        let mut counts = Vec::with_capacity(validated.len());
+        for (idx, (sql, expected)) in validated.iter().enumerate() {
+            let affected = tx.execute(sql.as_str(), &[]).await.map_err(|e| pg_query_err(&e))?;
+            if let Err(err) = crate::db::driver::check_expected_rows(idx, affected, *expected) {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+            counts.push(affected);
+        }
+        tx.commit().await.map_err(|e| pg_query_err(&e))?;
+        Ok(counts)
+    }
+
     async fn query_with_default_namespace(&self, sql: &str, max_rows: u32, default_namespace: Option<&str>)
         -> Result<QueryResult, DbError> {
         if self.is_query_session { return self.query_cancellable(sql,max_rows,default_namespace,tokio_util::sync::CancellationToken::new()).await; }

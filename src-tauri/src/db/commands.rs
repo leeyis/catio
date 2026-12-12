@@ -1001,11 +1001,11 @@ pub(crate) async fn export_database_core(
                 };
                 let res = drv.table_data(schema_opt, name, page, offset).await?;
                 if columns.is_empty() {
-                    // 去掉 Postgres 注入的 __ctid 隐藏列（仅用于无主键行定位，非真实列）。
+                    // 去掉 Postgres / SQLite / Oracle 注入的 __ctid/__rowid 隐藏列（仅用于无主键行定位，非真实列）。
                     columns = res.columns.iter().map(|c| c.name.clone())
-                        .filter(|c| !has_locator || c != "__ctid").collect();
+                        .filter(|c| !has_locator || !crate::db::dialect::is_internal_row_identity_column(c)).collect();
                 }
-                let ctid_idx = if has_locator { res.columns.iter().position(|c| c.name == "__ctid") } else { None };
+                let ctid_idx = if has_locator { res.columns.iter().position(|c| crate::db::dialect::is_internal_row_identity_column(&c.name)) } else { None };
                 let got = res.rows.len();
                 let base=rows.len();
                 binary_cells.extend(res.binary_cells.into_iter().filter_map(|[r,c]| {
@@ -1503,4 +1503,33 @@ mod table_query_qualify_tests {
         assert!(!table_query_should_qualify(Some("")));
         assert!(!table_query_should_qualify(Some("   ")));
     }
+}
+
+// ── WU-05: Query editability analysis & parameterized conditional batch update ─
+
+/// Analyze single-table or JOIN `SELECT` query editability and per-base-table column/PK mappings.
+#[tauri::command]
+pub async fn db_analyze_query_editability(
+    conn_id: String,
+    sql: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::dml::QueryEditabilityAnalysis, DbError> {
+    let drv = mgr.get(&conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+    crate::db::write_ops::analyze_query_editability(drv.as_ref(), &sql).await
+}
+
+/// Preview (`dryRun: true`) or execute (`dryRun: false`) a conditional batch UPDATE.
+/// Protected by `WU-02` read-only gate (`ConnManager::assert_write_allowed` + `GuardedDriver`).
+#[tauri::command]
+pub async fn db_execute_conditional_update(
+    conn_id: String,
+    req: crate::db::dml::ConditionalUpdateRequest,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::dml::ConditionalUpdateResult, DbError> {
+    if !req.dry_run {
+        mgr.assert_write_allowed(&conn_id, "conditional batch update", req.schema.as_deref())
+            .await?;
+    }
+    let drv = mgr.get(&conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+    crate::db::write_ops::execute_conditional_update(drv.as_ref(), &req).await
 }

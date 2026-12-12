@@ -58,11 +58,30 @@ fn validate_columns(names: &[String], values: &[(String, Value)]) -> Result<Hash
 pub fn edit_sql(db: DatabaseType, req: &EditRequest) -> Result<String, DbError> {
     let binary = validate_columns(&req.binary_columns, &req.cells)?;
     let binary_pk = validate_columns(req.binary_pk_columns.as_deref().unwrap_or(&[]), &req.pk)?;
+    let binary_orig = validate_columns(&req.binary_original_columns, &req.original_cells)?;
     let target = qualified_table(db, true, req.schema.as_deref(), &req.table);
     let values = req.cells.iter().map(|(name, value)| sql_value(db, value, binary.contains(name)))
         .collect::<Result<Vec<_>,_>>()?;
-    let predicates = req.pk.iter().map(|(name,value)| Ok(format!("{} = {}", quote_ident(db,name),
-        sql_value(db,value,binary_pk.contains(name))?))).collect::<Result<Vec<_>,DbError>>()?.join(" AND ");
+    let mut predicate_parts = req.pk.iter().map(|(name,value)| Ok(format!("{} = {}", quote_ident(db,name),
+        sql_value(db,value,binary_pk.contains(name))?))).collect::<Result<Vec<_>,DbError>>()?;
+    if matches!(req.kind.as_str(), "update" | "delete") && !req.original_cells.is_empty() {
+        let pk_names: HashSet<&str> = req.pk.iter().map(|(name, _)| name.as_str()).collect();
+        let mut all_binary_orig = binary_orig;
+        for col in &binary {
+            all_binary_orig.insert(col.clone());
+        }
+        for col in &binary_pk {
+            all_binary_orig.insert(col.clone());
+        }
+        let extra = crate::db::dml::build_optimistic_predicate(
+            db,
+            &req.original_cells,
+            &all_binary_orig,
+            &pk_names,
+        )?;
+        predicate_parts.extend(extra);
+    }
+    let predicates = predicate_parts.join(" AND ");
     Ok(match req.kind.as_str() {
         "insert" => format!("INSERT INTO {target} ({}) VALUES ({})", req.cells.iter().map(|(c,_)|quote_ident(db,c)).collect::<Vec<_>>().join(", "), values.join(", ")),
         "update" => format!("UPDATE {target} SET {} WHERE {predicates}", req.cells.iter().zip(values).map(|((c,_),v)|format!("{} = {v}",quote_ident(db,c))).collect::<Vec<_>>().join(", ")),

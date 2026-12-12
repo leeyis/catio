@@ -197,3 +197,97 @@ async fn http_sql_session_requires_both_connection_owner_and_matching_parent() {
     let (_,state)=rig.call(&admin,"db_query_session_status",json!({"connId":alice_conn,"querySessionId":id})).await;
     assert_eq!(state["transactionState"],"idle");
 }
+
+#[tokio::test]
+async fn web_conditional_update_and_query_editability_enforce_owner_and_readonly() {
+    let (rig, admin) = Rig::start().await;
+    let conn = rig.connection(&admin).await;
+    rig.sql(&admin, &conn, "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT)").await;
+    rig.sql(&admin, &conn, "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, status TEXT)").await;
+    rig.sql(&admin, &conn, "INSERT INTO customers VALUES (1, 'Alice'), (2, 'Bob')").await;
+    rig.sql(&admin, &conn, "INSERT INTO orders VALUES (10, 1, 'pending'), (11, 2, 'pending'), (12, 1, 'paid')").await;
+
+    // 1. Analyze JOIN query editability
+    let (st, analysis) = rig.call(&admin, "db_analyze_query_editability", json!({
+        "connId": conn,
+        "sql": "SELECT o.id AS order_id, o.status, c.id AS customer_id, c.name FROM orders o JOIN customers c ON o.customer_id = c.id"
+    })).await;
+    assert_eq!(st, 200, "{analysis}");
+    assert_eq!(analysis["editable"], true);
+    assert_eq!(analysis["isJoin"], true);
+
+    // 2. Conditional update dry-run previews without mutating
+    let cond_req = json!({
+        "table": "orders",
+        "updates": [["status", "shipped"]],
+        "filters": [{ "column": "status", "operator": "eq", "value": "pending" }],
+        "dryRun": true
+    });
+    let (st, preview) = rig.call(&admin, "db_execute_conditional_update", json!({
+        "connId": conn, "req": cond_req
+    })).await;
+    assert_eq!(st, 200, "{preview}");
+    assert_eq!(preview["dryRun"], true);
+    assert_eq!(preview["matchedRows"], 2);
+    assert_eq!(preview["affectedRows"], 0);
+
+    // 3. Injection payload in whereClause is rejected
+    let (st, _) = rig.call(&admin, "db_execute_conditional_update", json!({
+        "connId": conn,
+        "req": {
+            "table": "orders",
+            "updates": [["status", "hacked"]],
+            "whereClause": "1=1; DROP TABLE orders",
+            "dryRun": false
+        }
+    })).await;
+    assert_eq!(st, 400, "SQL injection in whereClause must be rejected");
+
+    // 4. Non-owner Bob cannot access Admin's connection via either new command
+    let bob = Rig::client();
+    assert_eq!(rig.call(&bob, "auth_register", json!({"username":"wu05-bob","password":"fixture-only-123"})).await.0, 200);
+    for (cmd, args) in [
+        ("db_analyze_query_editability", json!({"connId": conn, "sql": "SELECT id FROM orders"})),
+        ("db_execute_conditional_update", json!({"connId": conn, "req": cond_req})),
+    ] {
+        let (st, body) = rig.call(&bob, cmd, args).await;
+        assert_eq!(st, 400, "{cmd} must reject non-owner: {body}");
+        assert_eq!(body["error"], "connection not found");
+    }
+
+    // 5. Read-only connection blocks non-dry-run conditional update with ReadOnlyBlocked
+    let (st, ro_res) = rig.call(&admin, "db_connect", json!({
+        "args": {
+            "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "",
+            "readOnly": true, "isProduction": true,
+            "initScript": "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');"
+        }
+    })).await;
+    assert_eq!(st, 200, "{ro_res}");
+    let ro_conn = ro_res["connId"].as_str().unwrap().to_string();
+    let (st, ro_err) = rig.call(&admin, "db_execute_conditional_update", json!({
+        "connId": ro_conn,
+        "req": {
+            "table": "t",
+            "updates": [["v", "b"]],
+            "filters": [{ "column": "id", "operator": "eq", "value": 1 }],
+            "dryRun": false
+        }
+    })).await;
+    assert_eq!(st, 400, "{ro_err}");
+    assert_eq!(ro_err["kind"], "ReadOnlyBlocked");
+
+    // 6. Real execute updates the 2 matched rows on writable connection
+    let (st, applied) = rig.call(&admin, "db_execute_conditional_update", json!({
+        "connId": conn,
+        "req": {
+            "table": "orders",
+            "updates": [["status", "shipped"]],
+            "filters": [{ "column": "status", "operator": "eq", "value": "pending" }],
+            "dryRun": false
+        }
+    })).await;
+    assert_eq!(st, 200, "{applied}");
+    assert_eq!(applied["affectedRows"], 2);
+    assert_eq!(rig.sql(&admin, &conn, "SELECT COUNT(*) FROM orders WHERE status = 'shipped'").await["rows"][0][0], 2);
+}

@@ -131,6 +131,10 @@ export interface ResultColumn {
   type: string
   pk?: boolean
   fk?: boolean
+  /** Whether the column accepts SQL NULL (populated from tableStructure on live previews). */
+  nullable?: boolean
+  /** Optional explicit enum values for dropdown editing. */
+  enumValues?: string[]
   /** Explicit icon name; overrides type-derived icon in DataGrid. Set from mock data; absent for real DB columns. */
   icon?: string
   /** Column comment, filled only for table-preview results; absent for arbitrary SQL results. */

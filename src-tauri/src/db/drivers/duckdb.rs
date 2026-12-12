@@ -181,6 +181,36 @@ impl Driver for DuckDbDriver {
         }).await.map_err(|e| DbError::QueryFailed(e.to_string()))?
     }
 
+    async fn exec_checked_dml_batch(
+        &self,
+        statements: &[crate::db::driver::CheckedStatement],
+    ) -> Result<Vec<u64>, DbError> {
+        let validated = crate::db::driver::validate_checked_dml_statements(DatabaseType::Duckdb, statements)?;
+        if validated.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.blocking_lock();
+            let tx = conn.transaction().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let mut counts = Vec::with_capacity(validated.len());
+            for (idx, (sql, expected)) in validated.iter().enumerate() {
+                let affected = tx
+                    .execute(sql.as_str(), [])
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))? as u64;
+                if let Err(err) = crate::db::driver::check_expected_rows(idx, affected, *expected) {
+                    let _ = tx.rollback();
+                    return Err(err);
+                }
+                counts.push(affected);
+            }
+            tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            Ok(counts)
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
     fn supports_query_cancel(&self) -> bool { true }
     fn close(&self) {self.closed.store(true,std::sync::atomic::Ordering::SeqCst);}
     async fn fork_query_session(&self) -> Result<Arc<dyn Driver>,DbError> {

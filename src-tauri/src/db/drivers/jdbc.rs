@@ -36,6 +36,7 @@ pub struct JdbcDriver {
     // Credentials stay in memory; never log or persist this object.
     connection: Value,
     database: String,
+    profile: String,
 }
 struct JdbcAbandoned { proc:Arc<JdbcProcess>,params:Value,closed:Arc<AtomicBool>,armed:bool }
 impl Drop for JdbcAbandoned {
@@ -242,7 +243,7 @@ impl JdbcDriver {
         let proc=JdbcProcess::new(child)?;
         let is_h2 = profile == "h2" || target.url.to_ascii_lowercase().starts_with("jdbc:h2:");
         let mut driver=Self{proc,operation:Arc::new(tokio::sync::Mutex::new(())),session_id:String::new(),owns_process:true,
-            closed:Arc::new(AtomicBool::new(false)),can_cancel:is_h2,connection,database,
+            closed:Arc::new(AtomicBool::new(false)),can_cancel:is_h2,connection,database,profile:profile.to_string(),
             caps:crate::db::capabilities::capabilities_for(DatabaseType::Jdbc)};
         // Validate connectivity now (also primes the cached JDBC connection).
         let info = driver.rpc("connect", json!({})).await?;
@@ -402,6 +403,9 @@ fn table_comment_for(tables: &Value, table: &str) -> String {
 #[async_trait]
 impl Driver for JdbcDriver {
     fn db_type(&self) -> DatabaseType { DatabaseType::Jdbc }
+    fn driver_profile(&self) -> Option<&str> {
+        if self.profile.is_empty() { None } else { Some(&self.profile) }
+    }
     fn capabilities(&self) -> crate::db::capabilities::Capabilities { self.caps }
     fn close(&self) {
         self.closed.store(true,Ordering::SeqCst);
@@ -413,7 +417,7 @@ impl Driver for JdbcDriver {
         if self.closed.load(Ordering::SeqCst){return Err(DbError::NotFound("closed JDBC parent connection".into()));}
         let child=Self{proc:self.proc.clone(),operation:Arc::new(tokio::sync::Mutex::new(())),
             session_id:format!("jdbc-{:032x}",rand::random::<u128>()),owns_process:false,closed:Arc::new(AtomicBool::new(false)),
-            can_cancel:self.can_cancel,caps:self.caps,connection:self.connection.clone(),database:self.database.clone()};
+            can_cancel:self.can_cancel,caps:self.caps,connection:self.connection.clone(),database:self.database.clone(),profile:self.profile.clone()};
         child.rpc("openSession",json!({})).await?;
         Ok(Arc::new(child))
     }
@@ -453,6 +457,72 @@ impl Driver for JdbcDriver {
             }
         }
         self.rpc_unlocked("commitTransaction",json!({})).await?;abandoned.armed=false;Ok(affected)
+    }
+
+    async fn exec_checked_dml_batch(
+        &self,
+        statements: &[crate::db::driver::CheckedStatement],
+    ) -> Result<Vec<u64>, DbError> {
+        if !self.caps.transactions {
+            return Err(DbError::Unsupported("This JDBC driver does not support transactions".into()));
+        }
+        let validated = crate::db::driver::validate_checked_dml_statements(DatabaseType::Jdbc, statements)?;
+        if validated.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _operation = self.operation.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(DbError::NotFound("closed JDBC session".into()));
+        }
+        let mut abandoned = JdbcAbandoned {
+            proc: self.proc.clone(),
+            params: self.params(json!({})),
+            closed: self.closed.clone(),
+            armed: true,
+        };
+        self.rpc_unlocked("beginTransaction", json!({})).await?;
+        let mut counts = Vec::with_capacity(validated.len());
+        for (idx, (sql, expected)) in validated.iter().enumerate() {
+            match self.rpc_unlocked("executeUpdate", json!({ "sql": sql })).await {
+                Ok(value) => {
+                    let affected = value.get("affected_rows").and_then(Value::as_u64).unwrap_or(0);
+                    if let Err(err) = crate::db::driver::check_expected_rows(idx, affected, *expected) {
+                        if self.rpc_unlocked("rollbackTransaction", json!({})).await.is_ok() {
+                            abandoned.armed = false;
+                        }
+                        return Err(err);
+                    }
+                    counts.push(affected);
+                }
+                Err(error) => {
+                    if self.rpc_unlocked("rollbackTransaction", json!({})).await.is_ok() {
+                        abandoned.armed = false;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.rpc_unlocked("commitTransaction", json!({})).await?;
+        abandoned.armed = false;
+        Ok(counts)
+    }
+
+    async fn table_has_row_identity(&self, schema: Option<&str>, table: &str) -> Result<bool, DbError> {
+        if !self.profile.eq_ignore_ascii_case("oracle") {
+            return Ok(false);
+        }
+        let structure = self.table_structure(schema.unwrap_or(""), table).await?;
+        if structure.columns.iter().any(|c| c.key == "PK")
+            || structure.columns.iter().any(|c| {
+                let low = c.name.to_ascii_lowercase();
+                matches!(low.as_str(), "__rowid" | "__ctid" | "rowid")
+            })
+        {
+            return Ok(false);
+        }
+        let qualified = crate::db::dialect::qualified_table(DatabaseType::Jdbc, true, schema, table);
+        let probe = format!("SELECT t.ROWID AS __rowid FROM {qualified} t WHERE ROWNUM <= 0");
+        Ok(self.query(&probe, 0).await.is_ok())
     }
 
     async fn test(&self) -> Result<String, DbError> {

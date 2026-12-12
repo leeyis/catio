@@ -478,6 +478,18 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
             "db_query_session_transaction",
             json!({ "connId": ro_conn, "querySessionId": sess_id, "action": "begin" }),
         ),
+        (
+            "db_execute_conditional_update",
+            json!({
+                "connId": ro_conn,
+                "req": {
+                    "table": "orders",
+                    "updates": [["status", "closed"]],
+                    "filters": [{ "column": "id", "operator": "eq", "value": 1 }],
+                    "dryRun": false
+                }
+            }),
+        ),
     ];
 
     for (cmd, args) in write_routes {

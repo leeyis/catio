@@ -356,6 +356,57 @@ pub struct EditRequest {
     /// None is a legacy request; Some(empty) explicitly identifies text/numeric keys.
     #[serde(default)]
     pub binary_pk_columns: Option<Vec<String>>,
+    /// Original cell values captured before editing, used to construct optimistic-locking
+    /// WHERE predicates (NULL / float / BLOB safe) verified before transaction COMMIT.
+    #[serde(default)]
+    pub original_cells: Vec<(String, serde_json::Value)>,
+    /// Column names in `original_cells` whose values are binary (0x-hex).
+    #[serde(default)]
+    pub binary_original_columns: Vec<String>,
+}
+
+/// One DML statement with an optional exact affected-row expectation asserted BEFORE `COMMIT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedStatement {
+    pub sql: String,
+    pub expected_rows: Option<u64>,
+}
+
+pub(crate) fn validate_checked_dml_statements(
+    db: DatabaseType,
+    statements: &[CheckedStatement],
+) -> Result<Vec<(String, Option<u64>)>, DbError> {
+    statements
+        .iter()
+        .map(|s| {
+            Ok((
+                crate::db::pagination::batch_statement(db, &s.sql)?,
+                s.expected_rows,
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn check_expected_rows(
+    row_index: usize,
+    affected: u64,
+    expected: Option<u64>,
+) -> Result<(), DbError> {
+    if let Some(exp) = expected {
+        if affected != exp {
+            let detail = if affected == 0 {
+                format!(
+                    "concurrent modification or deletion detected (expected {exp} affected row(s), got 0)"
+                )
+            } else {
+                format!(
+                    "key matched {affected} rows (expected {exp}); rolled back to prevent unintended multi-row modification"
+                )
+            };
+            return Err(DbError::ConcurrencyConflict { row_index, detail });
+        }
+    }
+    Ok(())
 }
 
 /// A lazy, fallible statement source. Allows disk-spooled transfers to hold one physical
@@ -366,6 +417,7 @@ pub type StatementBatch = Box<dyn Iterator<Item = Result<String, DbError>> + Sen
 #[async_trait]
 pub trait Driver: Send + Sync {
     fn db_type(&self) -> DatabaseType;
+    fn driver_profile(&self) -> Option<&str> { None }
     fn capabilities(&self) -> Capabilities {
         crate::db::capabilities::capabilities_for(self.db_type())
     }
@@ -425,6 +477,83 @@ pub trait Driver: Send + Sync {
     async fn exec_statement_batch(&self, _statements: StatementBatch) -> Result<u64, DbError> {
         Err(DbError::Unsupported("transactional batch execution is not supported for this engine".into()))
     }
+    /// Execute DML statements inside ONE transaction, asserting `rows_affected == expected_rows`
+    /// BEFORE `COMMIT` for every statement specifying `expected_rows`. Any mismatch (`0` or `>1`)
+    /// or SQL error immediately rolls back the entire transaction and returns
+    /// `DbError::ConcurrencyConflict { row_index, detail }` (or the underlying SQL error).
+    async fn exec_checked_dml_batch(&self, statements: &[CheckedStatement]) -> Result<Vec<u64>, DbError> {
+        if !self.capabilities().transactions {
+            return Err(DbError::Unsupported(
+                "transactional optimistic-lock batch execution is not supported for this engine".into(),
+            ));
+        }
+        let validated = validate_checked_dml_statements(self.db_type(), statements)?;
+        if validated.is_empty() {
+            return Ok(Vec::new());
+        }
+        let session = self.fork_query_session().await.map_err(|_| {
+            DbError::Unsupported(
+                "transactional optimistic-lock batch execution is not supported for this engine".into(),
+            )
+        })?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        session
+            .transaction_command(crate::db::query_session::TransactionAction::Begin, cancel.clone())
+            .await?;
+        let mut counts = Vec::with_capacity(validated.len());
+        for (idx, (sql, expected)) in validated.iter().enumerate() {
+            let res = session.query(sql, 0).await;
+            let affected = match res {
+                Ok(r) => r.rows_affected.unwrap_or(0),
+                Err(err) => {
+                    let _ = session
+                        .transaction_command(
+                            crate::db::query_session::TransactionAction::Rollback,
+                            cancel.clone(),
+                        )
+                        .await;
+                    let _ = session.close_query_session().await;
+                    return Err(err);
+                }
+            };
+            if let Err(conflict) = check_expected_rows(idx, affected, *expected) {
+                let _ = session
+                    .transaction_command(
+                        crate::db::query_session::TransactionAction::Rollback,
+                        cancel.clone(),
+                    )
+                    .await;
+                let _ = session.close_query_session().await;
+                return Err(conflict);
+            }
+            counts.push(affected);
+        }
+        if let Err(err) = session
+            .transaction_command(crate::db::query_session::TransactionAction::Commit, cancel.clone())
+            .await
+        {
+            let _ = session
+                .transaction_command(
+                    crate::db::query_session::TransactionAction::Rollback,
+                    cancel,
+                )
+                .await;
+            let _ = session.close_query_session().await;
+            return Err(err);
+        }
+        let _ = session.close_query_session().await;
+        Ok(counts)
+    }
+    /// Validate engine-specific virtual row key constraints before executing row writes
+    /// (e.g. explicitly rejecting `_rowid_` writes against SQLite `WITHOUT ROWID` tables).
+    async fn validate_virtual_row_key(
+        &self,
+        _schema: Option<&str>,
+        _table: &str,
+        _pk_columns: &[&str],
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
     /// Query paging uses one lookahead row and preserves the user's own limit.
     async fn paginated_query(&self, sql: &str, limit: u32, offset: u32) -> Result<QueryResult, DbError> {
         self.paginated_query_with_default_namespace(sql, limit, offset, None).await
@@ -471,9 +600,16 @@ pub trait Driver: Send + Sync {
         if matches!(self.db_type(), DatabaseType::Mongodb | DatabaseType::Redis | DatabaseType::Elasticsearch) {
             return Err(DbError::Unsupported("SQL filters are not supported for this engine".into()));
         }
-        let with_ctid = self.table_has_row_identity(schema, table).await?;
-        let sql = crate::db::dialect::build_table_select_sql(
-            self.db_type(), true, schema, table, where_clause, order_by, with_ctid,
+        let with_row_id = self.table_has_row_identity(schema, table).await?;
+        let sql = crate::db::dialect::build_table_select_sql_for_profile(
+            self.db_type(),
+            self.driver_profile(),
+            true,
+            schema,
+            table,
+            where_clause,
+            order_by,
+            with_row_id,
         );
         self.paginated_query(&sql, limit, offset).await
     }

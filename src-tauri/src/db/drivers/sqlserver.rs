@@ -373,6 +373,34 @@ impl Driver for SqlServerDriver {
         Ok(affected)
     }
 
+    async fn exec_checked_dml_batch(
+        &self,
+        statements: &[crate::db::driver::CheckedStatement],
+    ) -> Result<Vec<u64>, DbError> {
+        let validated = crate::db::driver::validate_checked_dml_statements(DatabaseType::Sqlserver, statements)?;
+        if validated.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pending = PendingTransaction { client: Some(self.client.clone().lock_owned().await) };
+        let client = pending.client.as_mut().expect("transaction owns client");
+        sqlserver_control(client, "BEGIN TRANSACTION").await?;
+        let mut counts = Vec::with_capacity(validated.len());
+        for (idx, (sql, expected)) in validated.iter().enumerate() {
+            let result = client.execute(sql.as_str(), &[]).await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let affected = result.rows_affected().iter().sum::<u64>();
+            if let Err(err) = crate::db::driver::check_expected_rows(idx, affected, *expected) {
+                let _ = sqlserver_control(client, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION").await;
+                pending.client.take();
+                return Err(err);
+            }
+            counts.push(affected);
+        }
+        sqlserver_control(client, "COMMIT TRANSACTION").await?;
+        pending.client.take();
+        Ok(counts)
+    }
+
     fn close(&self) {
         self.closed.store(true,std::sync::atomic::Ordering::SeqCst);
         let _=self.shutdown.shutdown(std::net::Shutdown::Both);

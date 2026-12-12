@@ -3,16 +3,21 @@ import { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
 import { Btn, IconBtn } from '../atoms'
-import { previewDml, applyEdits, queryPage, tablePreview, tableQuery, exportFile, exportXlsx, exportXlsxBytes, releaseLargeValue, dbErrMsg, type EditRequest } from '../../services/db'
+import { previewDml, applyEdits, queryPage, tablePreview, tableQuery, exportFile, exportXlsx, exportXlsxBytes, releaseLargeValue, analyzeQueryEditability, executeConditionalUpdate, dbErrMsg, type EditRequest, type QueryEditabilityAnalysis, type ConditionalFilterOperator, type ConditionalUpdateResult } from '../../services/db'
 import { useWriteGuard } from './WriteUnlockModal'
 import { isServer } from '../../services/transport'
 import { validBinaryHex, removeBinaryColumn, removeLargeValueColumn, formatByteSize } from './binaryValue'
-import type { ResultColumn, BinaryCell, LargeValueCell, LargeValueRef } from '../../services/types'
+import type { ResultColumn, BinaryCell, LargeValueCell, LargeValueRef, StructIndex } from '../../services/types'
 import { computeVerticalWindow, computeHorizontalWindow } from './gridVirtualizer'
 import { reduceCellSelection, reduceRowSelection, isCellInRange, normalizeRange, cellsInRange, type GridSelection } from './gridSelection'
 import { filterRows, filterModeNeedsValue, type FilterRule, type FilterMode } from './gridFilter'
 import { buildInsertSql, buildUpdateSql, copyDialectFor } from './copySql'
 import { buildMarkdownTable } from './markdownTable'
+import { parseGridPaste } from './gridPasteParser'
+import { DataGridExtractorModal } from './DataGridExtractorModal'
+import { VirtualRowIdPicker, deriveVirtualRowIdOptions } from './VirtualRowIdPicker'
+import { DataGridSearchBar, type GridReplaceScope } from './DataGridSearchBar'
+import { EnumCellEditor, TemporalCellEditor, classifyCellEditor, type CellEditorKind } from './EnumTemporalCellEditors'
 import { visibleColumnNames, allNullColumnNames, toggleColumnVisibility, showAllColumns } from './columnVisibility'
 import { uniqueGridColumns } from './gridColumns'
 import { copyTextToClipboard } from '../../services/clipboard'
@@ -77,6 +82,10 @@ export interface DataGridProps {
   truncated?: boolean
   /** Error message from the parent's data fetch — surfaced inline in the status bar. */
   loadError?: string
+  /** Optional table index metadata (from tableStructure) for verified unique-index virtual row IDs. */
+  tableIndexes?: StructIndex[]
+  /** Optional JOIN / ad-hoc SELECT query editability analysis for per-base-table writeback. */
+  queryEditability?: QueryEditabilityAnalysis | null
 }
 
 const thStyle: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, padding: '0 10px', height: 34, cursor: 'pointer', borderRight: '1px solid var(--border-hairline)', userSelect: 'none', minWidth: 0, boxSizing: 'border-box', overflow: 'hidden' }
@@ -109,7 +118,7 @@ function colIcon(col: ResultColumn): string {
   return 'type'
 }
 
-export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues, density = 'comfortable', writable = true, transactions, connId, table = connId ? '' : 'orders', schema, engine, sql, defaultNamespace, querySessionId, livePreview, loadColumnMetadata, onRefresh, truncated, loadError, resultLabel, rowKeys, keyColumn }: DataGridProps) {
+export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues, density = 'comfortable', writable = true, transactions, connId, table = connId ? '' : 'orders', schema, engine, sql, defaultNamespace, querySessionId, livePreview, loadColumnMetadata, onRefresh, truncated, loadError, resultLabel, rowKeys, keyColumn, tableIndexes, queryEditability }: DataGridProps) {
   const { t } = useTranslation()
   const writeGuard = useWriteGuard()
   const [serverColumns, setServerColumns] = useState<ResultColumn[] | null>(null)
@@ -158,16 +167,54 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   const [pageError, setPageError] = useState<string | null>(null)
   const pageRequest = useRef(0)
   const editTouched = useRef(false)
-  const activeEditorKind = useRef<'date' | 'datetime' | 'time' | 'text'>('text')
+  const activeEditorKind = useRef<CellEditorKind>('text')
+  const activeEnumOptions = useRef<string[] | null>(null)
+  // WU-05: Cmd+F search & batch replace bar
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [replaceVal, setReplaceVal] = useState('')
+  const [replaceScope, setReplaceScope] = useState<GridReplaceScope>('page')
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false)
+  const [activeFindIdx, setActiveFindIdx] = useState(0)
+  // WU-05: Custom copy extractor modal
+  const [extractorOpen, setExtractorOpen] = useState(false)
+  // WU-05: Virtual row identifier picker selection for PK-less tables
+  const [selectedVirtualKeyId, setSelectedVirtualKeyId] = useState<string | null>(null)
+  // WU-05: Automatic JOIN / SELECT query editability analysis (when not passed explicitly)
+  const [autoEditability, setAutoEditability] = useState<QueryEditabilityAnalysis | null>(null)
+  // WU-05: Conditional batch update modal state
+  const [condOpen, setCondOpen] = useState(false)
+  const [condTargetCol, setCondTargetCol] = useState('')
+  const [condNewVal, setCondNewVal] = useState('')
+  const [condSetNull, setCondSetNull] = useState(false)
+  const [condFilterCol, setCondFilterCol] = useState('')
+  const [condFilterOp, setCondFilterOp] = useState<ConditionalFilterOperator>('eq')
+  const [condFilterVal, setCondFilterVal] = useState('')
+  const [condPreview, setCondPreview] = useState<ConditionalUpdateResult | null>(null)
+  const [condBusy, setCondBusy] = useState(false)
+  const [condErr, setCondErr] = useState<string | null>(null)
   useEffect(() => {
     pageRequest.current++
     setKeyMetadataUnavailable(false); setServerColumns(null); setServerRows(null); setServerBinaryCells(undefined); setServerLargeValues(undefined); setServerRowKeys(null); setPage(1); setRefreshing(false)
     setEdits({}); setNewRows([]); setDeleted(new Set()); setEditing(null); setPreview(null)
-    setPageError(null)
+    setPageError(null); setSelectedVirtualKeyId(null); setFindOpen(false); setFindQuery('')
     setScrollPos({ top: 0, left: 0 })
     if (scrollRef.current) { scrollRef.current.scrollTop = 0; scrollRef.current.scrollLeft = 0 }
     return () => { pageRequest.current++ }
   }, [connId, schema, table, sql, defaultNamespace, querySessionId])
+  useEffect(() => {
+    if (queryEditability !== undefined || !connId || !sql || livePreview || !writable) {
+      setAutoEditability(null)
+      return
+    }
+    if (typeof analyzeQueryEditability !== 'function') return
+    if (!isServer() && !(typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window))) return
+    let cancelled = false
+    void analyzeQueryEditability(connId, sql)
+      .then(res => { if (!cancelled) setAutoEditability(res) })
+      .catch(() => { if (!cancelled) setAutoEditability(null) })
+    return () => { cancelled = true }
+  }, [connId, sql, livePreview, writable, queryEditability])
   useEffect(() => {
     // A new parent result supersedes a page fetched from the old result.
     pageRequest.current++
@@ -264,12 +311,42 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   }, [columns, visibleNames])
   // 表头展示文案:注释模式优先显示该列注释,无注释的列回退到英文名;否则始终英文名。
   function headLabel(col: ResultColumn): string { return commentMode && col.comment ? col.comment : col.name }
-  // Active per-row keys for the no-PK (ctid) path: server page keys take precedence
+  // Active per-row keys for the no-PK (ctid / _rowid_ / ROWID) path: server page keys take precedence
   // over the parent-provided first-page keys, mirroring serverRows ?? rows.
   const activeRowKeys = serverRowKeys ?? rowKeys ?? null
-  // Editable when there's a PK, OR a key column + per-row keys (ctid fallback).
-  const canEdit = !keyMetadataUnavailable && writable && (!connId || !!table) && (pkCols.length > 0 || !!(keyColumn && activeRowKeys))
+  // Virtual row identifier options for PK-less tables (physical locator OR verified non-null unique index).
+  const virtualKeyOptions = useMemo(
+    () =>
+      pkCols.length === 0 && writable
+        ? deriveVirtualRowIdOptions({
+            columns,
+            indexes: tableIndexes,
+            physicalKeyColumn: keyColumn,
+            hasPhysicalRowKeys: !!(keyColumn && activeRowKeys),
+          })
+        : [],
+    [pkCols.length, writable, columns, tableIndexes, keyColumn, activeRowKeys],
+  )
+  const activeVirtualKeyOption = useMemo(() => {
+    if (virtualKeyOptions.length === 0) return null
+    if (selectedVirtualKeyId) {
+      const found = virtualKeyOptions.find(o => o.id === selectedVirtualKeyId)
+      if (found) return found
+    }
+    return virtualKeyOptions[0]
+  }, [virtualKeyOptions, selectedVirtualKeyId])
+  // Effective JOIN / single-table query editability (explicit prop takes precedence over auto analysis).
+  const effectiveEditability = queryEditability !== undefined ? queryEditability : autoEditability
+  const isJoinEditable = !livePreview && !!effectiveEditability?.editable && effectiveEditability.tables.some(tb => tb.editable)
+  const hasActiveVirtualKey = activeVirtualKeyOption !== null && activeVirtualKeyOption.kind !== 'none'
+  // Editable when there's a PK, OR a virtual row key (physical ctid/_rowid_/ROWID or verified non-null UNIQUE index), OR JOIN query editability.
+  const canEdit = !keyMetadataUnavailable && writable && (isJoinEditable || ((!connId || !!table) && (pkCols.length > 0 || hasActiveVirtualKey)))
   const canInsert = writable && !!table && (!!livePreview || canEdit)
+  function isColumnEditable(ci: number): boolean {
+    if (!canEdit) return false
+    if (!isJoinEditable || !effectiveEditability) return true
+    return effectiveEditability.columns.some(c => c.resultIndex === ci && c.editable)
+  }
 
   // Find the index of sortCol in columns for indexed-value sort
   const sortColIdx = useMemo(() => {
@@ -430,15 +507,17 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   // fetched columns rather than from `keyColumn` (which is only set for PK-less
   // tables); capture its values as the per-row keys for ctid-based editing.
   function applyServerPage(res: { columns?: ResultColumn[]; rows: unknown[][]; binaryCells?: BinaryCell[]; largeValues?: LargeValueCell[]; truncated?: boolean }, metadata?: ResultColumn[], append = false) {
-    const hasCtid = res.columns?.[0]?.name === '__ctid' && !(metadata ?? inputColumns).some(c => c.name === '__ctid')
+    const firstColName = res.columns?.[0]?.name
+    const hasHiddenRowId = (firstColName === '__ctid' || firstColName === '__rowid')
+      && !(metadata ?? inputColumns).some(c => c.name === firstColName)
     if (res.columns && !append) {
-      const resultColumns = hasCtid ? res.columns.slice(1) : res.columns
+      const resultColumns = hasHiddenRowId ? res.columns.slice(1) : res.columns
       const annotations = metadata ?? inputColumns
       const nextColumns = resultColumns.map(c => {
         const matching = annotations.filter(previous => previous.name === c.name)
         const detail = matching.length === 1 ? matching[0] : undefined
         return metadata
-          ? { ...c, pk: detail?.pk, fk: detail?.fk, comment: detail?.comment }
+          ? { ...c, pk: detail?.pk, fk: detail?.fk, nullable: detail?.nullable, comment: detail?.comment }
           : { ...(detail?.type === c.type ? detail : {}), ...c }
       })
       setServerColumns(nextColumns)
@@ -447,12 +526,12 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       setSortCol(previous => previous && names.has(previous) ? previous : null)
       setCellViewer(null); setCtxMenu(null); setBulkOpen(false)
     }
-    const strippedRows = hasCtid ? res.rows.map(r => r.slice(1)) : res.rows
-    const strippedBinary = removeBinaryColumn(res.binaryCells, hasCtid ? 0 : -1)
-    const strippedLarge = removeLargeValueColumn(res.largeValues, hasCtid ? 0 : -1)
+    const strippedRows = hasHiddenRowId ? res.rows.map(r => r.slice(1)) : res.rows
+    const strippedBinary = removeBinaryColumn(res.binaryCells, hasHiddenRowId ? 0 : -1)
+    const strippedLarge = removeLargeValueColumn(res.largeValues, hasHiddenRowId ? 0 : -1)
     if (append) {
       const baseLen = baseRows.length
-      if (hasCtid) {
+      if (hasHiddenRowId) {
         const nextKeys = res.rows.map(r => String(r[0]))
         setServerRowKeys(prev => [...(prev ?? rowKeys ?? []), ...nextKeys])
       }
@@ -468,7 +547,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         return existing.length || shifted.length ? [...existing, ...shifted] : undefined
       })
     } else {
-      if (hasCtid) {
+      if (hasHiddenRowId) {
         setServerRowKeys(res.rows.map(r => String(r[0])))
         setServerRows(strippedRows)
       } else {
@@ -763,24 +842,16 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   }
 
   // --- typed editors --------------------------------------------------------
-  // Classify a column type into the native input it should use when editing.
+  // Classify a column type into the dedicated inline editor (enum / temporal / text).
   function binaryColumn(type: string | undefined): boolean { return /bytea|blob|binary|varbin|^image$/i.test(type ?? '') }
   function hexKey(value: unknown): boolean { return typeof value === 'string' && /^0x(?:[0-9a-f]{2})*$/i.test(value) }
-  function editorKind(type: string | undefined): 'date' | 'datetime' | 'time' | 'text' {
-    const t = (type ?? '').toLowerCase()
-    if (/timestamptz|with time zone|datetimeoffset/.test(t)) return 'text'
-    if (/timestamp|datetime/.test(t)) return 'datetime'
-    if (/date/.test(t)) return 'date'
-    if (/time/.test(t)) return 'time'
-    return 'text'
-  }
 
   // Map a stored string value into the format a native picker expects. Best-effort:
   // if the value can't be parsed into the expected shape, keep it as-is so the user
   // never loses data (the picker may then show empty, but the raw text is preserved
   // on commit when untouched).
-  function toEditorValue(kind: 'date' | 'datetime' | 'time' | 'text', raw: string): string {
-    if (kind === 'text' || !raw) return raw
+  function toEditorValue(kind: CellEditorKind, raw: string): string {
+    if (kind === 'text' || kind === 'enum' || !raw) return raw
     if (kind === 'date') {
       const m = raw.match(/^(\d{4}-\d{2}-\d{2})/)
       return m ? m[1] : raw
@@ -797,7 +868,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
 
   // Map a native-picker value back to a string suitable for SQL. datetime-local
   // returns YYYY-MM-DDTHH:mm — normalise the `T` to a space for SQL timestamps.
-  function fromEditorValue(kind: 'date' | 'datetime' | 'time' | 'text', val: string): string {
+  function fromEditorValue(kind: CellEditorKind, val: string): string {
     if (kind === 'datetime') return val.replace('T', ' ')
     return val
   }
@@ -819,34 +890,35 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         return
       }
     }
-    if ((rIdx < 0 ? !canInsert : !canEdit) || refreshing || applying) return
-    if (rIdx >= 0 && rowPk(rIdx, baseRows[rIdx] ?? []).length === 0) { setPageError(t('dbviews.noStableRowKey')); return }
+    if ((rIdx < 0 ? !canInsert : !isColumnEditable(cIdx)) || refreshing || applying) return
+    if (rIdx >= 0 && !isJoinEditable && rowPk(rIdx, baseRows[rIdx] ?? []).length === 0) { setPageError(t('dbviews.noStableRowKey')); return }
     if (!binaryMetadataKnown && (binaryColumn(columns[cIdx]?.type) || (engine === 'sqlite' && hexKey(val)))) { setPageError(t('dbviews.binaryWriteUnsupported')); return }
     editTouched.current = false
-    let kind = editorKind(columns[cIdx]?.type)
-    // Native time pickers may round micro/nanoseconds. Preserve precise values as
-    // raw editable text rather than silently shortening a database timestamp.
-    if ((kind === 'datetime' || kind === 'time') && /\.\d{4,}/.test(cellText(val))) kind = 'text'
-    activeEditorKind.current = kind
-    setEditing({ r: rIdx, c: cIdx }); setEditVal(toEditorValue(kind, cellText(val))); setSel({ r: rIdx, c: cIdx })
+    const classified = classifyCellEditor(columns[cIdx]?.type, cellText(val), columns[cIdx]?.enumValues)
+    activeEditorKind.current = classified.kind
+    activeEnumOptions.current = classified.enumOptions
+    setEditing({ r: rIdx, c: cIdx }); setEditVal(toEditorValue(classified.kind, cellText(val))); setSel({ r: rIdx, c: cIdx })
   }
   // Commit an edit. Existing rows (origIdx >= 0) write into the `edits` map; new
   // rows (encoded as r = -(rowId + 1)) write into their own `cells` map.
   // For existing rows, change-detection: only record the edit when the committed
   // value DIFFERS (string-compare) from the original cell value; if it's reverted
   // to the original (or unchanged), remove any existing edit entry for that cell.
-  function commitEdit(rowIdx: number, col: string) {
-    if (!editTouched.current) { setEditing(null); return }
+  function commitEdit(rowIdx: number, col: string, overrideValue?: string, forceNull?: boolean) {
+    if (!editTouched.current && overrideValue === undefined && !forceNull) { setEditing(null); return }
     editTouched.current = false
     const kind = activeEditorKind.current
-    const text = fromEditorValue(kind, editVal)
-    if (isBinaryCell(rowIdx,colNames.indexOf(col)) && !validBinaryHex(text)) {
+    const rawVal = overrideValue !== undefined ? overrideValue : editVal
+    const text = fromEditorValue(kind, rawVal)
+    if (!forceNull && isBinaryCell(rowIdx, colNames.indexOf(col)) && !validBinaryHex(text)) {
       editTouched.current = true; setPageError(t('dbviews.binaryHexInvalid')); return
     }
     setPageError(null)
     const type = columns.find(c => c.name === col)?.type.toLowerCase() ?? ''
-    const value = /^(bool|boolean|bit)$/.test(type) && /^(true|false)$/i.test(text)
-      ? text.toLowerCase() === 'true' : text
+    const value: string | number | boolean | null = forceNull
+      ? null
+      : /^(bool|boolean|bit)$/.test(type) && /^(true|false)$/i.test(text)
+        ? text.toLowerCase() === 'true' : text
     if (rowIdx < 0) {
       const id = -rowIdx - 1
       setNewRows(rs => rs.map(r => r.id === id ? { ...r, cells: { ...r.cells, [col]: value } } : r))
@@ -854,7 +926,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       const orig = originalCellValue(rowIdx, col)
       const k = cellKey(rowIdx, col)
       setEdits(e => {
-        if (orig != null && String(value) === cellText(orig)) {
+        if ((orig === null && value === null) || (orig != null && value !== null && String(value) === cellText(orig))) {
           if (e[k] === undefined) return e
           const next = { ...e }
           delete next[k]
@@ -1089,8 +1161,11 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   }
 
   /**
-   * Build the full set of pending statements: one UPDATE per edited existing row,
-   * one INSERT per non-empty new row, and one DELETE per row marked for deletion.
+   * Build the full set of pending statements:
+   * - Single-table: one UPDATE per edited row (carrying optimistic-lock `originalCells`),
+   *   one INSERT per non-empty new row, one DELETE per row marked for deletion (with `originalCells`).
+   * - JOIN query editability: groups edited cells per row by owning base table so every
+   *   base table receives its own PK-keyed, optimistic-locked UPDATE inside ONE transaction.
    */
   function buildEditRequests(): EditRequest[] {
     const reqs: EditRequest[] = []
@@ -1109,9 +1184,76 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       if (deleted.has(origIdx)) continue
       const entry = tagged.find(e => e.origIdx === origIdx)
       if (!entry) continue
+      if (isJoinEditable && effectiveEditability) {
+        // Group edits by base table alias for safe JOIN writeback
+        const grouped = new Map<string, { target: typeof effectiveEditability.tables[number]; cells: [string, unknown][]; originalCells: [string, unknown][]; binCols: string[] }>()
+        for (const [colName, newVal] of cells) {
+          const ci = colIndexOf(colName)
+          const mapping = effectiveEditability.columns.find(c => c.resultIndex === ci)
+          if (!mapping?.editable || !mapping.tableAlias || !mapping.columnName) continue
+          const target = effectiveEditability.tables.find(tb => tb.alias === mapping.tableAlias && tb.editable)
+          if (!target) continue
+          const bucket = grouped.get(target.alias) ?? { target, cells: [], originalCells: [], binCols: [] }
+          bucket.cells.push([mapping.columnName, newVal])
+          bucket.originalCells.push([mapping.columnName, entry.row[ci] ?? null])
+          if (isBinaryCell(origIdx, ci) && !bucket.binCols.includes(mapping.columnName)) {
+            bucket.binCols.push(mapping.columnName)
+          }
+          grouped.set(target.alias, bucket)
+        }
+        for (const bucket of grouped.values()) {
+          const pk: [string, unknown][] = []
+          if (bucket.target.pkColumns.length > 0 && bucket.target.pkColumns.length === bucket.target.pkResultIndexes.length) {
+            let validPk = true
+            for (let i = 0; i < bucket.target.pkColumns.length; i++) {
+              const v = entry.row[bucket.target.pkResultIndexes[i]]
+              if (v == null) { validPk = false; break }
+              pk.push([bucket.target.pkColumns[i], v])
+            }
+            if (!validPk) continue
+          } else if (bucket.target.rowIdColumn && bucket.target.rowIdResultIndex != null) {
+            const v = entry.row[bucket.target.rowIdResultIndex]
+            if (v == null) continue
+            pk.push([bucket.target.rowIdColumn, v])
+          } else {
+            continue
+          }
+          reqs.push({
+            schema: bucket.target.schema ?? undefined,
+            table: bucket.target.table,
+            kind: 'update',
+            pk,
+            cells: bucket.cells,
+            originalCells: bucket.originalCells,
+            ...(binaryMetadataKnown ? {
+              binaryColumns: bucket.binCols,
+              binaryOriginalColumns: bucket.binCols,
+              binaryPkColumns: [],
+            } : {}),
+          })
+        }
+        continue
+      }
       const pk = rowPk(origIdx, entry.row)
       if (pk.length === 0) continue
-      reqs.push({ schema, table, kind: 'update', pk, cells, ...editTypes(origIdx,cells,pk) })
+      const originalCells: [string, unknown][] = cells.map(([colName]) => {
+        const ci = colIndexOf(colName)
+        return [colName, ci >= 0 ? (entry.row[ci] ?? null) : null]
+      })
+      const types = editTypes(origIdx, cells, pk)
+      const binaryOriginalColumns = binaryMetadataKnown
+        ? originalCells.filter(([c]) => isBinaryCell(origIdx, colNames.indexOf(c))).map(([c]) => c)
+        : undefined
+      reqs.push({
+        schema,
+        table,
+        kind: 'update',
+        pk,
+        cells,
+        originalCells,
+        ...types,
+        ...(binaryOriginalColumns && binaryOriginalColumns.length > 0 ? { binaryOriginalColumns } : {}),
+      })
     }
 
     // --- INSERTs (one per new row that has at least one filled cell) ---
@@ -1121,13 +1263,30 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       reqs.push({ schema, table, kind: 'insert', pk: [], cells, ...editTypes(-nr.id-1,cells) })
     }
 
-    // --- DELETEs (one per marked existing row) ---
+    // --- DELETEs (one per marked existing row, guarded by originalCells optimistic lock) ---
     for (const origIdx of deleted) {
       const entry = tagged.find(e => e.origIdx === origIdx)
       if (!entry) continue
       const pk = rowPk(origIdx, entry.row)
       if (pk.length === 0) continue
-      reqs.push({ schema, table, kind: 'delete', pk, cells: [], ...editTypes(origIdx,[],pk) })
+      const pkSet = new Set(pk.map(([k]) => k))
+      const originalCells: [string, unknown][] = []
+      const binaryOriginalColumns: string[] = []
+      columns.forEach((col, ci) => {
+        if (pkSet.has(col.name) || largeValueMap.has(`${origIdx}:${ci}`)) return
+        originalCells.push([col.name, entry.row[ci] ?? null])
+        if (binaryMetadataKnown && isBinaryCell(origIdx, ci)) binaryOriginalColumns.push(col.name)
+      })
+      reqs.push({
+        schema,
+        table,
+        kind: 'delete',
+        pk,
+        cells: [],
+        originalCells,
+        ...editTypes(origIdx, [], pk),
+        ...(binaryOriginalColumns.length > 0 ? { binaryOriginalColumns } : {}),
+      })
     }
 
     return reqs
@@ -1135,8 +1294,10 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
 
   /**
    * Build the WHERE-clause key pairs for an existing row. Prefer the table's real
-   * primary key column(s). With no PK, fall back to the ctid-style row key:
-   * `[[keyColumn, activeRowKeys[origIdx]]]`. Returns [] when no usable key exists.
+   * primary key column(s). With no PK, use the selected virtual row key:
+   * - physical locator (`ctid`, `_rowid_`, `ROWID`) via `activeRowKeys[origIdx]`
+   * - verified non-null UNIQUE index columns via `activeVirtualKeyOption.columns`
+   * Returns [] when no usable key exists.
    */
   function rowPk(origIdx: number, row: unknown[]): [string, unknown][] {
     if (pkCols.length > 0) {
@@ -1146,7 +1307,15 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         return [name, row[ci]] as [string, unknown]
       })
     }
-    if (keyColumn && activeRowKeys && activeRowKeys[origIdx] != null && !hexKey(activeRowKeys[origIdx])) {
+    if (activeVirtualKeyOption?.kind === 'unique-index') {
+      const cols = activeVirtualKeyOption.columns
+      if (cols.some(name => { const value = row[columns.findIndex(c => c.name === name)]; return value == null || (!binaryMetadataKnown && hexKey(value)) })) return []
+      return cols.map(name => {
+        const ci = columns.findIndex(c => c.name === name)
+        return [name, row[ci]] as [string, unknown]
+      })
+    }
+    if (activeVirtualKeyOption?.kind === 'physical' && keyColumn && activeRowKeys && activeRowKeys[origIdx] != null && !hexKey(activeRowKeys[origIdx])) {
       return [[keyColumn, activeRowKeys[origIdx]]]
     }
     return []
@@ -1308,12 +1477,196 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     document.addEventListener('mouseup', onUp)
   }
 
-  // 单元格 Ctrl+C 复制：编辑态（input 聚焦）不拦截，走浏览器默认。
+  // --- WU-05: Grid search & batch replace (Cmd+F) + Clipboard paste draft (Cmd+V) + Conditional Update ---
+  const findMatches = useMemo(() => {
+    const q = findOpen ? findQuery.trim() : ''
+    if (!q) return [] as { ri: number; origIdx: number; ci: number; colName: string }[]
+    const needle = findCaseSensitive ? q : q.toLowerCase()
+    const hits: { ri: number; origIdx: number; ci: number; colName: string }[] = []
+    for (let ri = 0; ri < pageRows.length; ri++) {
+      const { row, origIdx } = pageRows[ri]
+      for (const col of visibleColumns) {
+        const ci = colIndexOf(col.name)
+        const k = cellKey(origIdx, col.name)
+        const val = edits[k] !== undefined ? edits[k] : row[ci]
+        if (val == null) continue
+        const txt = cellText(val)
+        const hay = findCaseSensitive ? txt : txt.toLowerCase()
+        if (hay.includes(needle)) hits.push({ ri, origIdx, ci, colName: col.name })
+      }
+    }
+    return hits
+  }, [findOpen, findQuery, findCaseSensitive, pageRows, visibleColumns, colIndexOf, edits])
+
+  const findMatchSet = useMemo(
+    () => new Set(findMatches.map(m => cellKey(m.origIdx, m.colName))),
+    [findMatches],
+  )
+
+  function navigateFindMatch(delta: number) {
+    if (findMatches.length === 0) return
+    const nextIdx = (activeFindIdx + delta + findMatches.length) % findMatches.length
+    setActiveFindIdx(nextIdx)
+    const hit = findMatches[nextIdx]
+    if (hit) {
+      setSel({ r: hit.origIdx, c: hit.ci })
+      setGridSel({ anchor: { r: hit.ri, c: hit.ci }, focus: { r: hit.ri, c: hit.ci }, rows: new Set() })
+    }
+  }
+
+  function escapeRegexLiteral(s: string): string {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  }
+
+  function replaceMatchesInDraft() {
+    const q = findQuery.trim()
+    if (!q || !canEdit || refreshing || applying) return
+    const range = gridSel.anchor && gridSel.focus ? normalizeRange(gridSel.anchor, gridSel.focus) : null
+    const re = new RegExp(escapeRegexLiteral(q), findCaseSensitive ? 'g' : 'gi')
+    const activeColName = columns[sel.c]?.name
+    const next = { ...edits }
+    let replaced = 0
+    for (const hit of findMatches) {
+      if (replaceScope === 'column' && hit.colName !== activeColName) continue
+      if (replaceScope === 'selection' && (!range || !isCellInRange(hit.ri, hit.ci, range))) continue
+      const col = columns[hit.ci]
+      if (!col || col.pk || hiddenCols.has(col.name) || !isColumnEditable(hit.ci)) continue
+      if (isBinaryCell(hit.origIdx, hit.ci) || largeValueMap.has(`${hit.origIdx}:${hit.ci}`)) continue
+      const entry = pageRows[hit.ri]
+      if (!entry) continue
+      if (!isJoinEditable && rowPk(hit.origIdx, entry.row).length === 0) continue
+      const k = cellKey(hit.origIdx, hit.colName)
+      const cur = next[k] !== undefined ? next[k] : entry.row[hit.ci]
+      if (cur == null) continue
+      const nextVal = cellText(cur).replace(re, () => replaceVal)
+      if (nextVal === cellText(cur)) continue
+      const orig = entry.row[hit.ci]
+      if (orig != null && nextVal === cellText(orig)) delete next[k]
+      else next[k] = nextVal
+      replaced++
+    }
+    setEdits(next)
+    setApplyMsg(t('gridEdit.replacedDraftCount', { count: replaced }))
+  }
+
+  function appendPastedTextAsDraftRows(rawText: string) {
+    if (!canInsert || refreshing || applying) return
+    const parsed = parseGridPaste(rawText, columns, { startColIndex: Math.max(0, sel.c) })
+    if (parsed.rows.length === 0) {
+      setPageError(t('gridEdit.pasteEmpty'))
+      return
+    }
+    setPageError(null)
+    setNewRows(prev => [
+      ...prev,
+      ...parsed.rows.map(cells => ({ id: newRowSeq.current++, cells })),
+    ])
+    setApplyMsg(t('gridEdit.pastedDraftRows', { count: parsed.rows.length }))
+  }
+
+  async function pasteFromClipboardMenu() {
+    setCtxMenu(null)
+    if (!canInsert || refreshing || applying) return
+    try {
+      const text = await navigator.clipboard?.readText?.()
+      if (text) appendPastedTextAsDraftRows(text)
+      else setPageError(t('gridEdit.pasteEmpty'))
+    } catch {
+      setPageError(t('gridEdit.pasteEmpty'))
+    }
+  }
+
+  function onGridPaste(e: React.ClipboardEvent) {
+    const tag = (e.target as HTMLElement).tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+    if (!canInsert || refreshing || applying) return
+    const text = e.clipboardData?.getData('text/plain') ?? ''
+    if (!text.trim()) return
+    e.preventDefault()
+    appendPastedTextAsDraftRows(text)
+  }
+
+  function openConditionalUpdateModal() {
+    setCtxMenu(null)
+    const defaultCol = columns[ctxMenu?.col ?? sel.c]?.name ?? columns[0]?.name ?? ''
+    setCondTargetCol(defaultCol)
+    setCondNewVal('')
+    setCondSetNull(false)
+    setCondFilterCol(defaultCol)
+    setCondFilterOp('eq')
+    setCondFilterVal(selCell ? selCell.full : '')
+    setCondPreview(null)
+    setCondErr(null)
+    setCondOpen(true)
+  }
+
+  async function runConditionalUpdate(dryRun: boolean) {
+    if (!connId || !table || !condTargetCol || condBusy) return
+    setCondBusy(true)
+    setCondErr(null)
+    const req = {
+      schema,
+      table,
+      updates: [[condTargetCol, condSetNull ? null : condNewVal] as [string, unknown]],
+      filters: condFilterCol
+        ? [{
+            column: condFilterCol,
+            operator: condFilterOp,
+            ...(condFilterOp !== 'is_null' && condFilterOp !== 'is_not_null' ? { value: condFilterVal } : {}),
+          }]
+        : [],
+      ...(serverWhere.trim() ? { whereClause: serverWhere.trim() } : {}),
+      dryRun,
+    }
+    try {
+      if (dryRun) {
+        const res = await executeConditionalUpdate(connId, req)
+        setCondPreview(res)
+      } else {
+        const outcome = await writeGuard.runGuarded(
+          {
+            connId,
+            actionLabel: t('gridEdit.condUpdateTitle'),
+            risk: 'standard',
+          },
+          () => executeConditionalUpdate(connId, req),
+        )
+        if (!outcome.executed) return
+        const res = outcome.result
+        setApplyMsg(t('gridEdit.condAppliedSummary', { count: res?.affectedRows ?? 0 }))
+        setCondOpen(false)
+        setCondPreview(null)
+        if (fetchPage) await loadPage(fetchPage, page, PAGE)
+        else onRefresh?.()
+      }
+    } catch (e) {
+      setCondErr(dbErrMsg(e))
+    } finally {
+      setCondBusy(false)
+    }
+  }
+
+  // 单元格快捷键：⌘C 复制 / ⌘Z 单格撤销 / ⌘S 提交预览 / ⌘F 查找替换；编辑态（input/select/textarea 聚焦）不拦截。
   function onGridKeyDown(e: React.KeyboardEvent) {
-    if ((e.target as HTMLElement).tagName === 'INPUT') return
-    if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C') && selCell) {
+    const tag = (e.target as HTMLElement).tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+    if (!(e.ctrlKey || e.metaKey)) return
+    const key = e.key.toLowerCase()
+    if (key === 'c' && selCell) {
       e.preventDefault()
       ctxCopy()
+    } else if (key === 'z' && !e.shiftKey && sel.r >= 0) {
+      const col = columns[sel.c]
+      if (col && edits[cellKey(sel.r, col.name)] !== undefined) {
+        e.preventDefault()
+        revertCell(sel.r, col.name)
+      }
+    } else if (key === 's' && pendingTotal > 0) {
+      e.preventDefault()
+      void openPreview()
+    } else if (key === 'f') {
+      e.preventDefault()
+      setFindOpen(o => !o)
     }
   }
 
@@ -1340,6 +1693,11 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           {editCount > 0 && (
             <span className="chip" style={{ background: 'color-mix(in srgb, var(--signal-amber) 14%, transparent)', color: 'var(--signal-amber)', fontWeight: 600 }}>
               <Icon name="pencil" size={11} /> {editCount} {t('dbviews.unsavedEdits')}
+            </span>
+          )}
+          {isJoinEditable && effectiveEditability?.isJoin && (
+            <span className="chip" data-testid="dg-join-editable-badge" style={{ background: 'var(--surface-sunken)', color: 'var(--text-secondary)', fontWeight: 500 }}>
+              <Icon name="link" size={11} /> {t('gridEdit.joinEditableBadge', { count: effectiveEditability.tables.filter(tb => tb.editable).length })}
             </span>
           )}
         </div>
@@ -1538,7 +1896,28 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         </div>
       )}
 
-      <div className="db-grid-content">
+      <div className="db-grid-content" style={{ position: 'relative' }}>
+      {findOpen && (
+        <DataGridSearchBar
+          query={findQuery}
+          replaceValue={replaceVal}
+          scope={replaceScope}
+          caseSensitive={findCaseSensitive}
+          matchCount={findMatches.length}
+          activeMatchIndex={activeFindIdx}
+          canEdit={canEdit}
+          hasSelectionRange={cellsInRange(gridSel).length > 0}
+          activeColumnName={columns[sel.c]?.name}
+          onQueryChange={q => { setFindQuery(q); setActiveFindIdx(0) }}
+          onReplaceChange={setReplaceVal}
+          onScopeChange={setReplaceScope}
+          onCaseSensitiveToggle={() => setFindCaseSensitive(v => !v)}
+          onPrevMatch={() => navigateFindMatch(-1)}
+          onNextMatch={() => navigateFindMatch(1)}
+          onReplace={replaceMatchesInDraft}
+          onClose={() => { setFindOpen(false); setFindQuery('') }}
+        />
+      )}
       {/* grid (CSS Grid .gridrow 2D virtualized container — §0.2B #5) */}
       <div
         ref={scrollRef}
@@ -1547,6 +1926,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         tabIndex={0}
         onScroll={handleGridScroll}
         onKeyDown={onGridKeyDown}
+        onPaste={onGridPaste}
         style={{ overflow: 'auto', fontSize: 12.5, outline: 'none', minWidth: 0 }}
       >
         <div style={{ width: totalGridWidth, minWidth: 'max-content' }}>
@@ -1605,28 +1985,49 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                   // 多选高亮：单元格落在矩形内，或该行被行多选选中。
                   const inRange = isCellInRange(ri, ci, gridSel.anchor && gridSel.focus ? normalizeRange(gridSel.anchor, gridSel.focus) : null)
                   const inMultiSel = inRange || gridSel.rows.has(ri)
+                  const isFindHit = findMatchSet.has(k)
                   const isEditing = editing && editing.r === origIdx && editing.c === ci
                   return (
                     <div key={col.name} data-col-index={hWindow.startCol + visibleIdx} data-cell-type={lv?.isBinary || isBinaryCell(origIdx, ci) ? 'binary' : undefined}
+                      data-find-hit={isFindHit ? 'true' : undefined}
                       className={isEdited && !isEditing ? 'db-grid-cell-edited' : undefined}
                       onClick={e => onCellSelect(ri, ci, origIdx, e)}
                       onContextMenu={e => onCellContext(ri, ci, origIdx, e)}
                       onDoubleClick={() => startEdit(origIdx, ci, origIdx, col.name, val)}
                       style={{
                         ...tdStyle,
-                        cursor: lv ? 'pointer' : canEdit ? 'cell' : 'default',
-                        background: isEditing ? 'var(--surface-card)' : isEdited ? 'color-mix(in srgb, var(--signal-amber) 9%, transparent)' : isSel ? 'var(--accent-soft-alt)' : inMultiSel ? 'var(--accent-soft)' : 'transparent',
+                        cursor: lv ? 'pointer' : isColumnEditable(ci) ? 'cell' : 'default',
+                        background: isEditing ? 'var(--surface-card)' : isFindHit ? 'color-mix(in srgb, var(--signal-amber) 20%, transparent)' : isEdited ? 'color-mix(in srgb, var(--signal-amber) 9%, transparent)' : isSel ? 'var(--accent-soft-alt)' : inMultiSel ? 'var(--accent-soft)' : 'transparent',
                         boxShadow: isSel && !isEditing ? 'inset 0 0 0 1.5px var(--accent-primary)' : 'none',
                         color: 'var(--text-primary)',
                       }}>
                       {isEditing ? (
-                        <input autoFocus step="any" type={activeEditorKind.current === 'datetime' ? 'datetime-local' : activeEditorKind.current}
-                          aria-label={isBinaryCell(origIdx, ci) ? t('dbviews.binaryEditorLabel') : undefined}
-                          placeholder={isBinaryCell(origIdx, ci) ? '0x00ff' : undefined}
-                          value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
-                          onBlur={() => commitEdit(origIdx, col.name)}
-                          onKeyDown={e => { if (e.key === 'Enter') commitEdit(origIdx, col.name); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
-                          style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', font: 'inherit', color: 'var(--text-primary)' }} />
+                        activeEditorKind.current === 'enum' && activeEnumOptions.current ? (
+                          <EnumCellEditor
+                            value={editVal}
+                            options={activeEnumOptions.current}
+                            nullable={col.nullable}
+                            onChange={(v) => { editTouched.current = true; setEditVal(v) }}
+                            onCommit={(v, isNull) => commitEdit(origIdx, col.name, v, isNull)}
+                            onCancel={() => { editTouched.current = false; setEditing(null) }}
+                          />
+                        ) : activeEditorKind.current === 'date' || activeEditorKind.current === 'datetime' || activeEditorKind.current === 'time' ? (
+                          <TemporalCellEditor
+                            kind={activeEditorKind.current}
+                            value={editVal}
+                            onChange={v => { editTouched.current = true; setEditVal(v) }}
+                            onCommit={v => commitEdit(origIdx, col.name, v)}
+                            onCancel={() => { editTouched.current = false; setEditing(null) }}
+                          />
+                        ) : (
+                          <input autoFocus step="any" type="text"
+                            aria-label={isBinaryCell(origIdx, ci) ? t('dbviews.binaryEditorLabel') : undefined}
+                            placeholder={isBinaryCell(origIdx, ci) ? '0x00ff' : undefined}
+                            value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
+                            onBlur={() => commitEdit(origIdx, col.name)}
+                            onKeyDown={e => { if (e.key === 'Enter') commitEdit(origIdx, col.name); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
+                            style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', font: 'inherit', color: 'var(--text-primary)' }} />
+                        )
                       ) : lv ? (
                         <button
                           type="button"
@@ -1692,11 +2093,30 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                       onDoubleClick={() => startEdit(r, ci, r, col.name, val)}
                       style={{ ...tdStyle, cursor: 'cell', background: isEditing ? 'var(--surface-card)' : 'transparent', color: 'var(--text-secondary)' }}>
                       {isEditing ? (
-                        <input autoFocus step="any" type={activeEditorKind.current === 'datetime' ? 'datetime-local' : activeEditorKind.current}
-                          value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
-                          onBlur={() => commitEdit(r, col.name)}
-                          onKeyDown={e => { if (e.key === 'Enter') commitEdit(r, col.name); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
-                          style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', font: 'inherit', color: 'var(--text-primary)' }} />
+                        activeEditorKind.current === 'enum' && activeEnumOptions.current ? (
+                          <EnumCellEditor
+                            value={editVal}
+                            options={activeEnumOptions.current}
+                            nullable={col.nullable}
+                            onChange={(v) => { editTouched.current = true; setEditVal(v) }}
+                            onCommit={(v, isNull) => commitEdit(r, col.name, v, isNull)}
+                            onCancel={() => { editTouched.current = false; setEditing(null) }}
+                          />
+                        ) : activeEditorKind.current === 'date' || activeEditorKind.current === 'datetime' || activeEditorKind.current === 'time' ? (
+                          <TemporalCellEditor
+                            kind={activeEditorKind.current}
+                            value={editVal}
+                            onChange={v => { editTouched.current = true; setEditVal(v) }}
+                            onCommit={v => commitEdit(r, col.name, v)}
+                            onCancel={() => { editTouched.current = false; setEditing(null) }}
+                          />
+                        ) : (
+                          <input autoFocus step="any" type="text"
+                            value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
+                            onBlur={() => commitEdit(r, col.name)}
+                            onKeyDown={e => { if (e.key === 'Enter') commitEdit(r, col.name); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
+                            style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', font: 'inherit', color: 'var(--text-primary)' }} />
+                        )
                       ) : (
                         <span className="ell" style={{ color: cellText(val).length ? 'var(--text-primary)' : 'var(--text-faint)' }}>{cellText(val).length ? cellText(val) : '—'}</span>
                       )}
@@ -1744,11 +2164,22 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           {exportErr && <span className="row gap6" style={{ color: 'var(--danger-fg)' }}><Icon name="alert-triangle" size={12} /> {exportErr}</span>}
         </div>
         <div className="row gap8">
-          {/* 变更计数：默认只显示彩色圆点，具体数量以 hover tooltip 展示 */}
-          <span className="row" style={{ gap: 6 }}>
-            <span title={t('dbviews.statNew', { count: newCount })} style={{ color: 'var(--signal-green)', cursor: 'default', fontSize: 12 }}>●</span>
-            <span title={t('dbviews.statEdited', { count: editedCount })} style={{ color: 'var(--signal-amber)', cursor: 'default', fontSize: 12 }}>●</span>
-            <span title={t('dbviews.statDeleted', { count: deletedCount })} style={{ color: 'var(--danger-fg)', cursor: 'default', fontSize: 12 }}>●</span>
+          {virtualKeyOptions.length > 1 && activeVirtualKeyOption && (
+            <>
+              <VirtualRowIdPicker
+                options={virtualKeyOptions}
+                activeId={activeVirtualKeyOption.id}
+                disabled={pendingTotal > 0 || refreshing || !!editing || applying}
+                onChange={setSelectedVirtualKeyId}
+              />
+              <div style={{ width: 1, height: 14, background: 'var(--border-hairline)' }} />
+            </>
+          )}
+          {/* 变更计数：默认只显示三色圆点，具体数量以 hover tooltip 展示 */}
+          <span className="row" data-testid="dg-change-dots" style={{ gap: 6 }}>
+            <span data-testid="dg-dot-new" title={t('dbviews.statNew', { count: newCount })} style={{ color: 'var(--signal-green)', opacity: newCount > 0 ? 1 : 0.28, cursor: 'default', fontSize: 12 }}>●</span>
+            <span data-testid="dg-dot-edited" title={t('dbviews.statEdited', { count: editedCount })} style={{ color: 'var(--signal-amber)', opacity: editedCount > 0 ? 1 : 0.28, cursor: 'default', fontSize: 12 }}>●</span>
+            <span data-testid="dg-dot-deleted" title={t('dbviews.statDeleted', { count: deletedCount })} style={{ color: 'var(--danger-fg)', opacity: deletedCount > 0 ? 1 : 0.28, cursor: 'default', fontSize: 12 }}>●</span>
           </span>
           <div style={{ width: 1, height: 14, background: 'var(--border-hairline)' }} />
           {/* 分页 / 无限滚动模式切换（置于翻页按钮之前，保持末按钮为下一页） */}
@@ -1825,10 +2256,15 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
               { key: 'copy', icon: 'copy', label: t('dbviews.ctxCopy'), onClick: ctxCopy, show: true, danger: false },
               { key: 'copy-insert', icon: 'file-code', label: t('dbviews.ctxCopyInsert', { count: selectedOrigIdxs().length }), onClick: () => ctxCopySql('insert'), show: !!table && !resultLabel && selectedOrigIdxs().length > 0, danger: false },
               { key: 'copy-update', icon: 'file-code', label: t('dbviews.ctxCopyUpdate', { count: selectedOrigIdxs().length }), onClick: () => ctxCopySql('update'), show: canEdit && !resultLabel && selectedOrigIdxs().every(index => rowPk(index, baseRows[index] ?? []).length > 0) && selectedOrigIdxs().length > 0, danger: false },
+              { key: 'copy-extractor', icon: 'sliders', label: t('gridEdit.ctxCopyExtractor'), onClick: () => { setCtxMenu(null); setExtractorOpen(true) }, show: pageRows.length > 0, danger: false },
+              { key: 'find-replace', icon: 'search', label: t('gridEdit.ctxFindReplace'), onClick: () => { setCtxMenu(null); setFindOpen(true) }, show: true, danger: false },
+              { key: 'paste-new-rows', icon: 'plus', label: t('gridEdit.ctxPasteNewRows'), onClick: () => { void pasteFromClipboardMenu() }, show: canInsert, danger: false },
+              { key: 'revert-cell', icon: 'rotate-ccw', label: t('gridEdit.ctxRevertCell'), onClick: () => { const col = columns[ctxMenu.col]; if (col && sel.r >= 0) revertCell(sel.r, col.name); setCtxMenu(null) }, show: sel.r >= 0 && !!columns[ctxMenu.col] && edits[cellKey(sel.r, columns[ctxMenu.col].name)] !== undefined, danger: false },
               { key: 'null', icon: 'minus', label: t('dbviews.setNull'), onClick: () => setSelectedValue(null), show: canEdit && selectedOrigIdxs().length > 0, danger: false },
               { key: 'empty', icon: 'type', label: t(selectedOrigIdxs().some(r=>isBinaryCell(r,ctxMenu.col)) ? 'dbviews.setEmptyTextOrBytes' : 'dbviews.setEmptyString'), onClick: () => setSelectedValue(''), show: canEdit && selectedOrigIdxs().length > 0, danger: false },
               { key: 'delete', icon: 'trash-2', label: t('dbviews.ctxDeleteRows', { count: selectedOrigIdxs().length }), onClick: ctxDeleteRows, show: canEdit && selectedOrigIdxs().length > 0, danger: true },
               { key: 'bulk', icon: 'pencil', label: t('dbviews.ctxBulkEdit', { count: selectedCellCount }), onClick: ctxBulkEdit, show: canEdit && selectedCellCount > 0, danger: false },
+              { key: 'cond-update', icon: 'wand', label: t('gridEdit.ctxConditionalUpdate'), onClick: openConditionalUpdateModal, show: !!(connId && table && writable && livePreview && supportsServerFilter(engine)), danger: false },
             ] as const).filter(it => it.show).map(it => (
               <button key={it.key} role="menuitem" className="row" onClick={it.onClick}
                 style={{ width: '100%', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: 'transparent', color: it.danger ? 'var(--danger-fg)' : 'var(--text-secondary)', cursor: 'pointer', fontSize: 12.5, textAlign: 'left' }}>
@@ -1861,6 +2297,143 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
               <div className="row gap8" style={{ justifyContent: 'flex-end' }}>
                 <Btn variant="ghost" onClick={() => setBulkOpen(false)}>{t('dbviews.cancel')}</Btn>
                 <Btn variant="primary" icon="check" onClick={applyBulkEdit}>{t('dbviews.bulkEditApply')}</Btn>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {extractorOpen && (
+        <DataGridExtractorModal
+          columns={colNames}
+          rows={selectedOrigIdxs().length > 0 ? selectedRowValues() : exportRows()}
+          table={table}
+          schema={schema}
+          engine={engine}
+          pk={pkCols.length > 0 ? pkCols : (activeVirtualKeyOption?.kind === 'unique-index' ? activeVirtualKeyOption.columns : [])}
+          keyOverride={
+            pkCols.length === 0 && activeVirtualKeyOption?.kind === 'physical' && keyColumn && activeRowKeys
+              ? {
+                  column: keyColumn,
+                  values: (selectedOrigIdxs().length > 0 ? selectedOrigIdxs() : pageRows.map(e => e.origIdx)).map(i => activeRowKeys[i]),
+                }
+              : undefined
+          }
+          binaryCells={binaryForRows(
+            selectedOrigIdxs().length > 0 ? selectedOrigIdxs() : pageRows.map(e => e.origIdx),
+            selectedOrigIdxs().length > 0 ? selectedRowValues() : exportRows(),
+          )}
+          onCopy={text => { void copyValue(text) }}
+          onClose={() => setExtractorOpen(false)}
+        />
+      )}
+
+      {condOpen && connId && table && (
+        <div
+          data-modal-backdrop="true"
+          data-testid="dg-cond-update-modal"
+          onClick={() => !condBusy && setCondOpen(false)}
+          style={{ position: 'fixed', inset: 0, zIndex: 85, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('gridEdit.condUpdateTitle')}
+            onClick={e => e.stopPropagation()}
+            className="pop-in"
+            style={{ width: 540, maxWidth: '92vw', background: 'var(--surface-card)', borderRadius: 16, border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-window)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}
+          >
+            <div className="row" style={{ justifyContent: 'space-between', padding: '16px 20px 12px', borderBottom: '1px solid var(--border-hairline)' }}>
+              <div className="col" style={{ gap: 2 }}>
+                <span style={{ fontSize: 15, fontWeight: 700, color: 'var(--text-primary)' }}>{t('gridEdit.condUpdateTitle')}</span>
+                <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>{t('gridEdit.condUpdateSubtitle', { table: schema ? `${schema}.${table}` : table })}</span>
+              </div>
+              <IconBtn name="x" size={16} variant="bare" onClick={() => !condBusy && setCondOpen(false)} />
+            </div>
+            <div className="col" style={{ gap: 12, padding: '14px 20px 18px' }}>
+              <div className="row gap8" style={{ alignItems: 'center' }}>
+                <span style={{ width: 72, fontSize: 12, color: 'var(--text-secondary)', flex: 'none' }}>{t('gridEdit.condTargetColumn')}</span>
+                <select
+                  aria-label={t('gridEdit.condTargetColumn')}
+                  value={condTargetCol}
+                  onChange={e => { setCondTargetCol(e.target.value); setCondPreview(null) }}
+                  style={{ flex: '0 0 150px', height: 30, padding: '0 26px 0 8px', borderRadius: 7, border: '1px solid var(--border-hairline)', backgroundColor: 'var(--surface-subtle)', color: 'var(--text-primary)', fontSize: 12.5, outline: 'none' }}
+                >
+                  {columns.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
+                </select>
+                <input
+                  aria-label={t('gridEdit.condNewValue')}
+                  disabled={condSetNull}
+                  value={condSetNull ? '' : condNewVal}
+                  onChange={e => { setCondNewVal(e.target.value); setCondPreview(null) }}
+                  placeholder={condSetNull ? 'NULL' : t('gridEdit.condNewValue')}
+                  style={{ flex: 1, height: 30, padding: '0 9px', borderRadius: 7, border: '1px solid var(--border-hairline)', background: 'var(--surface-subtle)', color: 'var(--text-primary)', fontSize: 12.5, outline: 'none' }}
+                />
+                <label className="row gap6" style={{ fontSize: 11.5, color: 'var(--text-secondary)', cursor: 'pointer', flex: 'none' }}>
+                  <input type="checkbox" checked={condSetNull} onChange={e => { setCondSetNull(e.target.checked); setCondPreview(null) }} />
+                  <span>{t('gridEdit.condSetNull')}</span>
+                </label>
+              </div>
+
+              <div className="row gap8" style={{ alignItems: 'center' }}>
+                <span style={{ width: 72, fontSize: 12, color: 'var(--text-secondary)', flex: 'none' }}>{t('gridEdit.condFilterColumn')}</span>
+                <select
+                  aria-label={t('gridEdit.condFilterColumn')}
+                  value={condFilterCol}
+                  onChange={e => { setCondFilterCol(e.target.value); setCondPreview(null) }}
+                  style={{ flex: '0 0 130px', height: 30, padding: '0 26px 0 8px', borderRadius: 7, border: '1px solid var(--border-hairline)', backgroundColor: 'var(--surface-subtle)', color: 'var(--text-primary)', fontSize: 12.5, outline: 'none' }}
+                >
+                  {columns.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
+                </select>
+                <select
+                  aria-label={t('gridEdit.condFilterOp')}
+                  value={condFilterOp}
+                  onChange={e => { setCondFilterOp(e.target.value as ConditionalFilterOperator); setCondPreview(null) }}
+                  style={{ flex: '0 0 110px', height: 30, padding: '0 26px 0 8px', borderRadius: 7, border: '1px solid var(--border-hairline)', backgroundColor: 'var(--surface-subtle)', color: 'var(--text-primary)', fontSize: 12.5, outline: 'none' }}
+                >
+                  <option value="eq">=</option>
+                  <option value="neq">!=</option>
+                  <option value="gt">&gt;</option>
+                  <option value="gte">&gt;=</option>
+                  <option value="lt">&lt;</option>
+                  <option value="lte">&lt;=</option>
+                  <option value="like">LIKE</option>
+                  <option value="is_null">IS NULL</option>
+                  <option value="is_not_null">IS NOT NULL</option>
+                </select>
+                {condFilterOp !== 'is_null' && condFilterOp !== 'is_not_null' && (
+                  <input
+                    aria-label={t('gridEdit.condFilterVal')}
+                    value={condFilterVal}
+                    onChange={e => { setCondFilterVal(e.target.value); setCondPreview(null) }}
+                    placeholder={t('gridEdit.condFilterVal')}
+                    style={{ flex: 1, height: 30, padding: '0 9px', borderRadius: 7, border: '1px solid var(--border-hairline)', background: 'var(--surface-subtle)', color: 'var(--text-primary)', fontSize: 12.5, outline: 'none' }}
+                  />
+                )}
+              </div>
+
+              {condPreview && (
+                <div className="col" style={{ gap: 6 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
+                    {t('gridEdit.condMatchedSummary', { count: condPreview.matchedRows })}
+                  </span>
+                  <pre className="mono" style={{ margin: 0, padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border-hairline-alt)', background: 'var(--surface-sunken)', color: 'var(--text-primary)', fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                    {condPreview.sql}
+                  </pre>
+                </div>
+              )}
+
+              {condErr && (
+                <div className="row gap6" style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid var(--danger-border)', background: 'var(--danger-soft)', color: 'var(--danger-fg)', fontSize: 12 }}>
+                  <Icon name="alert-triangle" size={14} style={{ flex: 'none' }} />
+                  <span>{condErr}</span>
+                </div>
+              )}
+
+              <div className="row gap8" style={{ justifyContent: 'flex-end' }}>
+                <Btn variant="ghost" disabled={condBusy} onClick={() => setCondOpen(false)}>{t('dbviews.cancel')}</Btn>
+                <Btn variant="secondary" icon="search" disabled={condBusy || !condTargetCol} onClick={() => { void runConditionalUpdate(true) }}>{t('gridEdit.condPreviewBtn')}</Btn>
+                <Btn variant="primary" icon="check" disabled={condBusy || !condPreview} onClick={() => { void runConditionalUpdate(false) }}>{t('gridEdit.condExecuteBtn')}</Btn>
               </div>
             </div>
           </div>

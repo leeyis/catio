@@ -335,6 +335,9 @@ impl Driver for ManagedDriver {
     fn db_type(&self) -> DatabaseType {
         self.inner.db_type()
     }
+    fn driver_profile(&self) -> Option<&str> {
+        self.inner.driver_profile()
+    }
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
@@ -396,6 +399,22 @@ impl Driver for ManagedDriver {
     }
     async fn exec_statement_batch(&self, statements: StatementBatch) -> Result<u64, DbError> {
         self.inner.exec_statement_batch(statements).await
+    }
+    async fn exec_checked_dml_batch(
+        &self,
+        statements: &[crate::db::driver::CheckedStatement],
+    ) -> Result<Vec<u64>, DbError> {
+        self.inner.exec_checked_dml_batch(statements).await
+    }
+    async fn validate_virtual_row_key(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        pk_columns: &[&str],
+    ) -> Result<(), DbError> {
+        self.inner
+            .validate_virtual_row_key(schema, table, pk_columns)
+            .await
     }
     async fn paginated_query(
         &self,

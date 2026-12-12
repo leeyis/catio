@@ -8,7 +8,7 @@ import { DataGrid, StructureView, RedisKeyspaceView } from '../dbviews'
 import { useData } from '../../state/DataContext'
 import { tablePreview, tableStructure, dbErrMsg, type DbCapabilities } from '../../services/db'
 import { removeBinaryColumn, removeLargeValueColumn } from '../dbviews/binaryValue'
-import type { Connection, ResultColumn, BinaryCell, LargeValueCell } from '../../services/types'
+import type { Connection, ResultColumn, BinaryCell, LargeValueCell, StructIndex } from '../../services/types'
 
 /** Initial page size for the live table preview (matches DataGrid's default). */
 const PREVIEW_PAGE = 100
@@ -34,20 +34,21 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
   const [structureSection, setStructureSection] = useState<StructureSection>('columns')
 
   // ---- Live table-data fetch(平移自 DbWorkbench,语义不变)----
-  const [live, setLive] = useState<{ columns: ResultColumn[]; rows: unknown[][]; binaryCells?: BinaryCell[]; largeValues?: LargeValueCell[]; truncated?: boolean } | null>(null)
+  const [live, setLive] = useState<{ columns: ResultColumn[]; rows: unknown[][]; binaryCells?: BinaryCell[]; largeValues?: LargeValueCell[]; indexes?: StructIndex[]; truncated?: boolean } | null>(null)
   const [liveErr, setLiveErr] = useState<string | null>(null)
   const [rowKeys, setRowKeys] = useState<string[] | null>(null)
+  const [rowKeyColumn, setRowKeyColumn] = useState<string | null>(null)
   // True while (re)fetching a table's preview — drives the result-area loading
   // overlay so fast table switches show a transition instead of stale rows.
   const [loading, setLoading] = useState(false)
 
   const supportsPk = caps.constraints ?? ((conn.engine ?? '').toLowerCase() !== 'clickhouse')
-  const supportsRowIdentity = caps.rowIdentity ?? ((conn.engine ?? '').toLowerCase() === 'postgres')
+  const supportsRowIdentity = caps.rowIdentity ?? ['postgres', 'sqlite'].includes((conn.engine ?? '').toLowerCase())
 
   useEffect(() => {
-    if (!connId) { setLive(null); setLiveErr(null); setRowKeys(null); setLoading(false); return }
+    if (!connId) { setLive(null); setLiveErr(null); setRowKeys(null); setRowKeyColumn(null); setLoading(false); return }
     let cancelled = false
-    setLive(null); setRowKeys(null)
+    setLive(null); setRowKeys(null); setRowKeyColumn(null)
     setLiveErr(null)
     setLoading(true)
     Promise.all([
@@ -57,35 +58,52 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
       .then(([res, struct]) => {
         if (cancelled) return
         const pkNames = new Set((struct?.columns ?? []).filter(c => c.key === 'PK' && supportsPk).map(c => c.name))
-        // 列名→注释映射（零额外请求,来自并行加载的 structure）。仅表预览使用;
+        // 列名→注释与可空性映射（零额外请求,来自并行加载的 structure）。仅表预览使用;
         // 空注释不入表,避免给所有列硬塞空串而误触发结果区的注释切换按钮。
         const commentByName = new Map<string, string>()
-        for (const c of struct?.columns ?? []) if (c.comment) commentByName.set(c.name, c.comment)
-        const ctidIdx = supportsRowIdentity && struct && !struct.columns.some(c => c.name === '__ctid')
-          ? res.columns.findIndex(c => c.name === '__ctid') : -1
+        const nullableByName = new Map<string, boolean>()
+        for (const c of struct?.columns ?? []) {
+          if (c.comment) commentByName.set(c.name, c.comment)
+          nullableByName.set(c.name, c.nullable)
+        }
+        const hiddenIdx = supportsRowIdentity && struct
+          ? res.columns.findIndex(c => (c.name === '__ctid' || c.name === '__rowid') && !struct.columns.some(sc => sc.name === c.name))
+          : -1
         let cols = res.columns
         let rws = res.rows
         let keys: string[] | null = null
-        if (ctidIdx >= 0) {
-          if (pkNames.size === 0) keys = res.rows.map(r => String(r[ctidIdx]))
-          cols = res.columns.filter((_, i) => i !== ctidIdx)
-          rws = res.rows.map(r => r.filter((_, i) => i !== ctidIdx))
+        let keyCol: string | null = null
+        if (hiddenIdx >= 0) {
+          const hiddenName = res.columns[hiddenIdx].name
+          if (pkNames.size === 0) {
+            keys = res.rows.map(r => String(r[hiddenIdx]))
+            if (hiddenName === '__ctid') keyCol = 'ctid'
+            else if ((conn.engine ?? '').toLowerCase() === 'sqlite') keyCol = '_rowid_'
+            else keyCol = 'ROWID'
+          }
+          cols = res.columns.filter((_, i) => i !== hiddenIdx)
+          rws = res.rows.map(r => r.filter((_, i) => i !== hiddenIdx))
         }
         const columns: ResultColumn[] = cols.map(c => {
           const comment = commentByName.get(c.name)
           const pk = pkNames.has(c.name) || undefined
-          return (comment !== undefined || pk) ? { ...c, ...(pk ? { pk: true } : {}), ...(comment !== undefined ? { comment } : {}) } : c
+          const nullable = nullableByName.get(c.name)
+          return (comment !== undefined || pk || nullable !== undefined)
+            ? { ...c, ...(pk ? { pk: true } : {}), ...(comment !== undefined ? { comment } : {}), ...(nullable !== undefined ? { nullable } : {}) }
+            : c
         })
         setLive({
           columns,
           rows: rws,
-          binaryCells: removeBinaryColumn(res.binaryCells, ctidIdx),
-          largeValues: removeLargeValueColumn(res.largeValues, ctidIdx),
+          binaryCells: removeBinaryColumn(res.binaryCells, hiddenIdx),
+          largeValues: removeLargeValueColumn(res.largeValues, hiddenIdx),
+          indexes: struct?.indexes ?? [],
           truncated: res.truncated,
         })
         setRowKeys(keys)
+        setRowKeyColumn(keyCol)
       })
-      .catch(e => { if (!cancelled) { setLiveErr(dbErrMsg(e)); setRowKeys(null) } })
+      .catch(e => { if (!cancelled) { setLiveErr(dbErrMsg(e)); setRowKeys(null); setRowKeyColumn(null) } })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [connId, schema, table])
@@ -150,9 +168,9 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
               largeValues={live?.largeValues}
               statusTones={D.statusTones} density={density} key={`${connId}.${schema ?? ''}.${table}`}
               writable={caps.writable && sqlDml} transactions={caps.transactions} connId={connId} table={table} schema={schema} engine={conn.engine}
-              rowKeys={rowKeys ?? undefined} keyColumn={rowKeys ? 'ctid' : undefined}
+              rowKeys={rowKeys ?? undefined} keyColumn={rowKeyColumn ?? undefined} tableIndexes={live?.indexes}
               loadColumnMetadata={sqlDml ? async () => (await tableStructure(connId, schema ?? '', table)).columns.map(c => ({
-                name: c.name, type: c.type, pk: c.key === 'PK' && supportsPk, fk: c.key === 'FK', comment: c.comment || undefined,
+                name: c.name, type: c.type, pk: c.key === 'PK' && supportsPk, fk: c.key === 'FK', nullable: c.nullable, comment: c.comment || undefined,
               })) : undefined}
               livePreview truncated={live?.truncated} loadError={liveErr ?? undefined} />
           : <DataGrid

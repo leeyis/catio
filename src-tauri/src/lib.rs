@@ -315,7 +315,10 @@ pub fn run() {
             runtime_diagnostics::diagnostics_open_dir,
             agent::commands::agent_start_turn,
             agent::commands::agent_respond,
-            agent::commands::agent_cancel
+            agent::commands::agent_cancel,
+            // ── WU-05: DataGrid editability & conditional batch update ───────
+            db::commands::db_analyze_query_editability,
+            db::commands::db_execute_conditional_update
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

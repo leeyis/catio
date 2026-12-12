@@ -1,10 +1,18 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { LanguageProvider } from '../../state/LanguageContext'
 import i18n from '../../i18n'
 import { DataGrid } from './DataGrid'
+import { WriteGuardProvider } from './WriteUnlockModal'
 
-const api = vi.hoisted(() => ({ tablePreview: vi.fn(), previewDml: vi.fn(), applyEdits: vi.fn() }))
+const api = vi.hoisted(() => ({
+  tablePreview: vi.fn(),
+  previewDml: vi.fn(),
+  applyEdits: vi.fn(),
+  getWriteUnlockState: vi.fn(),
+  unlockWrites: vi.fn(),
+  lockWrites: vi.fn(),
+}))
 vi.mock('../../services/db', async original => ({
   ...await original<typeof import('../../services/db')>(), ...api,
 }))
@@ -109,5 +117,69 @@ describe('database grid safety and paging', () => {
     fireEvent.click(screen.getByTitle('Save edits'))
     expect(await screen.findByRole('alert')).toHaveTextContent('preview denied')
     expect(screen.getByTitle('Save edits')).toBeInTheDocument()
+  })
+
+  it('includes originalCells snapshot in update & delete requests for backend optimistic locking', async () => {
+    wrap(<DataGrid columns={columns} rows={[[1, 'orig-v1'], [2, 'orig-v2']]} connId="c1" table="items" livePreview />)
+    fireEvent.doubleClick(screen.getByText('orig-v1'))
+    fireEvent.change(screen.getByDisplayValue('orig-v1'), { target: { value: 'changed-v1' } })
+    fireEvent.keyDown(screen.getByDisplayValue('changed-v1'), { key: 'Enter' })
+
+    // Mark row 2 for deletion
+    fireEvent.click(screen.getByText('orig-v2'))
+    fireEvent.click(screen.getByTitle('Delete row'))
+    fireEvent.click(screen.getByTitle('Save edits'))
+
+    await waitFor(() => expect(api.previewDml).toHaveBeenCalledTimes(2))
+    expect(api.previewDml).toHaveBeenCalledWith('c1', expect.objectContaining({
+      kind: 'update',
+      pk: [['id', 1]],
+      cells: [['value', 'changed-v1']],
+      originalCells: [['value', 'orig-v1']],
+    }))
+    expect(api.previewDml).toHaveBeenCalledWith('c1', expect.objectContaining({
+      kind: 'delete',
+      pk: [['id', 2]],
+      originalCells: [['value', 'orig-v2']],
+    }))
+  })
+
+  it('triggers top-layer #modal-unlock on read-only Apply without destroying the DML preview modal underneath', async () => {
+    api.previewDml.mockResolvedValue('UPDATE "items" SET "value" = \'new\' WHERE "id" = 1')
+    api.applyEdits
+      .mockRejectedValueOnce({ kind: 'ReadOnlyBlocked', message: 'connection is read-only' })
+      .mockResolvedValueOnce(1)
+    api.unlockWrites.mockResolvedValue({
+      readOnly: true,
+      isProduction: true,
+      unlocked: true,
+      remainingSecs: 900,
+      expiresAtUnixMs: Date.now() + 900_000,
+      reason: 'fix item',
+    })
+
+    render(
+      <LanguageProvider>
+        <WriteGuardProvider>
+          <DataGrid columns={columns} rows={[[1, 'old']]} connId="c1" table="items" livePreview />
+        </WriteGuardProvider>
+      </LanguageProvider>,
+    )
+
+    fireEvent.doubleClick(screen.getByText('old'))
+    fireEvent.change(screen.getByDisplayValue('old'), { target: { value: 'new' } })
+    fireEvent.keyDown(screen.getByDisplayValue('new'), { key: 'Enter' })
+    fireEvent.click(screen.getByTitle('Save edits'))
+    expect(await screen.findByText(/Review changes/i)).toBeInTheDocument()
+
+    // Clicking Apply hits ReadOnly -> opens #modal-unlock on top without unmounting Review changes
+    const previewCard = screen.getByText(/Review changes/i).closest('.pop-in') as HTMLElement
+    fireEvent.click(within(previewCard).getByText(/^Apply$/i))
+    expect(await screen.findByText(/Temporarily unlock read-only protection/i)).toBeInTheDocument()
+    expect(screen.getByText(/Review changes/i)).toBeInTheDocument()
+
+    // Confirm unlock -> automatically retries applyEdits and succeeds
+    fireEvent.click(screen.getByTestId('unlock-confirm-btn'))
+    await waitFor(() => expect(api.applyEdits).toHaveBeenCalledTimes(2))
   })
 })

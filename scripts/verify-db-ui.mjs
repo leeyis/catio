@@ -496,6 +496,19 @@ function createRpcHandler() {
       case 'ssh_list_tunnels':
       case 'mcp_list_servers':
         return []
+      case 'db_preview_dml':
+        return 'UPDATE "public"."orders" SET "status" = \'shipped\' WHERE "id" = 1001 AND "status" = \'paid\''
+      case 'db_apply_edits':
+        return 1
+      case 'db_analyze_query_editability':
+        return { editable: false, isJoin: false, tables: [], columns: [], reason: null }
+      case 'db_execute_conditional_update':
+        return {
+          sql: 'UPDATE "public"."orders" SET "status" = \'archived\' WHERE "status" = \'pending\'',
+          matchedRows: 12,
+          affectedRows: args.req?.dryRun ? 0 : 12,
+          dryRun: !!args.req?.dryRun,
+        }
       default:
         return null
     }
@@ -1322,6 +1335,135 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       // Close large-value inspector
       await page.locator('aside[role="complementary"] button:has(svg[data-icon="x"])').first().click()
       await page.waitForSelector('[data-testid="db-value-content"]', { state: 'hidden', timeout: 5000 })
+
+      // WU-05: Dirty cell (zero left vertical stripe, top-right 4px amber dot, hover revert), 3-color change dots, and floating Cmd/Ctrl+F find & replace bar
+      const statusCell = page.locator('[data-testid="grid-row"][data-row-index="0"] [data-col-index="2"]').first()
+      await statusCell.dblclick()
+      const editInput = page.locator('[data-testid="grid-row"][data-row-index="0"] input').first()
+      await editInput.waitFor({ state: 'visible', timeout: 5000 })
+      await editInput.fill('shipped')
+      await editInput.press('Enter')
+      await page.waitForSelector('.db-grid-cell-edited', { timeout: 5000 })
+      // Move cursor away from row 0 so the non-hovered 4px top-right amber dot is rendered visibly
+      await page.mouse.move(20, 20)
+
+      const dirtyCellCheck = await page.evaluate(() => {
+        const errs = []
+        const dirty = document.querySelector('.db-grid-cell-edited')
+        if (!dirty) return ['missing .db-grid-cell-edited after inline edit']
+        const st = getComputedStyle(dirty)
+        if ((parseFloat(st.borderLeftWidth) || 0) >= 2) {
+          errs.push(`dirty cell has forbidden left vertical border (${st.borderLeftWidth})`)
+        }
+        const before = getComputedStyle(dirty, '::before')
+        if (before && before.content && before.content !== 'none' && before.content !== 'normal') {
+          const bw = parseFloat(before.width) || 0
+          const bh = parseFloat(before.height) || 0
+          if (bw > 0 && bh >= 12) {
+            errs.push(`dirty cell has forbidden ::before left stripe (${bw}x${bh})`)
+          }
+        }
+        const after = getComputedStyle(dirty, '::after')
+        const aw = parseFloat(after.width) || 0
+        const ah = parseFloat(after.height) || 0
+        if (after.display === 'none' || Math.abs(aw - 4) > 0.5 || Math.abs(ah - 4) > 0.5) {
+          errs.push(`dirty cell ::after dot expected visible 4x4px, got display=${after.display} ${aw}x${ah}px`)
+        }
+        if (!dirty.querySelector('.cell-revert')) {
+          errs.push('dirty cell missing hover .cell-revert button')
+        }
+        const dots = document.querySelector('[data-testid="dg-change-dots"]')
+        const editedDot = document.querySelector('[data-testid="dg-dot-edited"]')
+        const newDot = document.querySelector('[data-testid="dg-dot-new"]')
+        const delDot = document.querySelector('[data-testid="dg-dot-deleted"]')
+        if (!dots || !editedDot || !newDot || !delDot) {
+          errs.push('missing 3-color change dots in DataGrid status bar')
+        } else if (parseFloat(getComputedStyle(editedDot).opacity) < 0.9) {
+          errs.push(`edited change dot should be active (opacity=1), got ${getComputedStyle(editedDot).opacity}`)
+        }
+        return errs
+      })
+      allFailures.push(...dirtyCellCheck.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu05-dirty] ${f}`))
+
+      // Trigger Cmd/Ctrl+F floating find & replace bar
+      const gridContainer = page.locator('[data-testid="grid-scroll-container"]')
+      await gridContainer.focus()
+      await page.keyboard.press('Control+f')
+      await page.waitForSelector('[data-testid="dg-find-bar"]', { timeout: 5000 })
+      await page.locator('[data-testid="dg-find-input"]').fill('pending')
+      await page.waitForSelector('[data-find-hit="true"]', { timeout: 5000 })
+
+      const findBarCheck = await page.evaluate(() => {
+        const errs = []
+        const bar = document.querySelector('[data-testid="dg-find-bar"]')
+        const host = document.querySelector('.db-grid-content')
+        if (!bar || !host) return ['missing #dg-find-bar or .db-grid-content']
+        const br = bar.getBoundingClientRect()
+        const hr = host.getBoundingClientRect()
+        if (br.width <= 0 || br.height <= 0) {
+          errs.push('#dg-find-bar has zero dimensions')
+        }
+        if (br.left < hr.left - 1 || br.right > hr.right + 1 || br.top < hr.top - 1 || br.bottom > window.innerHeight + 1) {
+          errs.push(`#dg-find-bar overflows container/viewport (bar=${Math.round(br.left)},${Math.round(br.top)}..${Math.round(br.right)},${Math.round(br.bottom)} vs host=${Math.round(hr.left)},${Math.round(hr.top)}..${Math.round(hr.right)},${Math.round(hr.bottom)})`)
+        }
+        const hits = document.querySelectorAll('[data-find-hit="true"]').length
+        if (hits === 0) {
+          errs.push('expected >= 1 highlighted [data-find-hit="true"] cell for query "pending"')
+        }
+        return errs
+      })
+      allFailures.push(...findBarCheck.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu05-find] ${f}`))
+
+      const wu05Inv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...wu05Inv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu05-inv] ${f}`))
+      agg.selectArrowsMissing += wu05Inv.metrics.selectArrowsMissing
+      agg.fallbackIcons += wu05Inv.metrics.fallbackIcons
+      agg.leftStripes += wu05Inv.metrics.leftStripes
+      agg.wcagFailures += wu05Inv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu05-${mode}-${theme}-grid-edit-find.png`), animations: 'disabled' })
+      }
+
+      // Close find bar and revert dirty cell cleanly so subsequent suites start pristine
+      await page.locator('[data-testid="dg-find-close"]').click()
+      await page.waitForSelector('[data-testid="dg-find-bar"]', { state: 'hidden', timeout: 5000 })
+      await page.locator('.db-grid-cell-edited').first().hover()
+      await page.locator('.db-grid-cell-edited .cell-revert').first().click()
+      await page.waitForSelector('.db-grid-cell-edited', { state: 'hidden', timeout: 5000 })
+
+      // Verify Custom Copy Extractor modal once at 1440 (Dawn + Amber/Grove dark backdrop check)
+      if (viewport.width === 1440) {
+        await statusCell.click({ button: 'right' })
+        await page.locator('[role="menu"] [role="menuitem"]', { hasText: /自定义提取器|Copy with custom extractor/ }).click()
+        await page.waitForSelector('[data-testid="dg-extractor-modal"]', { timeout: 5000 })
+        const extInv = await evaluateUiInvariants(page, {
+          theme,
+          expectModal: true,
+          expectCheckbox: true,
+          expectEngineGlyph: false,
+          expectSelects: true,
+          expectConnRows: true,
+        })
+        allFailures.push(...extInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu05-extractor] ${f}`))
+        agg.selectArrowsMissing += extInv.metrics.selectArrowsMissing
+        agg.fallbackIcons += extInv.metrics.fallbackIcons
+        agg.leftStripes += extInv.metrics.leftStripes
+        agg.wcagFailures += extInv.metrics.wcagFailures
+        if (screenshotsDir && theme === 'dawn') {
+          await page.screenshot({ path: path.join(screenshotsDir, `wu05-${mode}-${theme}-extractor.png`), animations: 'disabled' })
+        }
+        await page.locator('[data-testid="dg-extractor-modal"] button:has(svg[data-icon="x"])').first().click()
+        await page.waitForSelector('[data-testid="dg-extractor-modal"]', { state: 'hidden', timeout: 5000 })
+      }
     }
 
     if (screenshotsDir && viewport.width === 1440 && !runWave0Conn && !runWave0Ro && !runWave1Grid) {

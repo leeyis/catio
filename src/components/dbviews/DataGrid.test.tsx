@@ -16,6 +16,8 @@ const exportXlsx = vi.fn()
 const readLargeValueChunk = vi.fn()
 const downloadLargeValue = vi.fn()
 const releaseLargeValue = vi.fn()
+const analyzeQueryEditability = vi.fn()
+const executeConditionalUpdate = vi.fn()
 vi.mock('../../services/db', () => ({
   previewDml: (...a: unknown[]) => previewDml(...a),
   applyEdits: (...a: unknown[]) => applyEdits(...a),
@@ -27,6 +29,8 @@ vi.mock('../../services/db', () => ({
   readLargeValueChunk: (...a: unknown[]) => readLargeValueChunk(...a),
   downloadLargeValue: (...a: unknown[]) => downloadLargeValue(...a),
   releaseLargeValue: (...a: unknown[]) => releaseLargeValue(...a),
+  analyzeQueryEditability: (...a: unknown[]) => analyzeQueryEditability(...a),
+  executeConditionalUpdate: (...a: unknown[]) => executeConditionalUpdate(...a),
   dbErrMsg: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }))
 
@@ -37,7 +41,16 @@ const wrap = (ui: React.ReactNode) => render(<LanguageProvider>{ui}</LanguagePro
 
 describe('DataGrid generic rows', () => {
   beforeAll(async () => { await i18n.changeLanguage('en'); Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true }) })
-  beforeEach(() => { previewDml.mockReset(); applyEdits.mockReset(); queryPage.mockReset(); tablePreview.mockReset(); tableQuery.mockReset(); exportFile.mockReset() })
+  beforeEach(() => {
+    previewDml.mockReset()
+    applyEdits.mockReset()
+    queryPage.mockReset()
+    tablePreview.mockReset()
+    tableQuery.mockReset()
+    exportFile.mockReset()
+    analyzeQueryEditability.mockReset()
+    executeConditionalUpdate.mockReset()
+  })
 
   it('renders columns and indexed row values', () => {
     const columns: ResultColumn[] = [
@@ -833,6 +846,323 @@ describe('DataGrid generic rows', () => {
       expect(row.querySelector('.dot')).toBeNull()
       const customerSpan = within(row).getByText('42')
       expect(customerSpan.style.color).not.toContain('signal-blue')
+    })
+  })
+
+  describe('WU-05 DataGrid editing depth enhancements', () => {
+    it('supports single-cell revert via hover button, context menu, and Cmd/Ctrl+Z', () => {
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'name', type: 'text' },
+      ]
+      const rows: unknown[][] = [[1, 'alice'], [2, 'bob']]
+      const { container } = wrap(<DataGrid columns={columns} rows={rows} writable connId="c1" table="users" />)
+
+      // Edit alice -> ALICE
+      fireEvent.doubleClick(screen.getByText('alice'))
+      const input = screen.getByDisplayValue('alice')
+      fireEvent.change(input, { target: { value: 'ALICE' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+
+      const dirtyCell = container.querySelector('.db-grid-cell-edited') as HTMLElement
+      expect(dirtyCell).toBeTruthy()
+      expect(dirtyCell.querySelector('.cell-revert')).toBeTruthy()
+      expect(screen.getByTitle('1 edited')).toBeInTheDocument()
+
+      // Revert via Ctrl+Z on the selected dirty cell
+      const grid = container.querySelector('[data-testid="grid-scroll-container"]') as HTMLElement
+      fireEvent.keyDown(grid, { key: 'z', ctrlKey: true })
+      expect(container.querySelector('.db-grid-cell-edited')).toBeNull()
+      expect(screen.getByTitle('0 edited')).toBeInTheDocument()
+
+      // Re-edit bob -> BOB and revert via context menu item
+      fireEvent.doubleClick(screen.getByText('bob'))
+      const input2 = screen.getByDisplayValue('bob')
+      fireEvent.change(input2, { target: { value: 'BOB' } })
+      fireEvent.keyDown(input2, { key: 'Enter' })
+      expect(screen.getByTitle('1 edited')).toBeInTheDocument()
+
+      fireEvent.contextMenu(within(grid).getByText('BOB'))
+      fireEvent.click(within(screen.getByRole('menu')).getByText(/Revert cell edit/i))
+      expect(screen.getByTitle('0 edited')).toBeInTheDocument()
+      expect(within(grid).getByText('bob')).toBeInTheDocument()
+    })
+
+    it('pastes TSV/CSV into pending draft newRows on Cmd+V without directly writing to DB, and Cmd+S opens preview', async () => {
+      previewDml.mockResolvedValue('INSERT INTO "users" ("id", "name") VALUES (3, \'carol\')')
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'name', type: 'text' },
+      ]
+      const rows: unknown[][] = [[1, 'alice']]
+      const { container } = wrap(<DataGrid columns={columns} rows={rows} writable connId="c1" table="users" />)
+      const grid = container.querySelector('[data-testid="grid-scroll-container"]') as HTMLElement
+
+      // Select column 0 so pasted 2-column TSV aligns with id, name
+      const firstCell = container.querySelector('[data-testid="grid-row"] [data-col-index="0"]') as HTMLElement
+      fireEvent.click(firstCell)
+      fireEvent.paste(grid, {
+        clipboardData: { getData: () => '3\tcarol\n4\tdave' },
+      })
+
+      // Never writes directly to DB
+      expect(applyEdits).not.toHaveBeenCalled()
+      expect(screen.getByTitle('2 new')).toBeInTheDocument()
+      expect(within(grid).getByText('carol')).toBeInTheDocument()
+      expect(within(grid).getByText('dave')).toBeInTheDocument()
+
+      // Cmd+S / Ctrl+S opens preview modal
+      fireEvent.keyDown(grid, { key: 's', ctrlKey: true })
+      await waitFor(() => expect(previewDml).toHaveBeenCalledTimes(2))
+      expect(await screen.findByText(/Review changes/i)).toBeInTheDocument()
+      expect(applyEdits).not.toHaveBeenCalled()
+    })
+
+    it('Cmd+F opens floating find & replace bar, highlights matches, and batch-replaces into draft edits', () => {
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'status', type: 'text' },
+        { name: 'note', type: 'text' },
+      ]
+      const rows: unknown[][] = [
+        [1, 'pending', 'pending review'],
+        [2, 'paid', 'settled'],
+        [3, 'pending', 'pending check'],
+      ]
+      const { container } = wrap(<DataGrid columns={columns} rows={rows} writable connId="c1" table="orders" />)
+      const grid = container.querySelector('[data-testid="grid-scroll-container"]') as HTMLElement
+
+      // Select status column so "column" scope targets status only
+      fireEvent.click(within(grid).getAllByText('pending')[0])
+      fireEvent.keyDown(grid, { key: 'f', ctrlKey: true })
+
+      const bar = screen.getByTestId('dg-find-bar')
+      expect(bar).toBeInTheDocument()
+
+      fireEvent.change(screen.getByTestId('dg-find-input'), { target: { value: 'pending' } })
+      expect(screen.getByTestId('dg-find-count')).toHaveTextContent('1 / 4')
+      expect(container.querySelectorAll('[data-find-hit="true"]').length).toBe(4)
+
+      // Replace only in current column ("status")
+      fireEvent.change(screen.getByTestId('dg-replace-scope'), { target: { value: 'column' } })
+      fireEvent.change(screen.getByTestId('dg-replace-input'), { target: { value: 'queued' } })
+      fireEvent.click(screen.getByTestId('dg-replace-btn'))
+
+      expect(within(grid).getAllByText('queued').length).toBe(2)
+      // note column values remain untouched because scope=column
+      expect(within(grid).getByText('pending review')).toBeInTheDocument()
+      expect(within(grid).getByText('pending check')).toBeInTheDocument()
+      expect(screen.getByTitle('2 edited')).toBeInTheDocument()
+    })
+
+    it('opens custom copy extractor modal and copies formatted output via clipboard', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined)
+      Object.assign(navigator, { clipboard: { writeText } })
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'name', type: 'text' },
+      ]
+      const rows: unknown[][] = [[1, 'alice'], [2, 'bob']]
+      wrap(<DataGrid columns={columns} rows={rows} writable connId="c1" table="users" engine="postgres" />)
+
+      fireEvent.contextMenu(screen.getByText('alice'))
+      fireEvent.click(within(screen.getByRole('menu')).getByText(/Copy with custom extractor/i))
+
+      const modal = screen.getByTestId('dg-extractor-modal')
+      expect(modal).toBeInTheDocument()
+      fireEvent.change(screen.getByTestId('dg-extractor-format'), { target: { value: 'custom' } })
+      fireEvent.change(screen.getByTestId('dg-extractor-row-template'), { target: { value: '{{id}}={{name}}' } })
+      expect(screen.getByTestId('dg-extractor-preview')).toHaveTextContent('1=alice')
+
+      fireEvent.click(screen.getByText(/Copy extracted output/i))
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('1=alice'))
+    })
+
+    it('allows switching virtual row ID on PK-less tables between physical locator, verified UNIQUE index, and read-only', async () => {
+      previewDml.mockResolvedValue('UPDATE "logs" SET "note" = \'updated\' WHERE "email" = \'a@x.io\'')
+      const columns: ResultColumn[] = [
+        { name: 'email', type: 'text', nullable: false },
+        { name: 'note', type: 'text', nullable: true },
+      ]
+      const rows: unknown[][] = [['a@x.io', 'old']]
+      const tableIndexes = [{ name: 'idx_uniq_email', cols: 'email', unique: true, method: 'btree' }]
+      const { container } = wrap(
+        <DataGrid
+          columns={columns}
+          rows={rows}
+          writable
+          connId="c1"
+          table="logs"
+          engine="sqlite"
+          keyColumn="_rowid_"
+          rowKeys={['42']}
+          tableIndexes={tableIndexes}
+        />,
+      )
+
+      const picker = screen.getByTestId('dg-virtual-rowid-select') as HTMLSelectElement
+      expect(picker).toBeInTheDocument()
+      // Default selects physical _rowid_
+      expect(picker.value).toBe('physical:_rowid_')
+
+      // Switch to verified non-null UNIQUE index
+      fireEvent.change(picker, { target: { value: 'unique:email' } })
+      fireEvent.doubleClick(screen.getByText('old'))
+      const input = screen.getByDisplayValue('old')
+      fireEvent.change(input, { target: { value: 'updated' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      fireEvent.click(screen.getByTitle(/Save edits/i))
+
+      await waitFor(() => expect(previewDml).toHaveBeenCalledWith(
+        'c1',
+        expect.objectContaining({
+          pk: [['email', 'a@x.io']],
+          cells: [['note', 'updated']],
+          originalCells: [['note', 'old']],
+        }),
+      ))
+
+      // Close preview, discard, and switch to read-only ("none") -> editing disabled
+      fireEvent.click(screen.getByText(/^Cancel$/i))
+      fireEvent.click(screen.getByTitle('Discard changes'))
+      fireEvent.change(picker, { target: { value: 'none' } })
+      const gridBody = container.querySelector('[data-testid="grid-scroll-container"]') as HTMLElement
+      fireEvent.doubleClick(within(gridBody).getByText('old'))
+      expect(screen.queryByDisplayValue('old')).toBeNull()
+    })
+
+    it('renders dedicated enum and temporal cell editors with --select-arrow compatible styling', () => {
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'status', type: "enum('open','closed')", nullable: false },
+        { name: 'due_date', type: 'date', nullable: true },
+      ]
+      const rows: unknown[][] = [[1, 'open', '2026-12-12']]
+      wrap(<DataGrid columns={columns} rows={rows} writable connId="c1" table="tasks" />)
+
+      // Enum editor opens as <select> using backgroundColor (not background shorthand)
+      fireEvent.doubleClick(screen.getByText('open'))
+      const enumSel = screen.getByTestId('grid-enum-editor') as HTMLSelectElement
+      expect(enumSel).toBeInTheDocument()
+      expect(enumSel.style.backgroundColor).toContain('var(--surface-card)')
+      fireEvent.change(enumSel, { target: { value: 'closed' } })
+      expect(screen.getByTitle('1 edited')).toBeInTheDocument()
+
+      // Temporal editor opens with Now quick-fill button
+      fireEvent.doubleClick(screen.getByText('2026-12-12'))
+      expect(screen.getByTestId('grid-temporal-editor')).toBeInTheDocument()
+      fireEvent.mouseDown(screen.getByTitle(/Fill current date\/time/i))
+      expect(screen.queryByTestId('grid-temporal-editor')).toBeNull()
+    })
+
+    it('groups JOIN query edits by owning base table and blocks editing computed expression columns', async () => {
+      previewDml.mockResolvedValue('UPDATE ...')
+      const columns: ResultColumn[] = [
+        { name: 'order_id', type: 'int' },
+        { name: 'status', type: 'text' },
+        { name: 'customer_id', type: 'int' },
+        { name: 'customer_name', type: 'text' },
+        { name: 'upper_status', type: 'text' },
+      ]
+      const rows: unknown[][] = [[10, 'pending', 7, 'Alice', 'PENDING']]
+      const queryEditability = {
+        editable: true,
+        isJoin: true,
+        tables: [
+          { alias: 'o', schema: null, table: 'orders', pkColumns: ['id'], pkResultIndexes: [0], rowIdColumn: null, rowIdResultIndex: null, editable: true, reason: null },
+          { alias: 'c', schema: null, table: 'customers', pkColumns: ['id'], pkResultIndexes: [2], rowIdColumn: null, rowIdResultIndex: null, editable: true, reason: null },
+        ],
+        columns: [
+          { resultIndex: 0, outputName: 'order_id', tableAlias: 'o', columnName: 'id', isPk: true, editable: true, reason: null },
+          { resultIndex: 1, outputName: 'status', tableAlias: 'o', columnName: 'status', isPk: false, editable: true, reason: null },
+          { resultIndex: 2, outputName: 'customer_id', tableAlias: 'c', columnName: 'id', isPk: true, editable: true, reason: null },
+          { resultIndex: 3, outputName: 'customer_name', tableAlias: 'c', columnName: 'name', isPk: false, editable: true, reason: null },
+          { resultIndex: 4, outputName: 'upper_status', tableAlias: null, columnName: null, isPk: false, editable: false, reason: 'computed expression' },
+        ],
+        reason: null,
+      }
+
+      wrap(
+        <DataGrid
+          columns={columns}
+          rows={rows}
+          writable
+          connId="c1"
+          sql="SELECT o.id AS order_id, o.status, c.id AS customer_id, c.name AS customer_name, UPPER(o.status) AS upper_status FROM orders o JOIN customers c ON o.customer_id = c.id"
+          queryEditability={queryEditability}
+        />,
+      )
+
+      expect(screen.getByTestId('dg-join-editable-badge')).toBeInTheDocument()
+
+      // Computed column cannot be edited
+      fireEvent.doubleClick(screen.getByText('PENDING'))
+      expect(screen.queryByDisplayValue('PENDING')).toBeNull()
+
+      // Edit column from orders + column from customers on the same row
+      fireEvent.doubleClick(screen.getByText('pending'))
+      fireEvent.change(screen.getByDisplayValue('pending'), { target: { value: 'paid' } })
+      fireEvent.keyDown(screen.getByDisplayValue('paid'), { key: 'Enter' })
+
+      fireEvent.doubleClick(screen.getByText('Alice'))
+      fireEvent.change(screen.getByDisplayValue('Alice'), { target: { value: 'Alicia' } })
+      fireEvent.keyDown(screen.getByDisplayValue('Alicia'), { key: 'Enter' })
+
+      fireEvent.click(screen.getByTitle(/Save edits/i))
+      await waitFor(() => expect(previewDml).toHaveBeenCalledTimes(2))
+
+      const reqs = previewDml.mock.calls.map(c => c[1])
+      expect(reqs).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          table: 'orders',
+          kind: 'update',
+          pk: [['id', 10]],
+          cells: [['status', 'paid']],
+          originalCells: [['status', 'pending']],
+        }),
+        expect.objectContaining({
+          table: 'customers',
+          kind: 'update',
+          pk: [['id', 7]],
+          cells: [['name', 'Alicia']],
+          originalCells: [['name', 'Alice']],
+        }),
+      ]))
+    })
+
+    it('runs conditional batch update with dry-run preview before executing', async () => {
+      executeConditionalUpdate
+        .mockResolvedValueOnce({
+          sql: 'UPDATE "orders" SET "status" = \'archived\' WHERE "status" = \'pending\'',
+          matchedRows: 12,
+          affectedRows: 0,
+          dryRun: true,
+        })
+        .mockResolvedValueOnce({
+          sql: 'UPDATE "orders" SET "status" = \'archived\' WHERE "status" = \'pending\'',
+          matchedRows: 12,
+          affectedRows: 12,
+          dryRun: false,
+        })
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'status', type: 'text' },
+      ]
+      const rows: unknown[][] = [[1, 'pending']]
+      wrap(<DataGrid columns={columns} rows={rows} writable connId="c1" table="orders" engine="postgres" livePreview />)
+
+      fireEvent.contextMenu(screen.getByText('pending'))
+      fireEvent.click(within(screen.getByRole('menu')).getByText(/Conditional batch update/i))
+
+      expect(screen.getByTestId('dg-cond-update-modal')).toBeInTheDocument()
+      fireEvent.change(screen.getByLabelText(/New value/i), { target: { value: 'archived' } })
+      fireEvent.click(screen.getByText(/Preview affected rows/i))
+
+      expect(await screen.findByText(/Estimated 12 matching row/i)).toBeInTheDocument()
+      expect(executeConditionalUpdate).toHaveBeenCalledWith('c1', expect.objectContaining({ dryRun: true, table: 'orders' }))
+
+      fireEvent.click(screen.getByText(/Execute batch update/i))
+      await waitFor(() => expect(executeConditionalUpdate).toHaveBeenCalledWith('c1', expect.objectContaining({ dryRun: false, table: 'orders' })))
     })
   })
 })

@@ -1922,6 +1922,25 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             Ok(Value::Null)
         }
 
+        // ── WU-05: Query editability & parameterized conditional batch update ─
+        "db_analyze_query_editability" => {
+            let conn_id = require(&args, "connId")?;
+            let sql = require(&args, "sql")?;
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(crate::db::write_ops::analyze_query_editability(drv.as_ref(), sql).await?)
+        }
+        "db_execute_conditional_update" => {
+            let conn_id = require(&args, "connId")?;
+            let req: crate::db::dml::ConditionalUpdateRequest = from_arg(&args, "req")?;
+            if !req.dry_run {
+                conns
+                    .assert_write_allowed(conn_id, "conditional batch update", req.schema.as_deref())
+                    .await?;
+            }
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(crate::db::write_ops::execute_conditional_update(drv.as_ref(), &req).await?)
+        }
+
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }

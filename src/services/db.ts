@@ -482,6 +482,10 @@ export interface EditRequest {
   cells: [string, unknown][]
   binaryColumns?: string[]
   binaryPkColumns?: string[]
+  /** Original cell values captured before editing for transactional optimistic locking. */
+  originalCells?: [string, unknown][]
+  /** Column names in `originalCells` whose values are binary (0x-hex). */
+  binaryOriginalColumns?: string[]
 }
 
 /**
@@ -1107,4 +1111,98 @@ export async function releaseLargeValue(
 ): Promise<void> {
   if (!isTauri() && !isServer()) return
   await rpc<void>('db_release_large_value', { connId, handleId })
+}
+
+// ---- Query editability & parameterized conditional batch update (WU-05) ----
+
+export interface EditableTableTarget {
+  alias: string
+  schema?: string | null
+  table: string
+  pkColumns: string[]
+  pkResultIndexes: number[]
+  rowIdColumn?: string | null
+  rowIdResultIndex?: number | null
+  editable: boolean
+  reason?: string | null
+}
+
+export interface EditableColumnMapping {
+  resultIndex: number
+  outputName: string
+  tableAlias?: string | null
+  schema?: string | null
+  table?: string | null
+  columnName?: string | null
+  editable: boolean
+  isPk: boolean
+  reason?: string | null
+}
+
+export interface QueryEditabilityAnalysis {
+  editable: boolean
+  isJoin: boolean
+  reason?: string | null
+  tables: EditableTableTarget[]
+  columns: EditableColumnMapping[]
+}
+
+export type ConditionalFilterOperator =
+  | 'eq'
+  | 'neq'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'like'
+  | 'not_like'
+  | 'is_null'
+  | 'is_not_null'
+  | 'in'
+
+export interface ConditionalFilterClause {
+  column: string
+  operator: ConditionalFilterOperator
+  value?: unknown
+  values?: unknown[]
+}
+
+export interface ConditionalUpdateRequest {
+  schema?: string
+  table: string
+  updates: [string, unknown][]
+  binaryColumns?: string[]
+  filters?: ConditionalFilterClause[]
+  conjunction?: 'AND' | 'OR'
+  whereClause?: string
+  dryRun?: boolean
+  expectedMaxRows?: number
+  allowUnfiltered?: boolean
+}
+
+export interface ConditionalUpdateResult {
+  sql: string
+  dryRun: boolean
+  matchedRows: number
+  affectedRows: number
+}
+
+export async function analyzeQueryEditability(
+  connId: string,
+  sql: string,
+): Promise<QueryEditabilityAnalysis> {
+  if (!isTauri() && !isServer()) {
+    return { editable: false, isJoin: false, reason: 'Requires backend runtime', tables: [], columns: [] }
+  }
+  return rpc<QueryEditabilityAnalysis>('db_analyze_query_editability', { connId, sql })
+}
+
+export async function executeConditionalUpdate(
+  connId: string,
+  req: ConditionalUpdateRequest,
+): Promise<ConditionalUpdateResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Conditional update requires an active backend')
+  }
+  return rpc<ConditionalUpdateResult>('db_execute_conditional_update', { connId, req })
 }

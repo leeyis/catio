@@ -1,5 +1,82 @@
 use crate::db::DatabaseType;
+use crate::db::driver::TableStructure;
 use crate::db::sql::identifiers;
+use crate::db::sql::types::SqlDialect;
+
+/// Engine-specific physical virtual row locator strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualRowIdKind {
+    /// PostgreSQL tuple locator (`ctid AS __ctid, *`).
+    PostgresCtid,
+    /// SQLite implicit rowid (`_rowid_ AS __rowid, *`). Never valid on `WITHOUT ROWID` tables.
+    SqliteRowId,
+    /// Oracle physical ROWID using legal aliased wildcard syntax (`t.ROWID AS __rowid, t.* FROM <qualified> t`).
+    OracleRowId,
+}
+
+/// Resolve the virtual physical row locator kind for an engine/profile pair.
+pub fn virtual_row_id_kind(db: DatabaseType, driver_profile: Option<&str>) -> Option<VirtualRowIdKind> {
+    match SqlDialect::from_database_type(db, driver_profile) {
+        SqlDialect::Postgres => Some(VirtualRowIdKind::PostgresCtid),
+        SqlDialect::Sqlite => Some(VirtualRowIdKind::SqliteRowId),
+        SqlDialect::Oracle => Some(VirtualRowIdKind::OracleRowId),
+        _ => None,
+    }
+}
+
+/// True if `name` is an internal hidden row-identity column injected by table preview (`__ctid` or `__rowid`).
+pub fn is_internal_row_identity_column(name: &str) -> bool {
+    matches!(name, "__ctid" | "__rowid")
+}
+
+/// Extract verified unique-index key column lists from table metadata.
+/// Only `unique == true` indexes whose columns all exist on the table and are `nullable == false`
+/// (and non-expression) qualify as safe virtual row keys.
+pub fn verified_unique_key_candidates(structure: &TableStructure) -> Vec<Vec<String>> {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut out = Vec::new();
+    for idx in &structure.indexes {
+        if !idx.unique {
+            continue;
+        }
+        let cols: Vec<String> = idx
+            .columns
+            .split(',')
+            .map(|raw| {
+                let s = raw.trim();
+                let s = s
+                    .strip_suffix(" ASC")
+                    .or_else(|| s.strip_suffix(" DESC"))
+                    .or_else(|| s.strip_suffix(" asc"))
+                    .or_else(|| s.strip_suffix(" desc"))
+                    .unwrap_or(s)
+                    .trim();
+                s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']')).to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cols.is_empty() {
+            continue;
+        }
+        let valid = cols.iter().all(|name| {
+            !name.contains('(')
+                && !name.contains(')')
+                && structure
+                    .columns
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .is_some_and(|c| !c.nullable)
+        });
+        if !valid {
+            continue;
+        }
+        let sig = cols.join("\u{1f}");
+        if seen.insert(sig) {
+            out.push(cols);
+        }
+    }
+    out
+}
 
 /// 标识符引用。照搬 dbx sql_dialect.rs：PG/SQLite 用 "x"，MySQL 用 `x`，SQLServer 用 [x]。
 pub fn quote_ident(db: DatabaseType, ident: &str) -> String {
@@ -55,9 +132,34 @@ pub fn build_table_select_sql(
     db: DatabaseType, has_schemas: bool, schema: Option<&str>, table: &str,
     where_clause: Option<&str>, order_by: Option<&str>, with_ctid: bool,
 ) -> String {
+    build_table_select_sql_for_profile(db, None, has_schemas, schema, table, where_clause, order_by, with_ctid)
+}
+
+/// Profile-aware unpaged table SELECT builder supporting virtual physical row locators:
+/// - Postgres: `SELECT ctid AS __ctid, * FROM <qualified>`
+/// - SQLite: `SELECT _rowid_ AS __rowid, * FROM <qualified>`
+/// - Oracle (JDBC profile `oracle`): `SELECT t.ROWID AS __rowid, t.* FROM <qualified> t`
+pub fn build_table_select_sql_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    where_clause: Option<&str>,
+    order_by: Option<&str>,
+    with_row_identity: bool,
+) -> String {
     let qualified = qualified_table(db, has_schemas, schema, table);
-    let projection = if with_ctid { "ctid AS __ctid, *" } else { "*" };
-    let mut sql = format!("SELECT {projection} FROM {qualified}");
+    let mut sql = if with_row_identity {
+        match virtual_row_id_kind(db, driver_profile) {
+            Some(VirtualRowIdKind::PostgresCtid) => format!("SELECT ctid AS __ctid, * FROM {qualified}"),
+            Some(VirtualRowIdKind::SqliteRowId) => format!("SELECT _rowid_ AS __rowid, * FROM {qualified}"),
+            Some(VirtualRowIdKind::OracleRowId) => format!("SELECT t.ROWID AS __rowid, t.* FROM {qualified} t"),
+            None => format!("SELECT * FROM {qualified}"),
+        }
+    } else {
+        format!("SELECT * FROM {qualified}")
+    };
     if let Some(w) = where_clause {
         let w = w.trim();
         if !w.is_empty() {
@@ -165,6 +267,48 @@ mod tests {
         assert_eq!(
             sql,
             r#"SELECT ctid AS __ctid, * FROM "public"."orders" WHERE id = 1 LIMIT 100 OFFSET 0"#,
+        );
+    }
+
+    #[test]
+    fn sqlite_and_oracle_virtual_row_identity_projections() {
+        let sqlite_sql = build_table_select_sql(
+            DatabaseType::Sqlite, true, Some("main"), "notes", None, None, true,
+        );
+        assert_eq!(sqlite_sql, r#"SELECT _rowid_ AS __rowid, * FROM "main"."notes""#);
+
+        let oracle_sql = build_table_select_sql_for_profile(
+            DatabaseType::Jdbc, Some("oracle"), true, Some("HR"), "EMPLOYEES",
+            Some("DEPT_ID = 10"), Some("EMP_ID ASC"), true,
+        );
+        assert_eq!(
+            oracle_sql,
+            r#"SELECT t.ROWID AS __rowid, t.* FROM "HR"."EMPLOYEES" t WHERE DEPT_ID = 10 ORDER BY EMP_ID ASC"#,
+        );
+    }
+
+    #[test]
+    fn verified_unique_keys_exclude_nullable_and_expression_indexes() {
+        use crate::db::driver::{ColumnDef, IndexDef, TableStructure};
+        let st = TableStructure {
+            comment: String::new(),
+            columns: vec![
+                ColumnDef { name: "org_id".into(), type_name: "int".into(), nullable: false, default: None, key: "".into(), comment: String::new() },
+                ColumnDef { name: "code".into(), type_name: "text".into(), nullable: false, default: None, key: "".into(), comment: String::new() },
+                ColumnDef { name: "email".into(), type_name: "text".into(), nullable: true, default: None, key: "UNI".into(), comment: String::new() },
+            ],
+            indexes: vec![
+                IndexDef { name: "idx_non_unique".into(), columns: "org_id".into(), unique: false, method: "btree".into() },
+                IndexDef { name: "uq_nullable".into(), columns: "email".into(), unique: true, method: "btree".into() },
+                IndexDef { name: "uq_expr".into(), columns: "lower(code)".into(), unique: true, method: "btree".into() },
+                IndexDef { name: "uq_org_code".into(), columns: "org_id, code ASC".into(), unique: true, method: "btree".into() },
+            ],
+            fks: vec![],
+            triggers: vec![],
+        };
+        assert_eq!(
+            verified_unique_key_candidates(&st),
+            vec![vec!["org_id".to_string(), "code".to_string()]]
         );
     }
 }
