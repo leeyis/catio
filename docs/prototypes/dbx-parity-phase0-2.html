@@ -195,10 +195,11 @@ button { font-family: inherit; cursor: pointer; border: none; background: none; 
 input, select, textarea { font-family: inherit; color: var(--text-primary); }
 select {
   appearance: none; -webkit-appearance: none;
-  background-image: var(--select-arrow); background-repeat: no-repeat; background-position: right 8px center;
-  padding-right: 26px !important;
+  background-image: var(--select-arrow); background-repeat: no-repeat;
+  background-position: right 9px center; background-size: 12px 12px;
+  padding-right: 28px; cursor: pointer;
 }
-select option { background: var(--surface-elevated); color: var(--text-primary); }
+select option { background-color: var(--surface-elevated); color: var(--text-primary); }
 input[type="checkbox"] {
   appearance: none; -webkit-appearance: none;
   width: 15px; height: 15px; border-radius: 4px; flex: none; margin: 0;
@@ -729,9 +730,12 @@ svg.lucide { display: block; flex: none; }
   font-size: 11.5px; color: var(--text-tertiary); position: relative; z-index: 4;
 }
 .dg-page-sel {
-  height: 22px; padding: 0 6px; border-radius: 5px; border: 1px solid var(--border-hairline);
-  background: var(--surface-subtle); font-size: 11px; color: var(--text-secondary); outline: none;
+  height: 24px; padding: 0 22px 0 8px; border-radius: 5px; border: 1px solid var(--border-hairline-alt);
+  background-color: var(--surface-card); background-position: right 6px center;
+  font-size: 11px; color: var(--text-secondary); outline: none; transition: border-color .12s;
 }
+.dg-page-sel:hover { border-color: var(--text-faint); }
+.dg-page-sel:focus { border-color: var(--accent-primary); }
 .metrics-pill {
   display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border-radius: 5px;
   background: var(--surface-sunken); color: var(--text-secondary); font-size: 11px; cursor: pointer;
@@ -949,14 +953,20 @@ svg.lucide { display: block; flex: none; }
 .modal-tabs button.on { color: var(--accent-primary); border-bottom-color: var(--accent-primary); font-weight: 600; }
 
 .field { display: flex; flex-direction: column; gap: 5px; }
-.field label { font-size: 11.5px; font-weight: 500; color: var(--text-tertiary); }
+.field label { font-size: 11.5px; font-weight: 600; color: var(--text-tertiary); }
 .field input, .field select, .field textarea {
-  height: 35px; padding: 0 10px; border-radius: 9px;
-  border: 1px solid var(--border-hairline-alt); background: var(--surface-sunken);
-  font-size: 12.5px; outline: none;
+  height: 36px; padding: 0 12px; border-radius: 10px;
+  border: 1px solid var(--border-hairline-alt); background-color: var(--surface-sunken);
+  font-size: 13px; color: var(--text-primary); outline: none;
+  transition: border-color .12s, background-color .12s, box-shadow .12s;
 }
-.field textarea { height: auto; padding: 8px 10px; resize: vertical; }
-.field input:focus, .field select:focus, .field textarea:focus { border-color: var(--accent-primary); background: var(--surface-card); }
+.field select { padding-right: 30px; background-position: right 10px center; }
+.field textarea { height: auto; min-height: 68px; padding: 9px 12px; line-height: 1.45; resize: vertical; }
+.field input:hover, .field select:hover, .field textarea:hover { border-color: var(--text-faint); }
+.field input:focus, .field select:focus, .field textarea:focus {
+  border-color: var(--accent-primary); background-color: var(--surface-card);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 12%, transparent);
+}
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
 
@@ -1437,7 +1447,7 @@ svg.lucide { display: block; flex: none; }
             </div>
 
             <div class="sql-opts">
-              <strong style="color:var(--text-primary);">prod-orders-pg</strong>
+              <strong id="sql-ctx-conn" style="color:var(--text-primary);">prod-orders-pg</strong>
               <span>/</span>
               <select class="dg-page-sel mono"><option>public</option><option>reporting</option><option>archive</option></select>
               <select class="dg-page-sel mono"><option>LIMIT 1000</option><option>LIMIT 5000</option><option>不限</option></select>
@@ -2115,6 +2125,8 @@ function switchConnection(id) {
   document.getElementById('exp-conn-logo').innerHTML = DB_LOGOS[c.engine] || iconSvg('database', 13);
   document.getElementById('exp-foot-label').textContent = `已连接 · ${c.name}`;
   document.getElementById('obj-ident-engine').textContent = c.engineLabel;
+  const sqlCtxConn = document.getElementById('sql-ctx-conn');
+  if (sqlCtxConn) sqlCtxConn.textContent = c.name;
   document.getElementById('ro-strip').classList.toggle('hidden', !c.prod);
   // SQLite capability gate: only show SQLite rebuild button on SQLite connection
   document.getElementById('btn-sqlite-rebuild').classList.toggle('hidden', c.engine !== 'sqlite');
