@@ -383,3 +383,129 @@ async fn http_dml_preview_wildcard_and_multi_db_owner_and_readonly_gates() {
         assert_eq!(body["error"], "connection not found", "{cmd}: {body}");
     }
 }
+
+// ── WU-13: Web streaming export, download token, ZIP/XLSX & task history ────
+
+#[tokio::test]
+async fn web_streaming_export_download_and_task_history_workflow() {
+    let (rig, admin) = Rig::start().await;
+    let conn = rig.connection(&admin).await;
+
+    rig.sql(
+        &admin,
+        &conn,
+        "CREATE TABLE invoices (id INTEGER PRIMARY KEY, snowflake INTEGER, label TEXT)",
+    )
+    .await;
+    rig.sql(
+        &admin,
+        &conn,
+        "INSERT INTO invoices (id, snowflake, label) VALUES \
+         (1, 9223372036854775807, 'hello, \"world\"'), \
+         (2, 42, 'ok')",
+    )
+    .await;
+
+    // 1. Streaming CSV export in Web mode ignores client-supplied `path`, issues downloadToken & streams cleanly.
+    let (st, exp) = rig
+        .call(
+            &admin,
+            "db_start_export",
+            json!({
+                "req": {
+                    "connId": conn,
+                    "database": "main",
+                    "schema": "main",
+                    "selectedTables": ["invoices"],
+                    "format": "csv",
+                    "path": "/tmp/should-be-ignored-by-web-server.csv",
+                    "consistentSnapshot": true
+                },
+                "operationId": "op-web-csv-1"
+            }),
+        )
+        .await;
+    assert_eq!(st, 200, "db_start_export failed: {exp}");
+    assert_eq!(exp["operationId"], "op-web-csv-1");
+    assert_eq!(exp["status"], "done");
+    assert_eq!(exp["exportedRows"], 2);
+    assert!(exp.get("path").is_none() || exp["path"].is_null(), "Web export must never expose server path: {exp}");
+    let token = exp["downloadToken"].as_str().expect("downloadToken required");
+    assert_eq!(token.len(), 32);
+    let url = exp["downloadUrl"].as_str().expect("downloadUrl required");
+    assert_eq!(url, format!("/api/db/export-download/{token}"));
+
+    // Download bytes once -> 200 OK with attachment header & RFC 4180 CSV content.
+    let dl = admin
+        .get(format!("{}{}", rig.base, url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status().as_u16(), 200);
+    let cd = dl
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cd.contains("attachment;"), "expected attachment disposition, got {cd}");
+    let body_text = dl.text().await.unwrap();
+    assert!(body_text.contains("id,snowflake,label"));
+    assert!(body_text.contains("9223372036854775807"));
+    assert!(body_text.contains("\"hello, \"\"world\"\"\""));
+
+    // Second GET with same token -> 404 Not Found (one-time download + temp file cleaned up).
+    let dl2 = admin
+        .get(format!("{}{}", rig.base, url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl2.status().as_u16(), 404);
+
+    // 2. Deflate ZIP + XLSX with bigintAsText & includeColumnComments.
+    let (st_zip, exp_zip) = rig
+        .call(
+            &admin,
+            "db_start_export",
+            json!({
+                "req": {
+                    "connId": conn,
+                    "database": "main",
+                    "schema": "main",
+                    "selectedTables": ["invoices"],
+                    "format": "xlsx",
+                    "zipByTable": true,
+                    "bigintAsText": true,
+                    "includeColumnComments": true
+                }
+            }),
+        )
+        .await;
+    assert_eq!(st_zip, 200, "zip+xlsx export failed: {exp_zip}");
+    let zip_url = exp_zip["downloadUrl"].as_str().unwrap();
+    let zip_bytes = admin
+        .get(format!("{}{}", rig.base, zip_url))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut outer = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+    let mut xlsx_entry = outer.by_name("invoices.xlsx").unwrap();
+    assert_eq!(xlsx_entry.compression(), zip::CompressionMethod::Deflated);
+    let mut xlsx_buf = Vec::new();
+    std::io::Read::read_to_end(&mut xlsx_entry, &mut xlsx_buf).unwrap();
+    let mut wb = zip::ZipArchive::new(std::io::Cursor::new(xlsx_buf)).unwrap();
+    let mut sheet = wb.by_name("xl/worksheets/sheet1.xml").unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut sheet, &mut xml).unwrap();
+    assert!(xml.contains("9223372036854775807"));
+    assert!(xml.contains("t=\"inlineStr\""));
+
+    // 3. Task history lists completed jobs and NEVER leaks downloadToken!
+    let (st_hist, hist) = rig.call(&admin, "db_task_history_list", json!({})).await;
+    assert_eq!(st_hist, 200, "{hist}");
+    let hist_str = serde_json::to_string(&hist).unwrap();
+    assert!(hist_str.contains("op-web-csv-1"), "history missing completed job: {hist}");
+    assert!(!hist_str.contains(token), "task_history_list must NEVER contain downloadToken!");
+}

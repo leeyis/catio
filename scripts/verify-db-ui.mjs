@@ -511,6 +511,61 @@ function createRpcHandler() {
       case 'db_refresh_materialized_view':
       case 'db_vacuum_table':
         return 0
+      case 'db_task_history_list':
+        return [
+          {
+            operationId: 'op_hist_cancelled_01',
+            kind: 'export',
+            status: 'cancelled',
+            title: 'Export reporting.monthly_rollup (CSV)',
+            phase: 'counting',
+            processedRows: 0,
+            totalRows: 480,
+            startedAt: 1700000000000,
+            updatedAt: 1700000001200,
+            durationMs: 1200,
+          },
+          {
+            operationId: 'op_hist_done_02',
+            kind: 'export',
+            status: 'done',
+            title: 'Export public.customers (SQL)',
+            phase: 'done',
+            processedRows: 24180,
+            totalRows: 24180,
+            bytesWritten: 6291456,
+            fileName: 'customers.sql',
+            startedAt: 1700000010000,
+            updatedAt: 1700000012800,
+            durationMs: 2800,
+          },
+        ]
+      case 'db_task_cancel':
+        return true
+      case 'db_start_export': {
+        const req = args.req || {}
+        const fmt = req.format || 'sql'
+        const zip = Boolean(req.zipByTable) || Boolean(req.splitMaxMb)
+        const fileName = zip ? 'orders.zip' : `orders.${fmt === 'ndjson' ? 'jsonl' : fmt}`
+        const opId = args.operationId || 'op_mock_export_01'
+        const token = '0123456789abcdef0123456789abcdef'
+        return {
+          operationId: opId,
+          status: 'done',
+          format: fmt,
+          tablesExported: (req.selectedTables || ['orders']).length,
+          exportedRows: 128420,
+          totalRows: 128420,
+          bytesWritten: 50960793,
+          fileName,
+          path: null,
+          files: [fileName],
+          downloadToken: token,
+          downloadUrl: `/api/db/export-download/${token}`,
+          durationMs: 2400,
+          consistentSnapshot: Boolean(req.consistentSnapshot),
+        }
+      }
       case 'db_table_preview':
       case 'db_table_query':
       case 'db_query':
@@ -1059,6 +1114,15 @@ async function setupContext(browser, mode, viewport, theme) {
       })
     })
 
+    await page.route('**/api/db/export-download/**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/octet-stream',
+        headers: { 'content-disposition': 'attachment; filename="orders.csv"' },
+        body: 'id,amount\r\n1,99.50\r\n',
+      })
+    })
+
     await page.routeWebSocket('**/ws', (ws) => {
       wsSockets.push(ws)
       ws.onMessage((raw) => {
@@ -1348,7 +1412,7 @@ async function evaluateUiInvariants(page, { theme, expectModal, expectCheckbox, 
 }
 
 async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, viewport, screenshotsDir }) {
-  const { context, page } = await setupContext(browser, mode, viewport, theme)
+  const { context, page, wsSockets } = await setupContext(browser, mode, viewport, theme)
   const consoleErrors = []
   const pageErrors = []
   const failedRequests = []
@@ -3115,6 +3179,192 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
         fs.mkdirSync(screenshotsDir, { recursive: true })
         await page.screenshot({ path: path.join(screenshotsDir, `wu11-${mode}-${theme}-step3-plan.png`), animations: 'disabled' })
       }
+    }
+
+    // Step 3g (wave2-jobs · WU-13): Verify conditional TitleBar #btn-jobs (hidden when idle,
+    // revealed on WS `running` push with #jobs-dot left of theme button, #pop-jobs cancel + `已取消`
+    // trace + history tab), DataGrid `高级导出…` -> strict 3-step streaming export wizard with
+    // all <select> arrows, custom checkboxes, and Dawn/Amber/Grove contrast compliance.
+    const runWave2Jobs = suite === 'wave2-jobs' || suite === 'wave2' || suite === 'all'
+    if (runWave2Jobs) {
+      // ① Idle state: TitleBar MUST NOT render #btn-jobs or any search input
+      const idleJobsCount = await page.locator('#btn-jobs').count()
+      if (idleJobsCount !== 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-jobs:idle] Assertion #9: #btn-jobs must be hidden when idle (found ${idleJobsCount})`)
+      }
+
+      // Ensure WS socket is established before pushing `db://task-progress`
+      if (mode === 'server') {
+        const wsReadyDeadline = Date.now() + 5000
+        while (wsSockets.length === 0 && Date.now() < wsReadyDeadline) {
+          await page.waitForTimeout(50)
+        }
+        if (wsSockets.length === 0) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-jobs:ws] no active /ws socket captured by routeWebSocket`)
+        }
+        // Wait briefly for `sub db://task-progress` message to complete
+        await page.waitForTimeout(120)
+
+        // ② Push `running` job over /ws -> #btn-jobs + #jobs-dot must appear left of theme toggle
+        const runningPayload = {
+          operationId: 'op_ws_orders_01',
+          kind: 'export',
+          status: 'running',
+          title: 'Export public.orders (ZIP)',
+          connId: 'conn-pg-1',
+          phase: 'writing',
+          processedRows: 64210,
+          totalRows: 128420,
+          bytesWritten: 25165824,
+          updatedAt: Date.now(),
+        }
+        for (const ws of wsSockets) {
+          ws.send(JSON.stringify({ type: 'event', topic: 'db://task-progress', payload: runningPayload }))
+        }
+        await page.waitForSelector('#btn-jobs', { state: 'visible', timeout: 5000 })
+        await page.waitForSelector('#jobs-dot', { state: 'visible', timeout: 5000 })
+
+        const btnOrder = await page.evaluate(() => {
+          const jobs = document.getElementById('btn-jobs')
+          const btns = [...document.querySelectorAll('.titlebar .tb-iconbtn')]
+          const idx = btns.indexOf(jobs)
+          const rJobs = jobs?.getBoundingClientRect()
+          const rNext = btns[idx + 1]?.getBoundingClientRect()
+          return {
+            idx,
+            leftOfTheme: Boolean(rJobs && rNext && rJobs.right <= rNext.left + 2),
+          }
+        })
+        if (btnOrder.idx !== 0 || !btnOrder.leftOfTheme) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-jobs:titlebar] #btn-jobs must render directly left of theme button (${JSON.stringify(btnOrder)})`)
+        }
+
+        // ③ Open #pop-jobs, check bounds + invariants + screenshot, then cancel & push `cancelled`
+        await page.locator('#btn-jobs').click()
+        await page.waitForSelector('#pop-jobs', { state: 'visible', timeout: 5000 })
+        const popBounds = await page.evaluate(() => {
+          const pop = document.getElementById('pop-jobs')
+          if (!pop) return null
+          const r = pop.getBoundingClientRect()
+          return {
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            inViewport: r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth + 1 && r.bottom <= window.innerHeight + 1,
+          }
+        })
+        if (!popBounds || !popBounds.inViewport) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-jobs:popover] #pop-jobs clipped outside viewport (${JSON.stringify(popBounds)})`)
+        }
+
+        const popRunningInv = await evaluateUiInvariants(page, {
+          theme,
+          expectModal: false,
+          expectCheckbox: false,
+          expectEngineGlyph: false,
+          expectSelects: false,
+          expectConnRows: true,
+        })
+        allFailures.push(...popRunningInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-jobs:pop-running] ${f}`))
+        agg.selectArrowsMissing += popRunningInv.metrics.selectArrowsMissing
+        agg.fallbackIcons += popRunningInv.metrics.fallbackIcons
+        agg.leftStripes += popRunningInv.metrics.leftStripes
+        agg.wcagFailures += popRunningInv.metrics.wcagFailures
+
+        if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+          fs.mkdirSync(screenshotsDir, { recursive: true })
+          await page.screenshot({ path: path.join(screenshotsDir, `wu13-${mode}-${theme}-jobs-running.png`), animations: 'disabled' })
+        }
+
+        // Click cancel button & push `cancelled` event -> assert `已取消` trace & #jobs-dot hidden
+        await page.locator('[data-testid="job-cancel-op_ws_orders_01"]').click()
+        const cancelledPayload = {
+          ...runningPayload,
+          status: 'cancelled',
+          updatedAt: Date.now() + 200,
+        }
+        for (const ws of wsSockets) {
+          ws.send(JSON.stringify({ type: 'event', topic: 'db://task-progress', payload: cancelledPayload }))
+        }
+        await page.waitForSelector('[data-testid="job-status-op_ws_orders_01"]', { state: 'visible', timeout: 5000 })
+        const cancelText = ((await page.locator('[data-testid="job-status-op_ws_orders_01"]').textContent()) || '').trim()
+        if (!cancelText.includes('已取消')) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-jobs:cancel] expected cancelled trace '已取消', got '${cancelText}'`)
+        }
+        const dotAfterCancel = await page.locator('#jobs-dot').count()
+        if (dotAfterCancel !== 0) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-jobs:cancel] #jobs-dot must hide after no running jobs remain`)
+        }
+
+        if (screenshotsDir && viewport.width === 1440) {
+          fs.mkdirSync(screenshotsDir, { recursive: true })
+          await page.screenshot({ path: path.join(screenshotsDir, `wu13-${mode}-${theme}-jobs-cancelled.png`), animations: 'disabled' })
+        }
+
+        // Verify History tab renders persisted cancelled entry, then clear recent & verify idle hides #btn-jobs
+        await page.locator('[data-testid="jobs-tab-history"]').click()
+        await page.locator('#pop-jobs', { hasText: 'Export reporting.monthly_rollup (CSV)' }).waitFor({ state: 'visible', timeout: 5000 })
+        await page.locator('[data-testid="jobs-tab-current"]').click()
+        await page.locator('[data-testid="jobs-clear-recent"]').click()
+        await page.waitForSelector('#btn-jobs', { state: 'hidden', timeout: 5000 })
+      }
+
+      // ④ Open public.orders -> DataGrid Export dropdown -> Advanced export… -> strict 3-step wizard
+      const ordersLeaf = page.locator('[data-testid="schema-tbl:public.orders"]')
+      if (!(await ordersLeaf.isVisible().catch(() => false))) {
+        await page.locator('[data-testid="schema-node:public"]').click()
+        await ordersLeaf.waitFor({ state: 'visible', timeout: 5000 })
+      }
+      await ordersLeaf.click()
+      await page.waitForSelector('[data-testid="grid-row"]', { state: 'visible', timeout: 5000 })
+
+      // Open DataGrid export dropdown & click `高级导出…`
+      await page.locator('.db-object-workspace button', { hasText: '导出' }).first().click()
+      await page.waitForSelector('[data-testid="grid-advanced-export"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="grid-advanced-export"]').click()
+      await page.waitForSelector('.db-file-flow', { state: 'visible', timeout: 5000 })
+
+      // §0.2B #7: Export wizard MUST strictly keep 3 steps (Scope -> Review -> Receipt)
+      const stepCount = await page.locator('.db-file-flow-steps li').count()
+      if (stepCount !== 3) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-jobs:export] expected strictly 3 wizard steps (§0.2B #7), got ${stepCount}`)
+      }
+
+      // Ensure CSV format selected so format, packaging, encoding <select> and checkboxes are all visible
+      await page.locator('[data-testid="dbexport-format"]').selectOption('csv')
+      await page.locator('[data-testid="dbexport-packaging"]').selectOption('split_100')
+      await page.locator('[data-testid="dbexport-encoding"]').selectOption('utf-8-bom')
+
+      const wizardInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...wizardInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-jobs:wizard] ${f}`))
+      agg.selectArrowsMissing += wizardInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += wizardInv.metrics.fallbackIcons
+      agg.leftStripes += wizardInv.metrics.leftStripes
+      agg.wcagFailures += wizardInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu13-${mode}-${theme}-export-wizard.png`), animations: 'disabled' })
+      }
+
+      // Walk Step 1 -> Step 2 (Review) -> Step 3 (Receipt) and verify Web download copy `已发起下载`
+      await page.locator('[data-testid="dbflow-next"]').click()
+      await page.waitForSelector('[data-testid="dbexport-review"]', { state: 'visible', timeout: 5000 })
+      if (mode === 'server') {
+        await page.locator('[data-testid="dbexport-run"]').click()
+        await page.waitForSelector('[data-testid="dbflow-receipt"]', { state: 'visible', timeout: 5000 })
+        await page.locator('[data-testid="dbflow-receipt"]', { hasText: '已发起下载' }).waitFor({ state: 'visible', timeout: 5000 })
+      }
+      await page.locator('.db-file-flow button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('.db-file-flow', { state: 'hidden', timeout: 5000 })
     }
 
     // Assertion #9 base hook: TitleBar never contains a search input

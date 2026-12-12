@@ -1886,3 +1886,89 @@ export async function deploySchemaSync(
   })
   return res
 }
+
+// ---- WU-13: Unified Data Jobs (OperationRegistry) & Streaming Export ----
+
+export type StreamingExportFormat = 'csv' | 'tsv' | 'json' | 'ndjson' | 'sql' | 'xlsx'
+
+export interface TaskHistoryEntry {
+  operationId: string
+  kind: 'export' | 'import' | 'sql_file' | 'compare' | 'transfer'
+  status: 'running' | 'done' | 'cancelled' | 'failed'
+  title: string
+  connId?: string | null
+  phase?: string | null
+  processedRows: number
+  totalRows?: number | null
+  bytesWritten?: number | null
+  fileName?: string | null
+  error?: string | null
+  startedAt: number
+  updatedAt: number
+  durationMs: number
+}
+
+export interface StreamingExportRpcRequest {
+  connId: string
+  database?: string
+  schema?: string
+  selectedTables?: string[]
+  format: StreamingExportFormat
+  /** Desktop destination path; strictly ignored by Web Server mode. */
+  path?: string
+  includeStructure?: boolean
+  includeData?: boolean
+  useNativeDdl?: boolean
+  includeStorage?: boolean
+  tableDdls?: Record<string, string>
+  batchSize?: number
+  rowLimit?: number
+  whereClause?: string
+  consistentSnapshot?: boolean
+  zipByTable?: boolean
+  splitMaxMb?: number
+  bigintAsText?: boolean
+  includeColumnComments?: boolean
+  encoding?: 'utf-8' | 'utf-8-bom'
+  title?: string
+}
+
+export interface StreamingExportResult {
+  operationId: string
+  status: 'running' | 'done' | 'cancelled' | 'failed'
+  format: StreamingExportFormat
+  tablesExported: number
+  exportedRows: number
+  totalRows?: number | null
+  bytesWritten: number
+  fileName: string
+  path?: string | null
+  files: string[]
+  downloadToken?: string | null
+  downloadUrl?: string | null
+  durationMs: number
+  consistentSnapshot: boolean
+}
+
+export async function listDbTaskHistory(limit?: number): Promise<TaskHistoryEntry[]> {
+  if (!isTauri() && !isServer()) return []
+  return rpc<TaskHistoryEntry[]>('db_task_history_list', limit !== undefined ? { limit } : {})
+}
+
+export async function cancelDbTask(operationId: string): Promise<boolean> {
+  if (!isTauri() && !isServer()) return false
+  return rpc<boolean>('db_task_cancel', { operationId })
+}
+
+export async function startStreamingExport(
+  req: StreamingExportRpcRequest,
+  operationId?: string,
+): Promise<StreamingExportResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Streaming export requires an active backend')
+  }
+  return rpc<StreamingExportResult>('db_start_export', {
+    req,
+    ...(operationId ? { operationId } : {}),
+  })
+}

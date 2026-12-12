@@ -13,6 +13,7 @@ import { ObjectDependenciesPanel } from '../dbviews/ObjectDependenciesPanel'
 import { ProcedureRunModal } from '../dbviews/ProcedureRunModal'
 import { useWriteGuard } from '../dbviews/WriteUnlockModal'
 import { DatabaseExportDialog, type DatabaseExportRequest, type DatabaseExportOutcome } from '../dbviews/DatabaseExportDialog'
+import { executeStreamingExport } from '../dbviews/streamingExportRunner'
 import { isServer } from '../../services/transport'
 import { DataTransferDialog, type TransferConnectionOption } from '../dbviews/DataTransferDialog'
 import { buildCreateTableDDL, dialectFor, qualifiedTable, supportsDdlExport } from '../dbviews/structureDdl'
@@ -404,23 +405,51 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
    */
   async function runDatabaseExport(schema: string, req: DatabaseExportRequest): Promise<DatabaseExportOutcome> {
     if (!connId) throw new Error(t('dbflow.connectionUnavailable'))
+    const ns = namespaces.find(n => n.name === schema)
+    const tableNames = req.selectedTables ?? (ns?.tables.map(t => t.name) ?? [])
+    if (!tableNames.length) throw new Error(t('dbexport.noTables'))
+
+    const useStreaming =
+      caps.streamingExport === true ||
+      (req.format ?? 'sql') !== 'sql' ||
+      Boolean(req.zipByTable) ||
+      Boolean(req.splitMaxMb)
+
+    if (useStreaming) {
+      // When native DDL is explicitly disabled on SQL structure export, prebuild fallback DDL.
+      const tableDdls: Record<string, string> = {}
+      if ((req.format ?? 'sql') === 'sql' && req.includeStructure && req.useNativeDdl === false) {
+        const dialect = dialectFor(conn.engine)
+        for (const name of tableNames) {
+          try {
+            const st = await tableStructure(connId, schema, name)
+            tableDdls[name] = buildCreateTableDDL(dialect, qualifiedTable(dialect, schema, name), st)
+          } catch (e) {
+            throw new Error(t('dbexport.ddlFailed', { table: name, message: dbErrMsg(e) }))
+          }
+        }
+      }
+      return executeStreamingExport({
+        connId,
+        database: schema,
+        schema,
+        req: { ...req, selectedTables: tableNames },
+        operationId: req.operationId,
+        tableDdls: Object.keys(tableDdls).length > 0 ? tableDdls : undefined,
+        title: `${conn.name} · ${schema || 'database'}`,
+      })
+    }
+
+    // Legacy fallback when capabilities.streamingExport is absent (non-streaming / mock path).
     const safeName = (schema || 'database').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'database'
     const fileName = `${safeName}.sql`
     let path: string | null = null
     if (!isServer()) {
-      // Cancel before any database reads / SQL assembly; cancellation is not a save receipt.
       const { save } = await import('@tauri-apps/plugin-dialog')
       path = await save({ defaultPath: fileName, filters: [{ name: 'SQL', extensions: ['sql'] }] })
-      if (!path) return {kind:'cancelled'}
+      if (!path) return { kind: 'cancelled' }
     }
     const dialect = dialectFor(conn.engine)
-    // 要导出的表名:undefined 表示「全部」→ 取该 schema 当前树里的全部表名。
-    const ns = namespaces.find(n => n.name === schema)
-    const tableNames = req.selectedTables ?? (ns?.tables.map(t => t.name) ?? [])
-    if (!tableNames.length) throw new Error(t('dbexport.noTables'))
-    // 逐表取结构 → 拼 DDL(仅在需要结构时)。某表取结构失败必须中止整次导出并上报:
-    // 静默跳过会让该表 DDL 悄悄从输出消失,后端仍写文件并弹成功 toast(误导)。抛出由
-    // dialog 的 catch 捕获,展示到内联错误区,且不会走到后续落盘。
     const tableDdls: Record<string, string> = {}
     if (req.includeStructure) {
       for (const name of tableNames) {
@@ -442,15 +471,15 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
       rowLimit: req.rowLimit,
     })
     if (isServer()) {
-      const url = URL.createObjectURL(new Blob([script], {type:'application/sql;charset=utf-8'}))
+      const url = URL.createObjectURL(new Blob([script], { type: 'application/sql;charset=utf-8' }))
       try {
         const link = document.createElement('a')
-        link.href=url; link.download=fileName; link.click()
+        link.href = url; link.download = fileName; link.click()
       } finally { setTimeout(() => URL.revokeObjectURL(url), 1000) }
-      return {kind:'download',name:fileName}
+      return { kind: 'download', name: fileName }
     }
     await exportFile(path!, script)
-    return {kind:'saved',name:path!}
+    return { kind: 'saved', name: path! }
   }
   function openER(schema?: string) {
     if (!caps.er) return

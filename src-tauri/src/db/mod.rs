@@ -36,6 +36,8 @@ pub mod sql_library;
 pub mod db_search;
 pub mod native_ddl;
 pub mod schema_diff_runner;
+pub mod task_history;
+pub mod streaming_export;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

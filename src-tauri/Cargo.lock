@@ -9541,9 +9541,11 @@ dependencies = [
  "crc32fast",
  "crossbeam-utils",
  "displaydoc",
+ "flate2",
  "indexmap 2.14.0",
  "memchr",
  "thiserror 2.0.18",
+ "zopfli",
 ]
 
 [[package]]

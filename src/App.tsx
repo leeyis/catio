@@ -2,6 +2,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { TitleBar, Sidebar, IconRail } from './components/shell/Sidebar'
+import { startDataJobsListener } from './state/dataJobs'
 import { HomeView } from './components/views/HomeView'
 import ScanWizard from './components/scan/ScanWizard'
 import { SettingsView } from './components/views/SettingsView'
@@ -158,6 +159,7 @@ export default function App() {
   const [closeConfirm, setCloseConfirm] = useState<{ id: string; title: string } | null>(null)
   const [queryCloseAction,setQueryCloseAction]=useState<(()=>void)|null>(null)
   useDatabaseDraftWork()
+  useEffect(() => startDataJobsListener(), [])
   const allowNativeClose=useRef(false)
   useEffect(()=>{
     const beforeUnload=(event:BeforeUnloadEvent)=>{if(!allowNativeClose.current&&hasPendingQueryWork()){event.preventDefault();event.returnValue=''}}

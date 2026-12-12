@@ -852,6 +852,85 @@ pub trait Driver: Send + Sync {
     async fn list_extended_objects(&self, _schema: &str) -> Result<ExtendedObjects, DbError> {
         Ok(ExtendedObjects::default())
     }
+
+    /// Begin a strictly READ-ONLY consistent snapshot transaction on this dedicated forked session.
+    /// Permitted even on `read_only = true` connections because it never permits writes (`GuardedDriver`
+    /// continues enforcing read-only rules on every statement executed inside the session).
+    async fn begin_read_only_snapshot(
+        &self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), DbError> {
+        if !self.capabilities().transactions {
+            return Err(DbError::Unsupported(
+                "Consistent snapshot export requires a transactional engine".into(),
+            ));
+        }
+        match self.db_type() {
+            DatabaseType::Postgres => {
+                self.query_cancellable(
+                    "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                    0,
+                    None,
+                    cancel,
+                )
+                .await?;
+            }
+            DatabaseType::Mysql => {
+                if self
+                    .query_cancellable(
+                        "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+                        0,
+                        None,
+                        cancel.clone(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    if cancel.is_cancelled() {
+                        return Err(DbError::Cancelled);
+                    }
+                    self.query_cancellable(
+                        "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+                        0,
+                        None,
+                        cancel,
+                    )
+                    .await?;
+                }
+            }
+            DatabaseType::Sqlite => {
+                self.query_cancellable("BEGIN DEFERRED TRANSACTION", 0, None, cancel)
+                    .await?;
+            }
+            DatabaseType::Duckdb => {
+                if self
+                    .query_cancellable("BEGIN TRANSACTION READ ONLY", 0, None, cancel.clone())
+                    .await
+                    .is_err()
+                {
+                    if cancel.is_cancelled() {
+                        return Err(DbError::Cancelled);
+                    }
+                    self.query_cancellable("BEGIN TRANSACTION", 0, None, cancel)
+                        .await?;
+                }
+            }
+            DatabaseType::Sqlserver => {
+                self.query_cancellable("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", 0, None, cancel.clone())
+                    .await?;
+                self.query_cancellable("BEGIN TRANSACTION", 0, None, cancel)
+                    .await?;
+            }
+            _ => {
+                self.transaction_command(
+                    crate::db::query_session::TransactionAction::Begin,
+                    cancel,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -38,15 +38,20 @@ export type DbTaskStatus = 'running' | 'done' | 'cancelled' | 'failed'
 
 /** Unified data-job progress event payload pushed on `db://task-progress` (WU-13+). */
 export interface DbTaskProgressEvent {
+  operationId: string
   kind: DbTaskKind
   status: DbTaskStatus
-  operationId: string
+  title?: string
   connId?: string
   phase?: string
   processedRows?: number
-  totalRows?: number
-  error?: string
-  downloadToken?: string
+  totalRows?: number | null
+  error?: string | null
+  downloadToken?: string | null
+  downloadUrl?: string | null
+  fileName?: string | null
+  bytesWritten?: number | null
+  updatedAt?: number
 }
 
 export function subscribeDbLiveness(

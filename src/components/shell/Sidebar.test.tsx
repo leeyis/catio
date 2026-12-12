@@ -1,8 +1,9 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, act } from '@testing-library/react'
 import { LanguageProvider } from '../../state/LanguageContext'
 import { DataProvider } from '../../state/DataContext'
-import { ConnRow, Sidebar } from './Sidebar'
+import { ConnRow, Sidebar, TitleBar } from './Sidebar'
+import { pushTaskProgressEvent, resetDataJobsStore } from '../../state/dataJobs'
 import type { Connection } from '../../services/types'
 
 const CONN: Connection = {
@@ -156,5 +157,37 @@ describe('Sidebar Vault context menu', () => {
     fireEvent.contextMenu(screen.getByText('prod-orders'))
     fireEvent.click(screen.getByRole('menuitem', { name: '新建连接' }))
     expect(onNew).toHaveBeenCalledWith('db')
+  })
+})
+
+describe('TitleBar conditional jobs button (WU-13)', () => {
+  it('stays clean when idle and surfaces #btn-jobs left of theme toggle only when jobs exist', () => {
+    resetDataJobsStore()
+    const { container, rerender } = wrap(
+      <TitleBar theme="dawn" onToggleTheme={() => {}} onOpenSettings={() => {}} />,
+    )
+    expect(container.querySelector('#btn-jobs')).toBeNull()
+    expect(container.querySelector('.titlebar input')).toBeNull()
+
+    act(() => {
+      pushTaskProgressEvent({
+        operationId: 'op-sidebar-test-1',
+        kind: 'export',
+        status: 'running',
+        title: 'Export orders',
+        processedRows: 10,
+        totalRows: 100,
+      })
+    })
+    rerender(
+      <LanguageProvider>
+        <DataProvider>
+          <TitleBar theme="dawn" onToggleTheme={() => {}} onOpenSettings={() => {}} />
+        </DataProvider>
+      </LanguageProvider>,
+    )
+    expect(container.querySelector('#btn-jobs')).not.toBeNull()
+    expect(container.querySelector('#jobs-dot')).not.toBeNull()
+    act(() => { resetDataJobsStore() })
   })
 })

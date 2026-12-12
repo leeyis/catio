@@ -354,7 +354,11 @@ pub fn run() {
             // ── WU-11: Schema Diff topology compare & tamper-proof plan deploy ──
             db::commands::db_prepare_schema_diff,
             db::commands::db_build_schema_sync_plan,
-            db::commands::db_deploy_schema_sync
+            db::commands::db_deploy_schema_sync,
+            // ── WU-13: Unified data jobs & streaming export ──────────────────
+            db::commands::db_task_history_list,
+            db::commands::db_task_cancel,
+            db::commands::db_start_export
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

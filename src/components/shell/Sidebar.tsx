@@ -1,9 +1,11 @@
 /* ported from ref-ui/_extract/blob16.txt — verbatim per plan T1-T7 */
-import React, { useState, useMemo, useEffect } from 'react'
+import React, { useState, useMemo, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
 import { BrandMark } from '../BrandMark'
 import { IconBtn, ConnGlyph, Segmented } from '../atoms'
+import { DataJobsPopover } from '../dbviews/DataJobsPopover'
+import { useDataJobs } from '../../state/dataJobs'
 import { useData } from '../../state/DataContext'
 import { useGroups, addGroup, removeGroup } from '../../state/groups'
 import { toggleConnectionFavorite, useConnectionFavorites } from '../../state/connectionFavorites'
@@ -126,6 +128,23 @@ const onClose = () => winAction('close')
 
 export function TitleBar({ theme, onToggleTheme, onOpenSettings, settingsActive }: TitleBarProps) {
   const { t } = useTranslation()
+  const { jobs } = useDataJobs()
+  const hasVisibleJobs = jobs.length > 0
+  const hasRunningJobs = jobs.some(j => j.status === 'running')
+  const [jobsOpen, setJobsOpen] = useState(false)
+  const [jobsAnchor, setJobsAnchor] = useState<{ top: number; bottom: number; right: number } | null>(null)
+  const jobsBtnRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    if (!hasVisibleJobs && jobsOpen) setJobsOpen(false)
+  }, [hasVisibleJobs, jobsOpen])
+
+  useEffect(() => {
+    if (!jobsOpen) return
+    const onOutside = () => setJobsOpen(false)
+    window.addEventListener('click', onOutside)
+    return () => window.removeEventListener('click', onOutside)
+  }, [jobsOpen])
 
   // Detect macOS — default false so plain-browser / jsdom always shows Windows-style buttons.
   // Only set true when positively detected (navigator.platform contains 'Mac').
@@ -136,6 +155,13 @@ export function TitleBar({ theme, onToggleTheme, onOpenSettings, settingsActive 
       if (p.startsWith('Mac')) setIsMac(true)
     } catch { /* ignore */ }
   }, [])
+
+  function toggleJobsPopover(e: React.MouseEvent<HTMLButtonElement>) {
+    e.stopPropagation()
+    const rect = e.currentTarget.getBoundingClientRect()
+    setJobsAnchor({ top: rect.top, bottom: rect.bottom, right: rect.right })
+    setJobsOpen(o => !o)
+  }
 
   return (
     <div className="titlebar" data-tauri-drag-region>
@@ -149,6 +175,22 @@ export function TitleBar({ theme, onToggleTheme, onOpenSettings, settingsActive 
       {/* stopPropagation on mousedown so the titlebar's data-tauri-drag-region
           never captures clicks meant for these controls */}
       <div className="row gap4" onMouseDown={e => e.stopPropagation()}>
+        {hasVisibleJobs && (
+          <button
+            ref={jobsBtnRef}
+            id="btn-jobs"
+            data-testid="btn-jobs"
+            className={`tb-iconbtn ${jobsOpen ? 'active' : ''}`}
+            title={t('jobs.title')}
+            aria-label={t('jobs.title')}
+            aria-expanded={jobsOpen}
+            aria-haspopup="dialog"
+            onClick={toggleJobsPopover}
+          >
+            <Icon name="activity" size={16} />
+            {hasRunningJobs && <span id="jobs-dot" data-testid="jobs-dot" className="tb-dot" />}
+          </button>
+        )}
         <button className="tb-iconbtn" title={t('shell.toggleTheme')} onClick={onToggleTheme}>
           <Icon name={theme === 'dawn' ? 'moon' : 'sun'} size={17} />
         </button>
@@ -169,6 +211,9 @@ export function TitleBar({ theme, onToggleTheme, onOpenSettings, settingsActive 
           </>
         )}
       </div>
+      {jobsOpen && hasVisibleJobs && (
+        <DataJobsPopover anchorRect={jobsAnchor} onClose={() => setJobsOpen(false)} />
+      )}
     </div>
   )
 }

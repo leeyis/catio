@@ -30,6 +30,8 @@ import { copyTextToClipboard } from '../../services/clipboard'
 import { supportsServerFilter } from './serverFilter'
 import { SqlClauseInput } from './SqlClauseInput'
 import { TableImportDialog } from './TableImportDialog'
+import { DatabaseExportDialog } from './DatabaseExportDialog'
+import { executeStreamingExport } from './streamingExportRunner'
 import { DatabaseValueInspector, type InspectedDatabaseValue } from './DatabaseValueInspector'
 import { DatabaseRecordInspector, type DataGridDrawerTab } from './DatabaseRecordInspector'
 import '../workbench/databaseWorkspace.css'
@@ -158,6 +160,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   const [exportErr, setExportErr] = useState<string | null>(null)
   // 表数据导入对话框开关。仅在「真实可写单表」(livePreview + writable + connId + table) 时可用。
   const [importOpen, setImportOpen] = useState(false)
+  const [advancedExportOpen, setAdvancedExportOpen] = useState(false)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(100)
   const [scrollMode, setScrollMode] = useState<'paged' | 'infinite'>(() => (rows.length > 100 ? 'infinite' : 'paged'))
@@ -2261,6 +2264,24 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                     {label}
                   </button>
                 ))}
+                {livePreview && connId && table && !resultLabel && (
+                  <>
+                    <div style={{ height: 1, margin: '4px 6px', background: 'var(--border-hairline)' }} />
+                    <button
+                      type="button"
+                      data-testid="grid-advanced-export"
+                      className="row"
+                      onClick={() => {
+                        setExportMenuOpen(false)
+                        setAdvancedExportOpen(true)
+                      }}
+                      style={{ width: '100%', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: 'transparent', color: 'var(--text-primary)', cursor: 'pointer', fontSize: 12.5, fontWeight: 500, textAlign: 'left' }}
+                    >
+                      <Icon name="sliders" size={13} />
+                      {t('dbexportStream.advancedExport')}
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -3236,6 +3257,27 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           engine={engine} transactions={transactions}
           onClose={() => setImportOpen(false)}
           onImported={() => { refresh() }}
+        />
+      )}
+      {advancedExportOpen && connId && table && (
+        <DatabaseExportDialog
+          connId={connId}
+          schema={schema ?? ''}
+          allTables={[table]}
+          initialSelectedTables={[table]}
+          initialFormat="csv"
+          onClose={() => setAdvancedExportOpen(false)}
+          onExport={req =>
+            executeStreamingExport({
+              connId,
+              database: schema ?? '',
+              schema: schema ?? '',
+              req,
+              operationId: req.operationId,
+              whereClause: serverWhere.trim() || undefined,
+              title: `${schema ? `${schema}.` : ''}${table}`,
+            })
+          }
         />
       )}
     </div>

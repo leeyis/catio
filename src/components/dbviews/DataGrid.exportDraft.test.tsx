@@ -31,3 +31,30 @@ it.each([false,true])('exports committed cell drafts consistently in XLSX (Web=%
   expect(call.mock.calls[0][0]).toMatchObject({rows:[[1,'1.4500'],[2,'900719925474099312345']]})
   expect(screen.getByTitle('Save edits')).toBeInTheDocument()
 })
+
+it('preserves 5 quick export formats and adds Advanced export… to open 3-step DatabaseExportDialog', async () => {
+  api.web = true
+  render(
+    <LanguageProvider>
+      <DataGrid
+        connId="qa"
+        schema="public"
+        table="orders"
+        livePreview
+        columns={[{ name: 'id', type: 'int', pk: true }, { name: 'amount', type: 'text' }]}
+        rows={[[1, '9.99']]}
+      />
+    </LanguageProvider>,
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+  for (const label of ['CSV', 'JSON', 'SQL', 'Excel', 'Markdown']) {
+    expect(screen.getByRole('button', { name: label })).toBeInTheDocument()
+  }
+  const advBtn = screen.getByTestId('grid-advanced-export')
+  expect(advBtn).toHaveTextContent('Advanced export…')
+  fireEvent.click(advBtn)
+
+  // Opens 3-step DatabaseExportDialog pre-selected with current table
+  expect(await screen.findByTestId('dbexport-tbl:orders')).toHaveAttribute('aria-pressed', 'true')
+  expect(document.querySelectorAll('.db-file-flow-steps li')).toHaveLength(3)
+})

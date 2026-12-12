@@ -10,7 +10,26 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Seek, Write};
+
+/// Excel OOXML hard limit per worksheet (header + optional comment + data rows).
+pub const XLSX_MAX_ROWS: u64 = 1_048_576;
+
+/// Largest integer magnitude safely representable without precision loss in Excel's
+/// IEEE-754 15-significant-digit floating-point numbers (`10^15 - 1`).
+const EXCEL_SAFE_INT_MAX: i64 = 999_999_999_999_999;
+
+/// Returns true if a JSON number is an integer exceeding Excel's 15-digit safe precision
+/// (such as 19-digit `i64` / Snowflake IDs) and should be written as text when `bigint_as_text` is enabled.
+pub fn is_excel_unsafe_bigint(n: &serde_json::Number) -> bool {
+    if let Some(i) = n.as_i64() {
+        return i > EXCEL_SAFE_INT_MAX || i < -EXCEL_SAFE_INT_MAX;
+    }
+    if let Some(u) = n.as_u64() {
+        return u > EXCEL_SAFE_INT_MAX as u64;
+    }
+    false
+}
 
 /// 一张工作表的导出数据:表名(可选)+ 列名 + 行(每行按列顺序的 JSON 值)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,7 +42,7 @@ pub struct XlsxWorksheetData {
 }
 
 /// XML 文本转义:过滤 XML 1.0 非法控制字符,转义 & < > "。
-fn escape_xml(value: &str) -> String {
+pub(crate) fn escape_xml(value: &str) -> String {
     value
         .chars()
         .filter(|ch| {
@@ -41,7 +60,7 @@ fn escape_xml(value: &str) -> String {
 }
 
 /// 0 基列号 → Excel 列名(0→A、25→Z、26→AA)。
-fn column_name(index: usize) -> String {
+pub(crate) fn column_name(index: usize) -> String {
     let mut out = String::new();
     let mut n = index + 1;
     while n > 0 {
@@ -53,7 +72,7 @@ fn column_name(index: usize) -> String {
 }
 
 /// 0 基行/列号 → 单元格引用(如 row=1,col=2 → "C2")。
-fn cell_ref(row_index: usize, col_index: usize) -> String {
+pub(crate) fn cell_ref(row_index: usize, col_index: usize) -> String {
     format!("{}{}", column_name(col_index), row_index + 1)
 }
 
@@ -66,7 +85,7 @@ fn sheet_range(column_count: usize, row_count: usize) -> String {
 }
 
 /// 规范化工作表名:剔除非法字符 [ ] : * ? / \,trim 后截断到 31 字符,空则回落 Sheet1。
-fn normalize_sheet_name(input: Option<&str>) -> String {
+pub(crate) fn normalize_sheet_name(input: Option<&str>) -> String {
     let base = input.unwrap_or("Sheet1");
     let name: String = base
         .chars()
@@ -108,9 +127,15 @@ fn estimate_column_widths(columns: &[String], rows: &[Vec<Value>]) -> Vec<usize>
         .collect()
 }
 
-/// 单个单元格 XML。string/对象/数组走 inlineStr,数字走 <v>(非有限回落 inlineStr),
-/// bool 走 t="b"+0/1,null 输出自闭合 <c/>。`style` 非空时加 s="<n>" 属性(表头加粗)。
-fn cell_xml(value: Option<&Value>, row_index: usize, col_index: usize, style: Option<usize>) -> String {
+/// 单个单元格 XML。支持 `bigint_as_text` 将 16+ 位大整数（如 19 位 Snowflake/BigInt）
+/// 输出为 `inlineStr` 文本单元格防止 Excel IEEE-754 精度截断。
+pub(crate) fn cell_xml_with_options(
+    value: Option<&Value>,
+    row_index: usize,
+    col_index: usize,
+    style: Option<usize>,
+    bigint_as_text: bool,
+) -> String {
     let reference = cell_ref(row_index, col_index);
     let style_attr = style.map_or(String::new(), |s| format!(" s=\"{s}\""));
     match value {
@@ -120,7 +145,12 @@ fn cell_xml(value: Option<&Value>, row_index: usize, col_index: usize, style: Op
             format!("<c r=\"{reference}\" t=\"b\"{style_attr}><v>{bool_v}</v></c>")
         }
         Some(Value::Number(n)) => {
-            if n.as_f64().is_some_and(|f| f.is_finite()) {
+            if bigint_as_text && is_excel_unsafe_bigint(n) {
+                format!(
+                    "<c r=\"{reference}\" t=\"inlineStr\"{style_attr}><is><t>{}</t></is></c>",
+                    escape_xml(&n.to_string())
+                )
+            } else if n.as_f64().is_some_and(|f| f.is_finite()) {
                 format!("<c r=\"{reference}\"{style_attr}><v>{}</v></c>", n)
             } else {
                 format!(
@@ -137,6 +167,12 @@ fn cell_xml(value: Option<&Value>, row_index: usize, col_index: usize, style: Op
             escape_xml(&other.to_string())
         ),
     }
+}
+
+/// 单个单元格 XML。string/对象/数组走 inlineStr,数字走 <v>(非有限回落 inlineStr),
+/// bool 走 t="b"+0/1,null 输出自闭合 <c/>。`style` 非空时加 s="<n>" 属性(表头加粗)。
+fn cell_xml(value: Option<&Value>, row_index: usize, col_index: usize, style: Option<usize>) -> String {
+    cell_xml_with_options(value, row_index, col_index, style, false)
 }
 
 /// 拼装整张 worksheet 的 XML(冻结首行 + cols 宽度 + sheetData + autoFilter)。
@@ -278,6 +314,276 @@ pub fn build_xlsx_workbook(data: &XlsxWorksheetData) -> Result<Vec<u8>, String> 
 
     let output = zip.finish().map_err(|err| err.to_string())?;
     Ok(output.into_inner())
+}
+
+/// Streaming multi-sheet Deflate OOXML `.xlsx` writer (`WU-13`).
+/// Streams worksheet XML row-by-row directly into `zip::ZipWriter` without buffering
+/// the entire dataset in memory, enforcing Excel's `1,048,576` row limit per sheet.
+pub struct StreamingXlsxWorkbook<W: Write + Seek> {
+    zip: zip::ZipWriter<W>,
+    sheet_names: Vec<String>,
+    active_sheet: bool,
+    active_cols: usize,
+    active_row_num: u64,
+    bigint_as_text: bool,
+}
+
+impl<W: Write + Seek> StreamingXlsxWorkbook<W> {
+    pub fn new(writer: W, bigint_as_text: bool) -> Self {
+        Self {
+            zip: zip::ZipWriter::new(writer),
+            sheet_names: Vec::new(),
+            active_sheet: false,
+            active_cols: 0,
+            active_row_num: 0,
+            bigint_as_text,
+        }
+    }
+
+    fn zip_options() -> zip::write::SimpleFileOptions {
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+    }
+
+    fn unique_sheet_name(&self, raw: Option<&str>) -> String {
+        let base = normalize_sheet_name(raw);
+        if !self.sheet_names.iter().any(|s| s.eq_ignore_ascii_case(&base)) {
+            return base;
+        }
+        for n in 2..=9999 {
+            let suffix = format!("_{n}");
+            let prefix: String = base.chars().take(31usize.saturating_sub(suffix.len())).collect();
+            let candidate = format!("{prefix}{suffix}");
+            if !self.sheet_names.iter().any(|s| s.eq_ignore_ascii_case(&candidate)) {
+                return candidate;
+            }
+        }
+        format!("Sheet{}", self.sheet_names.len() + 1)
+    }
+
+    pub fn start_sheet(
+        &mut self,
+        sheet_name: Option<&str>,
+        columns: &[String],
+        comments: Option<&[String]>,
+    ) -> Result<(), String> {
+        if self.active_sheet {
+            self.finish_sheet()?;
+        }
+        let name = self.unique_sheet_name(sheet_name);
+        let idx = self.sheet_names.len() + 1;
+        self.sheet_names.push(name);
+        self.active_sheet = true;
+        self.active_cols = columns.len();
+        self.active_row_num = 0;
+
+        let entry_path = format!("xl/worksheets/sheet{idx}.xml");
+        self.zip
+            .start_file(entry_path, Self::zip_options())
+            .map_err(|e| e.to_string())?;
+
+        let has_comments = comments.is_some();
+        let freeze_rows = if has_comments { 2 } else { 1 };
+        let top_left = if has_comments { "A3" } else { "A2" };
+
+        let cols_xml: String = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let width = (c.chars().count() + 4).clamp(12, 48);
+                format!(
+                    "<col min=\"{}\" max=\"{}\" width=\"{}\" customWidth=\"1\"/>",
+                    i + 1,
+                    i + 1,
+                    width
+                )
+            })
+            .collect();
+
+        write!(
+            self.zip,
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+                "<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"{}\" topLeftCell=\"{}\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>",
+                "<sheetFormatPr defaultRowHeight=\"15\"/>",
+                "<cols>{}</cols>",
+                "<sheetData>"
+            ),
+            freeze_rows, top_left, cols_xml
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Row 1: bold header names
+        self.active_row_num = 1;
+        write!(self.zip, "<row r=\"1\">").map_err(|e| e.to_string())?;
+        for (i, col) in columns.iter().enumerate() {
+            let xml = cell_xml_with_options(
+                Some(&Value::String(col.clone())),
+                0,
+                i,
+                Some(1),
+                self.bigint_as_text,
+            );
+            self.zip.write_all(xml.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        self.zip.write_all(b"</row>").map_err(|e| e.to_string())?;
+
+        // Optional Row 2: column comments
+        if let Some(cmts) = comments {
+            self.active_row_num = 2;
+            write!(self.zip, "<row r=\"2\">").map_err(|e| e.to_string())?;
+            for i in 0..columns.len() {
+                let text = cmts.get(i).cloned().unwrap_or_default();
+                let val = if text.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(text)
+                };
+                let xml = cell_xml_with_options(Some(&val), 1, i, None, self.bigint_as_text);
+                self.zip.write_all(xml.as_bytes()).map_err(|e| e.to_string())?;
+            }
+            self.zip.write_all(b"</row>").map_err(|e| e.to_string())?;
+        }
+
+        Ok(())
+    }
+
+    pub fn write_row(&mut self, row: &[Value]) -> Result<(), String> {
+        if !self.active_sheet {
+            return Err("No active worksheet started".to_string());
+        }
+        let next_row = self.active_row_num + 1;
+        if next_row > XLSX_MAX_ROWS {
+            return Err(format!(
+                "Excel (.xlsx) row limit exceeded: maximum {XLSX_MAX_ROWS} rows per worksheet (attempted row {next_row}). Use CSV, NDJSON, or split export instead."
+            ));
+        }
+        self.active_row_num = next_row;
+        let zero_based = (next_row - 1) as usize;
+        write!(self.zip, "<row r=\"{next_row}\">").map_err(|e| e.to_string())?;
+        let col_count = self.active_cols.max(row.len());
+        for c in 0..col_count {
+            let xml = cell_xml_with_options(
+                row.get(c),
+                zero_based,
+                c,
+                None,
+                self.bigint_as_text,
+            );
+            self.zip.write_all(xml.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        self.zip.write_all(b"</row>").map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        self.zip.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn finish_sheet(&mut self) -> Result<(), String> {
+        if !self.active_sheet {
+            return Ok(());
+        }
+        self.zip
+            .write_all(b"</sheetData></worksheet>")
+            .map_err(|e| e.to_string())?;
+        self.zip.flush().map_err(|e| e.to_string())?;
+        self.active_sheet = false;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<W, String> {
+        if self.active_sheet {
+            self.finish_sheet()?;
+        }
+        if self.sheet_names.is_empty() {
+            self.start_sheet(Some("Sheet1"), &[], None)?;
+            self.finish_sheet()?;
+        }
+
+        let sheet_overrides: String = (1..=self.sheet_names.len())
+            .map(|i| {
+                format!(
+                    "<Override PartName=\"/xl/worksheets/sheet{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+                )
+            })
+            .collect();
+        let content_types = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">",
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>",
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>",
+                "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>",
+                "{}",
+                "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>",
+                "</Types>"
+            ),
+            sheet_overrides
+        );
+
+        let sheets_xml: String = self
+            .sheet_names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                let id = idx + 1;
+                format!(
+                    "<sheet name=\"{}\" sheetId=\"{id}\" r:id=\"rId{id}\"/>",
+                    escape_xml(name)
+                )
+            })
+            .collect();
+        let wb_xml = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+                "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">",
+                "<sheets>{}</sheets>",
+                "</workbook>"
+            ),
+            sheets_xml
+        );
+
+        let mut rels_items: String = (1..=self.sheet_names.len())
+            .map(|id| {
+                format!(
+                    "<Relationship Id=\"rId{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{id}.xml\"/>"
+                )
+            })
+            .collect();
+        let style_rid = self.sheet_names.len() + 1;
+        rels_items.push_str(&format!(
+            "<Relationship Id=\"rId{style_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+        ));
+        let wb_rels = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+                "{}",
+                "</Relationships>"
+            ),
+            rels_items
+        );
+
+        let metadata_files = [
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels_xml().to_string()),
+            ("xl/workbook.xml", wb_xml),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/styles.xml", styles_xml().to_string()),
+        ];
+        for (path, body) in metadata_files {
+            self.zip
+                .start_file(path, Self::zip_options())
+                .map_err(|e| e.to_string())?;
+            self.zip
+                .write_all(body.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+
+        self.zip.finish().map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

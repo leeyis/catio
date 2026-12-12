@@ -576,3 +576,217 @@ async fn wu11_dual_sqlite_schema_diff_deploy_zero_diff_rollback_and_toctou_misma
         "expected DbError::FingerprintMismatch, got: {toctou_err:?}"
     );
 }
+
+// ── WU-13: 100k-row streaming export, exclusive snapshot & <1s cancel ────────
+
+#[tokio::test]
+async fn streaming_export_100k_rows_consistent_snapshot_and_cancel_zero_leftovers() {
+    use catio_lib::db::driver::{connect, ConnectArgs};
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::safety::ConnectionSafetyConfig;
+    use catio_lib::db::streaming_export::{
+        start_streaming_export, ExportDestination, ExportFormat, StreamingExportRequest,
+    };
+    use catio_lib::db::task_history::{load_task_history, TaskStatus, DB_EVENT_TASK_PROGRESS};
+    use catio_lib::db::{DatabaseType, DbError};
+    use catio_lib::events::EventSink;
+    use serde_json::Value;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    // 1. Seed a real SQLite table with 100,000 rows in a single recursive CTE (very fast!).
+    let drv = connect(&ConnectArgs {
+        db_type: DatabaseType::Sqlite,
+        host: ":memory:".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE TABLE big_orders (id INTEGER PRIMARY KEY, snowflake_id INTEGER NOT NULL, note TEXT NOT NULL)",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000) \
+         INSERT INTO big_orders (id, snowflake_id, note) \
+         SELECT x, 9007199254740993000 + x, 'order, \"item\" #' || x FROM cnt",
+        0,
+    )
+    .await
+    .unwrap();
+
+    // Register connection with `read_only = true` to prove consistent_snapshot export
+    // still works cleanly on read-only PROD connections without weakening write guards!
+    let mgr = Arc::new(ConnManager::default());
+    mgr.insert_with_config(
+        "conn-100k".into(),
+        drv.clone(),
+        ConnectionSafetyConfig {
+            read_only: true,
+            is_production: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let hist_dir = tmp_dir.path().join("history");
+    let out_csv = tmp_dir.path().join("big_orders.csv");
+
+    // 2. Full 100,000-row streaming CSV export with `consistent_snapshot = true`.
+    let res = start_streaming_export(
+        &mgr,
+        StreamingExportRequest {
+            conn_id: "conn-100k".into(),
+            database: "main".into(),
+            schema: "main".into(),
+            selected_tables: vec!["big_orders".into()],
+            format: ExportFormat::Csv,
+            path: Some(out_csv.to_string_lossy().into_owned()),
+            consistent_snapshot: true,
+            batch_size: Some(2000),
+            ..Default::default()
+        },
+        Some("op-full-100k".into()),
+        None,
+        Some(hist_dir.clone()),
+        ExportDestination::Desktop {
+            path: out_csv.clone(),
+        },
+        None,
+    )
+    .await
+    .expect("100k streaming export must succeed");
+    assert_eq!(res.status, TaskStatus::Done);
+    assert_eq!(res.exported_rows, 100_000);
+    assert_eq!(res.total_rows, Some(100_000));
+    assert!(res.consistent_snapshot);
+    assert!(out_csv.exists());
+    // Verify 100,001 lines (header + 100,000 data rows)
+    let line_count = std::fs::read_to_string(&out_csv).unwrap().lines().count();
+    assert_eq!(line_count, 100_001);
+
+    // 3. Cancel during COUNTING phase -> exits in < 1s, 0 temp leftovers, status="cancelled" persisted.
+    struct PhaseCancelSink {
+        target_phase: &'static str,
+        mgr: Arc<ConnManager>,
+        op_id: String,
+        fired: AtomicBool,
+    }
+    impl EventSink for PhaseCancelSink {
+        fn emit(&self, topic: &str, payload: Value) {
+            if topic == DB_EVENT_TASK_PROGRESS
+                && payload["operationId"].as_str() == Some(self.op_id.as_str())
+                && payload["phase"].as_str() == Some(self.target_phase)
+                && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                let _ = self.mgr.cancel_operation_checked(&self.op_id, None);
+            }
+        }
+    }
+
+    let count_cancel_dir = tmp_dir.path().join("cancel_count");
+    std::fs::create_dir_all(&count_cancel_dir).unwrap();
+    let count_target = count_cancel_dir.join("cancelled_count.csv");
+    let count_sink = Arc::new(PhaseCancelSink {
+        target_phase: "counting",
+        mgr: mgr.clone(),
+        op_id: "op-cancel-counting".into(),
+        fired: AtomicBool::new(false),
+    });
+    let t0 = Instant::now();
+    let count_err = start_streaming_export(
+        &mgr,
+        StreamingExportRequest {
+            conn_id: "conn-100k".into(),
+            database: "main".into(),
+            schema: "main".into(),
+            selected_tables: vec!["big_orders".into()],
+            format: ExportFormat::Csv,
+            consistent_snapshot: true,
+            ..Default::default()
+        },
+        Some("op-cancel-counting".into()),
+        None,
+        Some(hist_dir.clone()),
+        ExportDestination::Desktop {
+            path: count_target.clone(),
+        },
+        Some(count_sink.clone()),
+    )
+    .await
+    .expect_err("counting-phase cancel must return Cancelled");
+    assert_eq!(count_err, DbError::Cancelled);
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "counting-phase cancel took too long: {:?}",
+        t0.elapsed()
+    );
+    assert!(count_sink.fired.load(Ordering::SeqCst));
+    assert!(!count_target.exists());
+    assert_eq!(
+        std::fs::read_dir(&count_cancel_dir).unwrap().count(),
+        0,
+        "zero temp leftovers allowed after counting-phase cancel"
+    );
+
+    // 4. Cancel during WRITING phase -> exits in < 1s, 0 temp leftovers, status="cancelled" persisted.
+    let write_cancel_dir = tmp_dir.path().join("cancel_write");
+    std::fs::create_dir_all(&write_cancel_dir).unwrap();
+    let write_target = write_cancel_dir.join("cancelled_write.zip");
+    let write_sink = Arc::new(PhaseCancelSink {
+        target_phase: "writing",
+        mgr: mgr.clone(),
+        op_id: "op-cancel-writing".into(),
+        fired: AtomicBool::new(false),
+    });
+    let t1 = Instant::now();
+    let write_err = start_streaming_export(
+        &mgr,
+        StreamingExportRequest {
+            conn_id: "conn-100k".into(),
+            database: "main".into(),
+            schema: "main".into(),
+            selected_tables: vec!["big_orders".into()],
+            format: ExportFormat::Csv,
+            consistent_snapshot: true,
+            zip_by_table: true,
+            batch_size: Some(500),
+            ..Default::default()
+        },
+        Some("op-cancel-writing".into()),
+        None,
+        Some(hist_dir.clone()),
+        ExportDestination::Desktop {
+            path: write_target.clone(),
+        },
+        Some(write_sink.clone()),
+    )
+    .await
+    .expect_err("writing-phase cancel must return Cancelled");
+    assert_eq!(write_err, DbError::Cancelled);
+    assert!(
+        t1.elapsed() < Duration::from_secs(1),
+        "writing-phase cancel took too long: {:?}",
+        t1.elapsed()
+    );
+    assert!(write_sink.fired.load(Ordering::SeqCst));
+    assert!(!write_target.exists());
+    assert_eq!(
+        std::fs::read_dir(&write_cancel_dir).unwrap().count(),
+        0,
+        "zero temp leftovers allowed after writing-phase cancel"
+    );
+
+    // 5. Verify durable task_history trace records done + both cancelled operations.
+    let history = load_task_history(&hist_dir);
+    assert!(history.iter().any(|h| h.operation_id == "op-full-100k" && h.status == TaskStatus::Done));
+    assert!(history.iter().any(|h| h.operation_id == "op-cancel-counting" && h.status == TaskStatus::Cancelled));
+    assert!(history.iter().any(|h| h.operation_id == "op-cancel-writing" && h.status == TaskStatus::Cancelled));
+}

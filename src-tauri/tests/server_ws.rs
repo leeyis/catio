@@ -276,3 +276,108 @@ async fn ws_owned_sink_isolates_sql_file_changed_events_between_non_admin_users(
         .unwrap();
     assert_eq!(stop_res.status().as_u16(), 200);
 }
+
+// ── WU-13: OwnedWsEventSink isolates db://task-progress across users ─────────
+
+#[tokio::test]
+async fn ws_task_progress_isolated_by_owner_via_owned_ws_event_sink() {
+    let host = start().await;
+    let _admin_cookie = bootstrap_cookie(&host).await;
+    let (alice_http, alice_cookie) = register_and_cookie(&host, "alice-jobs").await;
+    let (_bob_http, bob_cookie) = register_and_cookie(&host, "bob-jobs").await;
+
+    let mut alice_req = format!("ws://{host}/ws").into_client_request().unwrap();
+    alice_req.headers_mut().insert(COOKIE, alice_cookie.parse().unwrap());
+    let (mut alice_ws, _) = tokio_tungstenite::connect_async(alice_req).await.expect("alice ws");
+
+    let mut bob_req = format!("ws://{host}/ws").into_client_request().unwrap();
+    bob_req.headers_mut().insert(COOKIE, bob_cookie.parse().unwrap());
+    let (mut bob_ws, _) = tokio_tungstenite::connect_async(bob_req).await.expect("bob ws");
+
+    // Both subscribe to the SAME fixed `db://task-progress` topic.
+    for (ws, sub_id) in [(&mut alice_ws, "sub-jobs-a"), (&mut bob_ws, "sub-jobs-b")] {
+        ws.send(Message::Text(json!({
+            "type": "sub",
+            "id": sub_id,
+            "topic": "db://task-progress"
+        }).to_string())).await.unwrap();
+        let ack = recv_json(ws).await;
+        assert_eq!(ack["ok"], true, "sub must succeed: {ack}");
+    }
+
+    // Alice connects SQLite :memory:, seeds rows, and runs db_start_export.
+    let conn_body: Value = alice_http
+        .post(format!("http://{host}/api/invoke"))
+        .json(&json!({
+            "cmd": "db_connect",
+            "args": { "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conn_id = conn_body["connId"].as_str().unwrap().to_string();
+
+    let _ = alice_http
+        .post(format!("http://{host}/api/invoke"))
+        .json(&json!({
+            "cmd": "db_query",
+            "args": { "connId": conn_id, "sql": "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b')" }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let exp_res = alice_http
+        .post(format!("http://{host}/api/invoke"))
+        .json(&json!({
+            "cmd": "db_start_export",
+            "args": {
+                "req": {
+                    "connId": conn_id,
+                    "database": "main",
+                    "schema": "main",
+                    "selectedTables": ["t"],
+                    "format": "csv"
+                },
+                "operationId": "op-ws-alice-1"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_res.status().as_u16(), 200);
+
+    // Alice receives db://task-progress frames culminating in status="done".
+    let mut saw_running = false;
+    let mut saw_done = false;
+    for _ in 0..20 {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(3), recv_json(&mut alice_ws))
+            .await
+            .expect("alice must receive db://task-progress events");
+        assert_eq!(ev["type"], "event");
+        assert_eq!(ev["topic"], "db://task-progress");
+        assert_eq!(ev["payload"]["operationId"], "op-ws-alice-1");
+        assert_eq!(ev["payload"]["kind"], "export");
+        match ev["payload"]["status"].as_str() {
+            Some("running") => saw_running = true,
+            Some("done") => {
+                saw_done = true;
+                assert!(ev["payload"]["downloadToken"].is_string());
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_running, "alice must observe running task-progress event");
+    assert!(saw_done, "alice must observe terminal done task-progress event");
+
+    // Bob MUST NOT receive ANY db://task-progress frame from Alice's export!
+    let bob_recv = tokio::time::timeout(std::time::Duration::from_millis(600), bob_ws.next()).await;
+    assert!(
+        bob_recv.is_err(),
+        "bob MUST NOT receive alice's db://task-progress event, got: {bob_recv:?}"
+    );
+}

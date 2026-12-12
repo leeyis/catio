@@ -523,6 +523,12 @@ impl Driver for ManagedDriver {
     async fn list_extended_objects(&self, schema: &str) -> Result<ExtendedObjects, DbError> {
         self.inner.list_extended_objects(schema).await
     }
+    async fn begin_read_only_snapshot(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<(), DbError> {
+        self.inner.begin_read_only_snapshot(cancel).await
+    }
 }
 
 /// Rewrite a DB `ConnectArgs` to dial the local tunnel loopback endpoint while

@@ -96,4 +96,60 @@ describe('DatabaseExportDialog', () => {
     // Review fixes an explicit list, even when every currently listed table was selected.
     expect(arg.selectedTables).toEqual(['customers','order_items','orders'])
   })
+
+  it('strictly preserves 3 steps and passes streaming export options (format, split ZIP, snapshot, bigint, comments)', async () => {
+    const { onExport } = renderDialog()
+    // 3 steps must be rendered (Scope -> Review -> Receipt), never reduced to 2 steps (§0.2B #7)
+    expect(document.querySelectorAll('.db-file-flow-steps li')).toHaveLength(3)
+
+    fireEvent.change(screen.getByTestId('dbexport-format'), { target: { value: 'xlsx' } })
+    fireEvent.change(screen.getByTestId('dbexport-packaging'), { target: { value: 'split_100' } })
+    fireEvent.click(screen.getByTestId('dbexport-opt-comments'))
+
+    fireEvent.click(screen.getByTestId('dbflow-next'))
+    expect(screen.getByTestId('dbexport-review')).toHaveTextContent('Excel (.xlsx)')
+
+    await act(async () => { fireEvent.click(screen.getByTestId('dbexport-run')) })
+    expect(onExport).toHaveBeenCalledTimes(1)
+    const arg = onExport.mock.calls[0][0]
+    expect(arg.format).toBe('xlsx')
+    expect(arg.zipByTable).toBe(true)
+    expect(arg.splitMaxMb).toBe(100)
+    expect(arg.consistentSnapshot).toBe(true)
+    expect(arg.bigintAsText).toBe(true)
+    expect(arg.includeColumnComments).toBe(true)
+    expect(typeof arg.operationId).toBe('string')
+  })
+
+  it('shows Web download wording (已发起下载) instead of saved-to-disk and supports cancelling in-flight export', async () => {
+    let finish!: (res: { kind: 'download'; name: string; operationId?: string }) => void
+    const onExport = vi.fn().mockImplementation(
+      () => new Promise(resolve => { finish = resolve }),
+    )
+    const onCancelJob = vi.fn().mockResolvedValue(true)
+    render(
+      <LanguageProvider>
+        <DatabaseExportDialog
+          schema="public"
+          allTables={TABLES}
+          onClose={vi.fn()}
+          onExport={onExport}
+          onCancelJob={onCancelJob}
+        />
+      </LanguageProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('dbflow-next'))
+    fireEvent.click(screen.getByTestId('dbexport-run'))
+
+    const cancelBtn = await screen.findByTestId('dbexport-cancel')
+    fireEvent.click(cancelBtn)
+    expect(onCancelJob).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      finish({ kind: 'download', name: 'public.zip', operationId: 'op_web_1' })
+    })
+    expect(screen.getByTestId('dbflow-receipt')).toHaveTextContent('已发起下载')
+    expect(screen.getByTestId('dbflow-receipt')).not.toHaveTextContent('文件已保存')
+  })
 })

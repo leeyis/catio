@@ -2466,3 +2466,53 @@ pub async fn db_deploy_schema_sync(
     )
     .await
 }
+
+// ── WU-13: Unified Data Jobs (OperationRegistry) & Streaming Export ─────────
+
+#[tauri::command]
+pub async fn db_task_history_list(
+    limit: Option<usize>,
+    app: tauri::AppHandle,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<Vec<crate::db::task_history::TaskHistoryEntry>, DbError> {
+    let dir = app_data_dir(&app)?;
+    Ok(mgr.list_task_history(&dir, None, limit))
+}
+
+#[tauri::command]
+pub async fn db_task_cancel(
+    operation_id: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<bool, DbError> {
+    mgr.cancel_operation_checked(&operation_id, None)
+        .map_err(DbError::from)
+}
+
+#[tauri::command]
+pub async fn db_start_export(
+    req: crate::db::streaming_export::StreamingExportRequest,
+    operation_id: Option<String>,
+    app: tauri::AppHandle,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::streaming_export::StreamingExportResult, DbError> {
+    let target_path = req
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| DbError::QueryFailed("Export destination path is required".into()))?;
+    let history_dir = app_data_dir(&app).ok();
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app));
+    crate::db::streaming_export::start_streaming_export(
+        &mgr,
+        req,
+        operation_id,
+        None,
+        history_dir,
+        crate::db::streaming_export::ExportDestination::Desktop { path: target_path },
+        Some(sink),
+    )
+    .await
+}

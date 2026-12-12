@@ -243,6 +243,7 @@ pub fn build_router(state: AppState) -> Router {
         // file to the browser, upload takes an HTML5 multipart body (M4).
         .route("/api/sftp/download", get(sftp_download_handler))
         .route("/api/db/large-value/:token", get(large_value_download_handler))
+        .route("/api/db/export-download/:token", get(export_download_handler))
         // Disable axum's 2 MiB body limit for uploads: the handler STREAMS the multipart field to
         // SFTP chunk-by-chunk (never buffering the whole file), so multi-GB uploads work without a
         // cap or OOM. The session gate + the remote host's own disk are the real bounds.
@@ -576,6 +577,7 @@ fn user_delete(st: &AppState, args: &Value, actor: &User) -> Response {
             purge_user_sessions(st, id);
             st.conns.remove_large_values_for_owner(id);
             st.conns.remove_schema_diffs_for_owner(id);
+            st.conns.remove_operations_for_owner(id);
             st.sql_lib_watchers.stop(&id.to_string());
             revoke_user_mcp(st, id);
             let detached_to_cancel = st
@@ -834,6 +836,21 @@ impl InvokeError {
             }
             LargeValueAccessError::NotFound(msg) => {
                 Self::with_status(StatusCode::NOT_FOUND, msg, "NotFound", json!({}))
+            }
+        }
+    }
+
+    fn from_operation(err: crate::db::task_history::OperationAccessError) -> Self {
+        use crate::db::task_history::OperationAccessError;
+        match err {
+            OperationAccessError::Forbidden(msg) => {
+                Self::with_status(StatusCode::FORBIDDEN, msg, "NotFound", json!({}))
+            }
+            OperationAccessError::NotFound(msg) => {
+                Self::with_status(StatusCode::NOT_FOUND, msg, "NotFound", json!({}))
+            }
+            OperationAccessError::Invalid(msg) => {
+                Self::with_status(StatusCode::BAD_REQUEST, msg, "QueryFailed", json!({}))
             }
         }
     }
@@ -2506,6 +2523,50 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             to_json_val(receipt)
         }
 
+        // ── WU-13: Unified data jobs & streaming export ──────────────────────
+        "db_task_history_list" => {
+            let limit = args.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+            let dir = user_data_dir(st, actor);
+            to_json_val(conns.list_task_history(&dir, Some(actor.id), limit))
+        }
+        "db_task_cancel" => {
+            let operation_id = require(&args, "operationId")?;
+            let cancelled = conns
+                .cancel_operation_checked(operation_id, Some(actor.id))
+                .map_err(InvokeError::from_operation)?;
+            Ok(json!(cancelled))
+        }
+        "db_start_export" => {
+            let mut req: crate::db::streaming_export::StreamingExportRequest =
+                from_arg(&args, "req")?;
+            // Defense-in-depth ownership check on nested `req.connId`.
+            if !owns_resource(&st.conn_owners, &req.conn_id, actor) {
+                return Err(InvokeError::not_found());
+            }
+            // Web Server security red line: strictly ignore any client-supplied server path.
+            req.path = None;
+            let op_id = opt_str(&args, "operationId").map(str::to_string);
+            let user_dir = user_data_dir(st, actor);
+            let temp_dir = user_dir.join("export_tmp");
+            let sink: Arc<dyn crate::events::EventSink> = Arc::new(
+                crate::server_ws::OwnedWsEventSink::new(st.ws.clone(), actor.id.to_string()),
+            );
+            let res = crate::db::streaming_export::start_streaming_export(
+                conns,
+                req,
+                op_id,
+                Some(actor.id),
+                Some(user_dir),
+                crate::db::streaming_export::ExportDestination::Web {
+                    temp_dir,
+                    owner_id: actor.id,
+                },
+                Some(sink),
+            )
+            .await?;
+            to_json_val(res)
+        }
+
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }
@@ -2930,6 +2991,80 @@ async fn large_value_download_handler(
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_DISPOSITION, cd)
         .header(header::CONTENT_LENGTH, total_len.to_string())
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "stream error").into_response())
+}
+
+/// `GET /api/db/export-download/:token` — stream a Web streaming export artifact to its
+/// authenticated owner (`WU-13`). Validates BOTH the `authed_user` session Cookie AND
+/// `token.owner_id == user.id` before consuming the one-time token, then deletes the
+/// temporary file immediately once the response stream finishes or drops.
+async fn export_download_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    use crate::db::task_history::OperationAccessError;
+    use tokio::io::AsyncReadExt;
+
+    let Some(user) = authed_user(&st, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    let ticket = match st
+        .conns
+        .consume_export_download_token(&token, Some(user.id))
+    {
+        Ok(t) => t,
+        Err(OperationAccessError::Forbidden(msg)) => {
+            return (StatusCode::FORBIDDEN, msg).into_response();
+        }
+        Err(OperationAccessError::NotFound(msg) | OperationAccessError::Invalid(msg)) => {
+            return (StatusCode::NOT_FOUND, msg).into_response();
+        }
+    };
+
+    let file = match tokio::fs::File::open(ticket.path()).await {
+        Ok(f) => f,
+        Err(_) => {
+            return (StatusCode::NOT_FOUND, "export file no longer available").into_response();
+        }
+    };
+    let file_len = file
+        .metadata()
+        .await
+        .map(|m| m.len())
+        .unwrap_or(ticket.bytes_written);
+    let cd = content_disposition_attachment(&ticket.file_name);
+    let content_type = if ticket.content_type.contains('\r') || ticket.content_type.contains('\n') {
+        "application/octet-stream".to_string()
+    } else {
+        ticket.content_type.clone()
+    };
+
+    const STREAM_CHUNK: usize = 64 * 1024;
+    // Move `ticket` into the unfold stream state so its RAII Drop removes the temp file
+    // deterministically as soon as the stream ends or is dropped by client disconnect.
+    let stream = futures_util::stream::unfold(
+        (file, ticket, vec![0u8; STREAM_CHUNK]),
+        |(mut file, ticket, mut buf)| async move {
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (file, ticket, buf)))
+                }
+                Err(err) => Some((Err(err), (file, ticket, buf))),
+            }
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_DISPOSITION, cd)
+        .header(header::CONTENT_LENGTH, file_len.to_string())
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from_stream(stream))

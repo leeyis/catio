@@ -13,6 +13,9 @@ use crate::db::driver::{ConnectArgs, Driver};
 use crate::db::large_value::{
     LargeValueAccessError, LargeValueChunk, LargeValueStore,
 };
+use crate::db::task_history::{
+    ExportDownloadTicket, OperationAccessError, OperationRegistry, TaskHistoryEntry,
+};
 use crate::db::query_control::{QueryGuard, RunningQueries};
 use crate::db::query_session::{QuerySessionInfo, TransactionAction, TransactionState};
 use crate::db::query_session_registry::{QuerySessions, SESSION_LEASE_SECONDS};
@@ -65,6 +68,7 @@ pub struct ConnManager {
     safety: Arc<parking_lot::Mutex<HashMap<String, Arc<ConnectionSafetyState>>>>,
     meta: Arc<parking_lot::Mutex<HashMap<String, ConnectionMeta>>>,
     large_values: Arc<LargeValueStore>,
+    pub operations: Arc<OperationRegistry>,
     pub running: RunningQueries,
     pub sessions: QuerySessions,
     pub schema_diffs: Arc<crate::db::schema_diff_runner::SchemaDiffStore>,
@@ -78,6 +82,7 @@ impl Default for ConnManager {
             safety: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             meta: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             large_values: Arc::new(LargeValueStore::default()),
+            operations: Arc::new(OperationRegistry::default()),
             sessions: QuerySessions::new(running.clone()),
             running,
             schema_diffs: Arc::new(crate::db::schema_diff_runner::SchemaDiffStore::default()),
@@ -156,6 +161,7 @@ impl ConnManager {
             let weak_meta = Arc::downgrade(&self.meta);
             let weak_large_values = Arc::downgrade(&self.large_values);
             let weak_schema_diffs = Arc::downgrade(&self.schema_diffs);
+            let weak_operations = Arc::downgrade(&self.operations);
             let running = self.running.clone();
             let sessions = self.sessions.clone();
             let activity = last_activity.clone();
@@ -188,7 +194,10 @@ impl ConnManager {
                         let idle_for = activity.lock().elapsed();
                         let has_busy_work = sessions.has_active_sessions(&conn_id)
                             || running.has_active(&conn_id)
-                            || running.has_active(&format!("metadata:{conn_id}"));
+                            || running.has_active(&format!("metadata:{conn_id}"))
+                            || weak_operations
+                                .upgrade()
+                                .is_some_and(|ops| ops.has_active_for_connection(&conn_id));
                         if !has_busy_work && idle_for >= Duration::from_secs(idle_limit) {
                             if let Some(ref s) = sink {
                                 s.emit(
@@ -208,6 +217,9 @@ impl ConnManager {
                             }
                             if let Some(sd) = weak_schema_diffs.upgrade() {
                                 sd.remove_for_connection(&conn_id);
+                            }
+                            if let Some(ops) = weak_operations.upgrade() {
+                                ops.cancel_for_connection(&conn_id);
                             }
                             let removed = conns_arc.lock().await.remove(&conn_id);
                             running.cancel_connection(&conn_id);
@@ -501,6 +513,8 @@ impl ConnManager {
         self.large_values.remove_for_connection(id);
         // Deterministically purge all cached Schema Diff snapshots & plans referencing this connection.
         self.schema_diffs.remove_for_connection(id);
+        // Deterministically cancel all active data jobs bound to this connection (WU-13).
+        self.operations.cancel_for_connection(id);
         // Dropping ConnectionMeta aborts any keepalive/idle watchdog immediately.
         self.meta.lock().remove(id);
 
@@ -1091,5 +1105,41 @@ impl ConnManager {
 
     pub fn remove_schema_diffs_for_owner(&self, owner_id: i64) -> usize {
         self.schema_diffs.remove_for_owner(owner_id)
+    }
+
+    // ── WU-13: Unified OperationRegistry & Export Download Tokens ────────────
+
+    pub fn operations(&self) -> Arc<OperationRegistry> {
+        self.operations.clone()
+    }
+
+    pub fn cancel_operation_checked(
+        &self,
+        operation_id: &str,
+        owner_id: Option<i64>,
+    ) -> Result<bool, OperationAccessError> {
+        self.operations.cancel(operation_id, owner_id)
+    }
+
+    pub fn list_task_history(
+        &self,
+        dir: &std::path::Path,
+        owner_id: Option<i64>,
+        limit: Option<usize>,
+    ) -> Vec<TaskHistoryEntry> {
+        self.operations.list_history(dir, owner_id, limit)
+    }
+
+    pub fn consume_export_download_token(
+        &self,
+        token: &str,
+        requester_owner_id: Option<i64>,
+    ) -> Result<ExportDownloadTicket, OperationAccessError> {
+        self.operations
+            .consume_export_download_token(token, requester_owner_id)
+    }
+
+    pub fn remove_operations_for_owner(&self, owner_id: i64) -> usize {
+        self.operations.remove_for_owner(owner_id)
     }
 }

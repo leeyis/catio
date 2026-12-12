@@ -725,3 +725,88 @@ async fn wu11_schema_diff_enforces_cross_user_isolation_for_conns_diff_id_and_pl
     assert_eq!(st, 200, "alice must be able to deploy her own plan: {dep_ok}");
     assert_eq!(dep_ok["executedStatements"], 1);
 }
+
+// ── WU-13: Nested req.connId, export-download/:token & task_history isolation ─
+
+#[tokio::test]
+async fn web_streaming_export_nested_conn_id_task_cancel_and_download_isolation() {
+    let base = start().await;
+    let (alice, bob) = alice_and_bob(&base).await;
+
+    let (st, conn_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{conn_body}");
+    let alice_conn = conn_body["connId"].as_str().unwrap().to_string();
+
+    let (st, _) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_conn,
+        "sql": "CREATE TABLE secrets (id INTEGER PRIMARY KEY, val TEXT)"
+    })).await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_conn,
+        "sql": "INSERT INTO secrets (id, val) VALUES (1, 'alice-only')"
+    })).await;
+    assert_eq!(st, 200);
+
+    // 1. Nested `req.connId` ownership gate: Bob MUST NOT export Alice's connection!
+    let (st_bob_exp, bob_exp_body) = invoke(&bob, &base, "db_start_export", json!({
+        "req": {
+            "connId": alice_conn,
+            "database": "main",
+            "schema": "main",
+            "selectedTables": ["secrets"],
+            "format": "csv"
+        }
+    })).await;
+    assert_eq!(st_bob_exp, 400, "bob must not export alice's nested req.connId: {bob_exp_body}");
+    assert_eq!(bob_exp_body["kind"], "NotFound");
+
+    // 2. Alice exports successfully -> receives 128-bit CSPRNG downloadToken.
+    let (st_ok, exp) = invoke(&alice, &base, "db_start_export", json!({
+        "req": {
+            "connId": alice_conn,
+            "database": "main",
+            "schema": "main",
+            "selectedTables": ["secrets"],
+            "format": "csv",
+            "path": "/etc/passwd"
+        },
+        "operationId": "op-alice-private-1"
+    })).await;
+    assert_eq!(st_ok, 200, "{exp}");
+    let dl_url = exp["downloadUrl"].as_str().unwrap();
+
+    // 3. Unauthenticated GET /api/db/export-download/:token MUST return 401.
+    let anon = reqwest::Client::new();
+    let anon_res = anon.get(format!("{base}{dl_url}")).send().await.unwrap();
+    assert_eq!(anon_res.status().as_u16(), 401);
+
+    // 4. Bob's GET /api/db/export-download/:token MUST return 403 WITHOUT burning Alice's token!
+    let bob_dl = bob.get(format!("{base}{dl_url}")).send().await.unwrap();
+    assert_eq!(bob_dl.status().as_u16(), 403);
+
+    // 5. Alice can still download her own file -> 200 OK; second download -> 404 (cleaned up).
+    let alice_dl = alice.get(format!("{base}{dl_url}")).send().await.unwrap();
+    assert_eq!(alice_dl.status().as_u16(), 200);
+    assert!(alice_dl.text().await.unwrap().contains("alice-only"));
+
+    let alice_dl2 = alice.get(format!("{base}{dl_url}")).send().await.unwrap();
+    assert_eq!(alice_dl2.status().as_u16(), 404);
+
+    // 6. Cross-user `db_task_cancel` on Alice's operationId MUST be rejected with 403.
+    let (st_bob_cancel, cancel_body) = invoke(&bob, &base, "db_task_cancel", json!({
+        "operationId": "op-alice-private-1"
+    })).await;
+    assert_eq!(st_bob_cancel, 403, "bob must get 403 cancelling alice's operationId: {cancel_body}");
+
+    // 7. Per-user `db_task_history_list` isolation: Bob sees NONE of Alice's history!
+    let (st_ah, alice_hist) = invoke(&alice, &base, "db_task_history_list", json!({})).await;
+    assert_eq!(st_ah, 200);
+    assert!(serde_json::to_string(&alice_hist).unwrap().contains("op-alice-private-1"));
+
+    let (st_bh, bob_hist) = invoke(&bob, &base, "db_task_history_list", json!({})).await;
+    assert_eq!(st_bh, 200);
+    assert!(!serde_json::to_string(&bob_hist).unwrap().contains("op-alice-private-1"));
+}
