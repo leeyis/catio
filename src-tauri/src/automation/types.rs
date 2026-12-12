@@ -92,7 +92,7 @@ pub struct Skill {
     /// Bound target when `scope == Target`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ref: Option<String>,
-    /// Template text with `{{host}}` / `{{db}}` placeholders.
+    /// Template text with `{{host}}` / `{{db}}` / `{{engine}}` placeholders.
     pub prompt_template: String,
     pub risk_policy: SkillRisk,
     pub source: SkillSource,
@@ -100,6 +100,72 @@ pub struct Skill {
     pub version: u32,
     pub enabled: bool,
     pub owner_id: String,
+    /// Short slash-command identifier (e.g. `linux-health`, `gpu-probe`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slug: String,
+    /// Brief human-readable description surfaced in slash autocomplete & panel.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Optional English display name for en-US UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_en: Option<String>,
+    /// Optional English description for en-US UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_en: Option<String>,
+    /// Operational category for filtering and grouping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<SkillCategory>,
+    /// Which connection kind this skill targets (`any`, `ssh`, `db`).
+    #[serde(default, skip_serializing_if = "SkillTargetKind::is_any")]
+    pub target_kind: SkillTargetKind,
+    /// Engine ids/families this skill applies to (empty = all for `target_kind`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engines: Vec<String>,
+    /// Searchable keywords & aliases (English + Chinese).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// When true, rendering appends instructions to output a summary in chat
+    /// AND save the complete Markdown report to the Catio Agent local workspace.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub save_report: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+impl Skill {
+    pub fn is_builtin(&self) -> bool {
+        matches!(self.source, SkillSource::Builtin { .. })
+    }
+}
+
+/// High-level skill category for discovery and grouping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillCategory {
+    Inspection,
+    Troubleshooting,
+    Performance,
+    Security,
+    ChangeReview,
+    Report,
+}
+
+/// Target connection kind that a skill primarily applies to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillTargetKind {
+    #[default]
+    Any,
+    Ssh,
+    Db,
+}
+
+impl SkillTargetKind {
+    pub fn is_any(&self) -> bool {
+        matches!(self, Self::Any)
+    }
 }
 
 /// Skill visibility scope.
@@ -121,11 +187,66 @@ pub enum SkillRisk {
 }
 
 /// Where a skill came from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+///
+/// Serializes with an explicit `type` tag (`{"type":"import"}`,
+/// `{"type":"url","url":"..."}`, `{"type":"builtin","catalogVersion":1}`) to
+/// match the frontend TypeScript union, while still accepting legacy untagged
+/// `skills.json` entries (`"import"` / `{"url":{"url":"..."}}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub enum SkillSource {
     Import,
-    Url { url: String },
+    Url {
+        url: String,
+    },
+    Builtin {
+        #[serde(rename = "catalogVersion")]
+        catalog_version: u32,
+    },
+}
+
+impl<'de> Deserialize<'de> for SkillSource {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase")]
+        enum Tagged {
+            Import,
+            Url {
+                url: String,
+            },
+            Builtin {
+                #[serde(rename = "catalogVersion", default = "default_catalog_version")]
+                catalog_version: u32,
+            },
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum Legacy {
+            Import,
+            Url { url: String },
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Tagged(Tagged),
+            Legacy(Legacy),
+        }
+        fn default_catalog_version() -> u32 {
+            1
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Tagged(Tagged::Import) | Wire::Legacy(Legacy::Import) => Ok(Self::Import),
+            Wire::Tagged(Tagged::Url { url }) | Wire::Legacy(Legacy::Url { url }) => {
+                Ok(Self::Url { url })
+            }
+            Wire::Tagged(Tagged::Builtin { catalog_version }) => {
+                Ok(Self::Builtin { catalog_version })
+            }
+        }
+    }
 }
 
 /// An external MCP server the Agent can call tools on.

@@ -215,6 +215,7 @@ pub fn run() {
             automation::commands::automation_install_skill,
             automation::commands::automation_delete_skill,
             automation::commands::automation_render_skill,
+            automation::commands::automation_duplicate_skill,
             automation::web_search::automation_search_config,
             automation::commands::automation_rollback_skill,
             automation::commands::automation_set_skill_enabled,
@@ -336,7 +337,9 @@ pub fn run() {
                     .app_data_dir()
                     .unwrap_or_else(|_| std::env::temp_dir())
                     .join("automation");
-                let store = std::sync::Arc::new(automation::AutomationStore::open(&auto_dir));
+                let store = std::sync::Arc::new(
+                    automation::AutomationStore::open(&auto_dir).with_builtins(),
+                );
                 let history = std::sync::Arc::new(automation::PromptHistoryStore::open(&auto_dir));
                 let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
                 let client =

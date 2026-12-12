@@ -142,6 +142,15 @@ fn skill_round_trips() {
         version: 3,
         enabled: true,
         owner_id: "owner-a".into(),
+        slug: String::new(),
+        description: String::new(),
+        name_en: None,
+        description_en: None,
+        category: None,
+        target_kind: Default::default(),
+        engines: Vec::new(),
+        tags: Vec::new(),
+        save_report: false,
     };
     let back: Skill = serde_json::from_value(serde_json::to_value(&skill).unwrap()).unwrap();
     assert_eq!(back, skill);

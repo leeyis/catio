@@ -5,6 +5,7 @@
 //! owner-scoping happens inside the store; transport layers only ever inject
 //! `owner_id` and never trust a client-supplied one.
 
+pub mod builtin_skills;
 pub mod commands;
 pub mod composite;
 pub mod dispatcher;
@@ -28,10 +29,12 @@ pub use repo::AutomationStore;
 pub use scheduler::{cron_matches, should_fire, Scheduler, TaskDispatcher};
 pub use skill::{
     install_skill, new_skill_from_import, parse_skill_json, parse_skill_markdown, parse_skill_pack,
-    render_template, SkillImport,
+    render_skill_prompt, render_skill_prompt_with_options, render_template, sanitize_slug,
+    try_sanitize_slug, SkillImport,
 };
 pub use task_router::TaskRouter;
 pub use types::{
     AutomationError, McpAuth, McpConnection, McpStatus, McpTransport, ScheduledTask, Skill,
-    SkillRisk, SkillScope, SkillSource, TaskKind, TaskPolicy, TaskTrigger,
+    SkillCategory, SkillRisk, SkillScope, SkillSource, SkillTargetKind, TaskKind, TaskPolicy,
+    TaskTrigger,
 };

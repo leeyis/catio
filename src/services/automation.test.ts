@@ -97,4 +97,68 @@ describe('services/automation', () => {
     await automationDeletePromptHistory('h1')
     expect(invokeMock).toHaveBeenLastCalledWith('automation_delete_prompt_history', { id: 'h1' })
   })
+
+  it('renderSkill forwards optional targetName and engine metadata', async () => {
+    invokeMock.mockResolvedValue('rendered prompt')
+    const { automationRenderSkill } = await import('./automation')
+    const out = await automationRenderSkill('d-dm', 'builtin-dameng-health@v1', {
+      targetName: 'dm-core-prod',
+      engine: 'dameng',
+    })
+    expect(out).toBe('rendered prompt')
+    expect(invokeMock).toHaveBeenCalledWith('automation_render_skill', {
+      target: 'd-dm',
+      reference: 'builtin-dameng-health@v1',
+      targetName: 'dm-core-prod',
+      engine: 'dameng',
+    })
+  })
+
+  it('duplicateSkill forwards id to backend', async () => {
+    invokeMock.mockResolvedValue({ id: 'skill-copy', name: 'copy' })
+    const { automationDuplicateSkill } = await import('./automation')
+    await automationDuplicateSkill('builtin-gpu-probe')
+    expect(invokeMock).toHaveBeenCalledWith('automation_duplicate_skill', { id: 'builtin-gpu-probe' })
+  })
+
+  it('provides full in-memory skill fallbacks off-Tauri without invoking Tauri IPC', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+    const {
+      automationListSkills,
+      automationRenderSkill,
+      automationDuplicateSkill,
+      automationSetSkillEnabled,
+      automationDeleteSkill,
+      automationRollbackSkill,
+    } = await import('./automation')
+
+    const initial = await automationListSkills()
+    expect(initial.some(s => s.id === 'builtin-gpu-probe')).toBe(true)
+
+    const rendered = await automationRenderSkill('h1', 'builtin-gpu-probe@v1', {
+      targetName: 'ai-node-01',
+      engine: 'ssh',
+    })
+    expect(rendered).toContain('ai-node-01')
+    expect(rendered).not.toContain('{{target}}')
+
+    // Built-in delete and rollback are rejected even in mock mode
+    await expect(automationDeleteSkill('builtin-gpu-probe')).rejects.toThrow(/built-in/i)
+    await expect(automationRollbackSkill('builtin-gpu-probe', 1)).rejects.toThrow(/built-in/i)
+
+    // Toggle built-in enabled/disabled persists in mock state
+    await automationSetSkillEnabled('builtin-gpu-probe', false)
+    const afterDisable = await automationListSkills()
+    expect(afterDisable.find(s => s.id === 'builtin-gpu-probe')?.enabled).toBe(false)
+    await automationSetSkillEnabled('builtin-gpu-probe', true)
+
+    // Duplicate creates editable custom skill and can be deleted cleanly
+    const copy = await automationDuplicateSkill('builtin-gpu-probe')
+    expect(copy.source).toEqual({ type: 'import' })
+    expect(copy.slug).toBe('gpu-probe-custom')
+    await automationDeleteSkill(copy.id)
+    expect((await automationListSkills()).some(s => s.id === copy.id)).toBe(false)
+
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
 })

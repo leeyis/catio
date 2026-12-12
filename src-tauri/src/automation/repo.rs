@@ -5,18 +5,21 @@
 use super::types::{AutomationError, McpConnection, ScheduledTask, Skill};
 use crate::agent::ApiCredential;
 use parking_lot::RwLock;
+use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const TASKS_FILE: &str = "tasks.json";
 const SKILLS_FILE: &str = "skills.json";
 const MCPS_FILE: &str = "mcps.json";
+const BUILTIN_PREFS_FILE: &str = "builtin_prefs.json";
 
 /// In-memory store. Reads are synchronous and cheap; the whole store is guarded
 /// by one write lock, consistent with the small scale of this data.
 pub struct AutomationStore {
     dir: PathBuf,
+    include_builtins: bool,
     pub runs: super::runs::TaskRuns,
     inner: RwLock<StoreInner>,
 }
@@ -26,6 +29,8 @@ struct StoreInner {
     tasks: Vec<ScheduledTask>,
     skills: Vec<Skill>,
     mcps: Vec<McpConnection>,
+    /// Per-owner disabled built-in skill IDs, persisted to `builtin_prefs.json`.
+    disabled_builtins: HashMap<String, HashSet<String>>,
     /// MCP credentials, session-only (never serialized). Keyed by mcp id.
     mcp_creds: HashMap<String, ApiCredential>,
 }
@@ -37,22 +42,33 @@ struct DiskShape {
     tasks: Vec<ScheduledTask>,
     skills: Vec<Skill>,
     mcps: Vec<McpConnection>,
+    disabled_builtins: HashMap<String, HashSet<String>>,
 }
 
 impl AutomationStore {
     /// Opens (or creates on first write) a store rooted at `dir`.
+    /// Pure user-only storage by default; call `.with_builtins()` to expose
+    /// the bundled built-in skill catalog alongside user skills.
     pub fn open(dir: &Path) -> Self {
         let disk = load_shape(dir);
         Self {
             dir: dir.to_path_buf(),
+            include_builtins: false,
             runs: super::runs::TaskRuns::open(dir),
             inner: RwLock::new(StoreInner {
                 tasks: disk.tasks,
                 skills: disk.skills,
                 mcps: disk.mcps,
+                disabled_builtins: disk.disabled_builtins,
                 mcp_creds: HashMap::new(),
             }),
         }
+    }
+
+    /// Enables the bundled built-in operational and database skill catalog.
+    pub fn with_builtins(mut self) -> Self {
+        self.include_builtins = true;
+        self
     }
 
     // ---- tasks ----
@@ -129,23 +145,88 @@ impl AutomationStore {
 
     pub fn list_skills(&self, owner: &str) -> Vec<Skill> {
         let guard = self.inner.read();
-        let mut seen = std::collections::HashSet::new();
-        guard.skills.iter().rev().filter(|skill| skill.owner_id == owner && seen.insert(&skill.id)).cloned().collect()
+        let mut seen = HashSet::new();
+        let mut out: Vec<Skill> = guard
+            .skills
+            .iter()
+            .rev()
+            .filter(|skill| {
+                skill.owner_id == owner
+                    && !(self.include_builtins && is_reserved_builtin_skill(skill))
+                    && seen.insert(skill.id.clone())
+            })
+            .cloned()
+            .collect();
+        if self.include_builtins {
+            let disabled = guard.disabled_builtins.get(owner);
+            for mut skill in super::builtin_skills::catalog(owner) {
+                if seen.insert(skill.id.clone()) {
+                    if disabled.is_some_and(|set| set.contains(&skill.id)) {
+                        skill.enabled = false;
+                    }
+                    out.push(skill);
+                }
+            }
+        }
+        out
     }
 
     pub fn selected_skill(&self, owner: &str, target: &str, reference: &str) -> Option<Skill> {
         let guard = self.inner.read();
-        let (id, version) = reference.rsplit_once("@v").and_then(|(id, version)| Some((id, Some(version.parse::<u32>().ok()?)))).unwrap_or((reference, None));
-        let applies = |skill: &Skill| skill.scope == super::SkillScope::Global || (!target.is_empty() && skill.target_ref.as_deref() == Some(target));
-        let latest = guard.skills.iter().rev().find(|skill| skill.owner_id == owner && skill.id == id)?;
-        if !latest.enabled || !applies(latest) { return None; }
-        if let Some(version) = version {
-            return guard.skills.iter().find(|skill| skill.id == id && skill.owner_id == owner && skill.version == version && applies(skill)).cloned();
+        let (id, version) = reference
+            .rsplit_once("@v")
+            .and_then(|(id, version)| Some((id, Some(version.parse::<u32>().ok()?))))
+            .unwrap_or((reference, None));
+        let applies = |skill: &Skill| {
+            skill.scope == super::SkillScope::Global
+                || (!target.is_empty() && skill.target_ref.as_deref() == Some(target))
+        };
+        if self.include_builtins && super::builtin_skills::is_builtin_id(id) {
+            let builtin = super::builtin_skills::find_by_id(id, owner)?;
+            let is_disabled = guard
+                .disabled_builtins
+                .get(owner)
+                .is_some_and(|set| set.contains(&builtin.id));
+            if is_disabled || !applies(&builtin) {
+                return None;
+            }
+            if let Some(version) = version {
+                if version == 0 || version > builtin.version {
+                    return None;
+                }
+            }
+            return Some(builtin);
         }
-        Some(latest.clone())
+        if let Some(latest) = guard.skills.iter().rev().find(|skill| {
+            skill.owner_id == owner
+                && skill.id == id
+                && !(self.include_builtins && is_reserved_builtin_skill(skill))
+        }) {
+            if !latest.enabled || !applies(latest) {
+                return None;
+            }
+            if let Some(version) = version {
+                return guard
+                    .skills
+                    .iter()
+                    .find(|skill| {
+                        skill.id == id
+                            && skill.owner_id == owner
+                            && skill.version == version
+                            && !(self.include_builtins && is_reserved_builtin_skill(skill))
+                            && applies(skill)
+                    })
+                    .cloned();
+            }
+            return Some(latest.clone());
+        }
+        None
     }
 
     pub fn rollback_skill(&self, owner: &str, id: &str, expected: u32) -> Result<(), AutomationError> {
+        if is_reserved_builtin_id(id) {
+            return Err(AutomationError::Invalid("built-in skills cannot be rolled back".into()));
+        }
         let mut guard = self.inner.write();
         let mut chain = guard.skills.iter().rev().filter(|skill| skill.id == id && skill.owner_id == owner);
         let current = chain.next().filter(|skill| skill.version == expected).ok_or_else(|| AutomationError::Invalid("skill changed; refresh first".into()))?;
@@ -157,6 +238,11 @@ impl AutomationStore {
     }
 
     pub fn upsert_skill(&self, skill: &Skill) -> Result<(), AutomationError> {
+        if is_reserved_builtin_skill(skill) {
+            return Err(AutomationError::Invalid(
+                "built-in skills are read-only; duplicate to customize".into(),
+            ));
+        }
         if skill.name.trim().is_empty() {
             return Err(AutomationError::Invalid("skill name is required".into()));
         }
@@ -183,6 +269,11 @@ impl AutomationStore {
     }
 
     pub fn delete_skill(&self, owner: &str, id: &str) -> Result<(), AutomationError> {
+        if is_reserved_builtin_id(id) {
+            return Err(AutomationError::Invalid(
+                "built-in skills cannot be deleted; disable them instead".into(),
+            ));
+        }
         let mut g = self.inner.write();
         let before = g.skills.len();
         g.skills.retain(|skill| skill.id != id || skill.owner_id != owner);
@@ -197,13 +288,121 @@ impl AutomationStore {
         enabled: bool,
     ) -> Result<(), AutomationError> {
         let mut g = self.inner.write();
-        let skill = g
-            .skills
-            .iter_mut().rev()
-            .find(|s| s.id == id && s.owner_id == owner)
+        if self.include_builtins && super::builtin_skills::is_builtin_id(id) {
+            let prev = g.disabled_builtins.get(owner).cloned();
+            if enabled {
+                if let Some(set) = g.disabled_builtins.get_mut(owner) {
+                    set.remove(id);
+                    if set.is_empty() {
+                        g.disabled_builtins.remove(owner);
+                    }
+                }
+            } else {
+                g.disabled_builtins
+                    .entry(owner.to_string())
+                    .or_default()
+                    .insert(id.to_string());
+            }
+            if let Err(err) = self.save_locked(&g) {
+                match prev {
+                    Some(old) => {
+                        g.disabled_builtins.insert(owner.to_string(), old);
+                    }
+                    None => {
+                        g.disabled_builtins.remove(owner);
+                    }
+                }
+                return Err(err);
+            }
+            return Ok(());
+        }
+        let prev_enabled = if let Some(skill) = g.skills.iter_mut().rev().find(|s| {
+            s.id == id
+                && s.owner_id == owner
+                && !(self.include_builtins && is_reserved_builtin_skill(s))
+        }) {
+            let old = skill.enabled;
+            skill.enabled = enabled;
+            old
+        } else {
+            return Err(AutomationError::NotFound(id.into()));
+        };
+        if let Err(err) = self.save_locked(&g) {
+            if let Some(skill) = g
+                .skills
+                .iter_mut()
+                .rev()
+                .find(|s| s.id == id && s.owner_id == owner)
+            {
+                skill.enabled = prev_enabled;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Clones a built-in or user skill into a fresh editable custom skill owned
+    /// by `owner`, preserving prompt template, risk policy, and metadata.
+    pub fn duplicate_skill(&self, owner: &str, id: &str) -> Result<Skill, AutomationError> {
+        let (source, existing_slugs) = {
+            let g = self.inner.read();
+            let source = if self.include_builtins && super::builtin_skills::is_builtin_id(id) {
+                super::builtin_skills::find_by_id(id, owner)
+            } else {
+                g.skills
+                    .iter()
+                    .rev()
+                    .find(|s| {
+                        s.id == id
+                            && s.owner_id == owner
+                            && !(self.include_builtins && is_reserved_builtin_skill(s))
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        self.include_builtins
+                            .then(|| super::builtin_skills::find_by_id(id, owner))
+                            .flatten()
+                    })
+            }
             .ok_or_else(|| AutomationError::NotFound(id.into()))?;
-        skill.enabled = enabled;
-        self.save_locked(&g)
+
+            let mut slugs: HashSet<String> = g
+                .skills
+                .iter()
+                .filter(|s| s.owner_id == owner && !s.slug.is_empty())
+                .map(|s| s.slug.clone())
+                .collect();
+            if self.include_builtins {
+                for b in super::builtin_skills::catalog(owner) {
+                    slugs.insert(b.slug);
+                }
+            }
+            (source, slugs)
+        };
+        let mut copy = source;
+        copy.id = format!("skill-{}", rand::rng().random::<u64>());
+        let base_name = copy.name.strip_suffix("（副本）").unwrap_or(&copy.name);
+        copy.name = format!("{base_name}（副本）");
+        if let Some(en) = copy.name_en.take() {
+            let base_en = en.strip_suffix(" (Copy)").unwrap_or(&en);
+            copy.name_en = Some(format!("{base_en} (Copy)"));
+        }
+        if !copy.slug.is_empty() {
+            let base_slug = strip_custom_slug_suffix(&copy.slug);
+            let mut candidate = format!("{base_slug}-custom");
+            let mut suffix = 2u32;
+            while existing_slugs.contains(&candidate) {
+                candidate = format!("{base_slug}-custom-{suffix}");
+                suffix += 1;
+            }
+            copy.slug = candidate;
+        }
+        copy.source = super::types::SkillSource::Import;
+        copy.version = 1;
+        copy.enabled = true;
+        copy.owner_id = owner.to_string();
+        self.upsert_skill(&copy)?;
+        Ok(copy)
     }
 
     // ---- MCP connections ----
@@ -308,12 +507,40 @@ impl AutomationStore {
             tasks: g.tasks.clone(),
             skills: g.skills.clone(),
             mcps: g.mcps.clone(),
+            disabled_builtins: g.disabled_builtins.clone(),
         };
         write_json(&self.dir, &self.dir.join(TASKS_FILE), &shape.tasks).map_err(to_storage)?;
         write_json(&self.dir, &self.dir.join(SKILLS_FILE), &shape.skills).map_err(to_storage)?;
         write_json(&self.dir, &self.dir.join(MCPS_FILE), &shape.mcps).map_err(to_storage)?;
+        if self.include_builtins || !shape.disabled_builtins.is_empty() {
+            write_json_value(
+                &self.dir,
+                &self.dir.join(BUILTIN_PREFS_FILE),
+                &shape.disabled_builtins,
+            )
+            .map_err(to_storage)?;
+        }
         Ok(())
     }
+}
+
+fn is_reserved_builtin_id(id: &str) -> bool {
+    id.starts_with("builtin-") || super::builtin_skills::is_builtin_id(id)
+}
+
+fn is_reserved_builtin_skill(skill: &Skill) -> bool {
+    skill.is_builtin() || is_reserved_builtin_id(&skill.id)
+}
+
+/// Strip a trailing `-custom` or `-custom-<digits>` suffix so repeated
+/// duplication produces `<base>-custom`, `<base>-custom-2`, etc.
+fn strip_custom_slug_suffix(slug: &str) -> &str {
+    if let Some((prefix, tail)) = slug.rsplit_once("-custom-") {
+        if !prefix.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    slug.strip_suffix("-custom").filter(|p| !p.is_empty()).unwrap_or(slug)
 }
 
 fn to_storage(e: std::io::Error) -> AutomationError {
@@ -325,6 +552,7 @@ fn load_shape(dir: &Path) -> DiskShape {
         tasks: read_json(&dir.join(TASKS_FILE)),
         skills: read_json(&dir.join(SKILLS_FILE)),
         mcps: read_json(&dir.join(MCPS_FILE)),
+        disabled_builtins: read_json_value(&dir.join(BUILTIN_PREFS_FILE)),
     }
 }
 
@@ -335,9 +563,20 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
         .unwrap_or_default()
 }
 
+fn read_json_value<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> T {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 fn write_json<T: Serialize>(dir: &Path, path: &Path, entries: &[T]) -> std::io::Result<()> {
+    write_json_value(dir, path, &entries)
+}
+
+fn write_json_value<T: Serialize>(dir: &Path, path: &Path, value: &T) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let json = serde_json::to_string_pretty(entries)
+    let json = serde_json::to_string_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(path, json)
 }

@@ -13,6 +13,16 @@ import { getSchema, tableStructure } from '../../services/db'
 import { buildTableContext } from '../dbviews/tableContext'
 import { classifyAiSqlExecution } from '../../services/aiSqlExecutionPolicy'
 import type { Connection } from '../../services/types'
+import type { Skill } from '../../services/automation'
+import {
+  buildSkillBatch,
+  filterSlashSkills,
+  parseLeadingSlash,
+  recordRecentSkillId,
+  skillDisplayDescription,
+  skillDisplayName,
+  useRecentSkillIds,
+} from '../../services/skillCatalog'
 import type { Conversation } from '../../state/conversations'
 import { PanelShell } from './PanelShell'
 import { AgentToolCard } from './AgentToolCard'
@@ -51,7 +61,7 @@ export interface AIPanelProps {
   conversation?: Conversation
   /** True while a send is streaming for the active conversation. */
   busy?: boolean
-  skills?: ReadonlyArray<{ id: string; name: string; version: number }>
+  skills?: ReadonlyArray<Skill>
   queued?: ReadonlyArray<{ id: string; preview: string }>
   onEditQueue?: () => void
   onSaveQueued?: (id: string, preview: string) => void
@@ -503,9 +513,12 @@ interface MentionTable {
 
 export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', conn, connId, engine, attachment, onClearAttachment, onInsert, canInsert, onOpenSettings, onOpenWorkspaceSettings, conversation, busy = false, skills = [], queued = [], onEditQueue, onSaveQueued, onSample, queuePaused, onRemoveQueued, onResumeQueue, history = [], onSend, onAbort, onNewConversation, onRestoreConversation, onDeleteConversation, fileActivity = [], toolCalls }: AIPanelProps) {
   const workspace = useAgentWorkspace()
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const lang = i18n.language || 'zh'
   const { config: cfg, update: updateAgentConfig } = useAgentConfig()
   const isSql = mode !== 'shell'
+  const activeEngineId = conn?.engineId
+  const activeEngine = engine ?? conn?.engine
   // Strictly follows the active workbench tab — no mock fallback. When there is
   // no active host/db tab, the panel shows a connect-first empty state instead.
   const hasTarget = !!conn
@@ -520,15 +533,72 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
   const [editingFollowup, setEditingFollowup] = useState<{ id: string; text: string } | null>(null)
   useEffect(() => setEditingFollowup(null), [contextKey, conversation?.id])
   const [skillRef, setSkillRef] = useState('')
-  useEffect(() => setSkillRef(''), [contextKey, conversation?.id])
+  const [slashFilter, setSlashFilter] = useState<string | null>(null)
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0)
+  const recentSkillIds = useRecentSkillIds()
+  const [skillBatchPage, setSkillBatchPage] = useState(0)
+  useEffect(() => {
+    setSkillRef('')
+    setSlashFilter(null)
+    setSlashActiveIdx(0)
+    setSkillBatchPage(0)
+  }, [contextKey, conversation?.id])
+  const selectedSkill = useMemo(
+    () => (skillRef ? skills.find(s => `${s.id}@v${s.version}` === skillRef && s.enabled !== false) ?? null : null),
+    [skills, skillRef],
+  )
+  useEffect(() => {
+    if (skillRef && !selectedSkill) setSkillRef('')
+  }, [skillRef, selectedSkill])
+  const slashMatches = useMemo(
+    () => (slashFilter === null ? null : filterSlashSkills(skills, slashFilter, mode, activeEngineId, activeEngine)),
+    [slashFilter, skills, mode, activeEngineId, activeEngine],
+  )
+  const recentBatch = useMemo(
+    () => buildSkillBatch(skills, recentSkillIds, mode, activeEngineId, activeEngine, skillBatchPage, 4),
+    [skills, recentSkillIds, mode, activeEngineId, activeEngine, skillBatchPage],
+  )
   const [draft, setDraft] = useState('')
   const [histOpen, setHistOpen] = useState(false)
   const [executionMenuOpen, setExecutionMenuOpen] = useState(false)
   const [executionMenuPosition, setExecutionMenuPosition] = useState<{ left: number; top?: number; bottom?: number; maxHeight: number } | null>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const composerRef = useRef<HTMLDivElement>(null)
+  const slashListRef = useRef<HTMLDivElement>(null)
+  const composingRef = useRef(false)
+  const compositionEndAtRef = useRef(0)
   const executionTriggerRef = useRef<HTMLButtonElement>(null)
   const executionMenuRef = useRef<HTMLDivElement>(null)
+
+  const slashFlatLen = slashMatches?.flat.length ?? 0
+  const clampedSlashIdx = slashFlatLen > 0 ? Math.min(slashActiveIdx, slashFlatLen - 1) : 0
+  const activeSlashOptionId = slashMatches && slashFlatLen > 0
+    ? `ai-slash-opt-${slashMatches.flat[clampedSlashIdx].id}`
+    : undefined
+
+  useEffect(() => {
+    if (slashFlatLen === 0) {
+      if (slashActiveIdx !== 0) setSlashActiveIdx(0)
+    } else if (slashActiveIdx >= slashFlatLen) {
+      setSlashActiveIdx(slashFlatLen - 1)
+    }
+  }, [slashFlatLen, slashActiveIdx])
+
+  useEffect(() => {
+    if (!slashMatches || slashFlatLen === 0) return
+    const activeEl = slashListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')
+    activeEl?.scrollIntoView?.({ block: 'nearest' })
+  }, [slashMatches, slashFlatLen, clampedSlashIdx])
+
+  useEffect(() => {
+    if (slashFilter === null) return
+    const closeOutside = (event: MouseEvent) => {
+      if (!composerRef.current?.contains(event.target as Node)) setSlashFilter(null)
+    }
+    document.addEventListener('mousedown', closeOutside)
+    return () => document.removeEventListener('mousedown', closeOutside)
+  }, [slashFilter])
   // "@ 选表" state — only meaningful in SQL mode with a live connId.
   const [tableList, setTableList] = useState<MentionTable[]>([])
   const [tableMetadataWarning,setTableMetadataWarning]=useState<string|null>(null)
@@ -668,14 +738,63 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
     return tableList.filter(t => t.name.toLowerCase().includes(f) || t.schema.toLowerCase().includes(f))
   }, [mentionFilter, tableList])
 
-  // Detect an in-progress '@token' at the caret (end of draft) and open the picker.
+  // Detect leading '/token' (skills) or SQL '@token' (tables) and open the picker.
   function onDraftChange(value: string) {
     if (pendingPreparation.current) return
     setDraft(value)
     setSendError(null)
+    const slash = skills.length > 0
+      ? (composingRef.current && value.startsWith('/') ? value.slice(1).replace(/\s+/g, '') : parseLeadingSlash(value))
+      : null
+    if (slash !== null) {
+      setSlashFilter(slash)
+      setSlashActiveIdx(0)
+      setMentionFilter(null)
+      return
+    }
+    setSlashFilter(null)
     if (!isSql || !connId) { setMentionFilter(null); return }
     const m = /(^|\s)@(\S*)$/.exec(value)
     setMentionFilter(m ? m[2] : null)
+  }
+
+  function pickSlashSkill(skill: Skill) {
+    if (pendingPreparation.current) return
+    setSendError(null)
+    setSkillRef(`${skill.id}@v${skill.version}`)
+    setDraft('')
+    setSlashFilter(null)
+    setSlashActiveIdx(0)
+    taRef.current?.focus()
+  }
+
+  function runSkillDirectly(skill: Skill) {
+    if (!cfg.model || !onSend || !hasTarget || !visible || pendingPreparation.current) return
+    const label = skill.slug ? `/${skill.slug} ${skillDisplayName(skill, lang)}` : skillDisplayName(skill, lang)
+    const ref = `${skill.id}@v${skill.version}`
+    let userContent = label
+    const hasSelection = !!attachment
+    if (attachment) {
+      const source = attachment.kind === 'sql'
+        ? t('panels.sqlSelectionContext', { target: JSON.stringify(attachment.target) }) + '\n' : ''
+      userContent += `\n\n---\n${source}${attachment.text}`
+      if (isSql && new TextEncoder().encode(userContent).byteLength > 65_536) {
+        setSendError(t('panels.contextTooLarge'))
+        return
+      }
+    }
+    if (onSend(userContent, {
+      hasSelection,
+      ...(userContent !== label && onEditQueue ? { preview: label } : {}),
+      skillRef: ref,
+    }) === false) {
+      setSendError(t('panels.queueNotAccepted'))
+      return
+    }
+    recordRecentSkillId(skill.id)
+    if (attachment) onClearAttachment()
+    setHistOpen(false)
+    setSlashFilter(null)
   }
 
   // Pick a table from the dropdown: add a chip and strip the '@token' from the draft.
@@ -692,7 +811,11 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
   }
 
   async function send() {
-    const text = draft.trim()
+    const rawText = draft.trim()
+    const skillLabel = selectedSkill
+      ? (selectedSkill.slug ? `/${selectedSkill.slug} ${skillDisplayName(selectedSkill, lang)}` : skillDisplayName(selectedSkill, lang))
+      : ''
+    const text = rawText || skillLabel
     if (!text || !cfg.model || !onSend || !hasTarget || !visible || pendingPreparation.current) return
     const token = { timer: setTimeout(() => {
       if (pendingPreparation.current !== token) return
@@ -727,14 +850,17 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
         }
       }
       if (!isCurrent()) return
-      if (onSend(userContent, { hasSelection, ...(userContent !== text && onEditQueue ? { preview: text } : {}), ...(skillRef ? { skillRef } : {}) }) === false) { setSendError(t('panels.queueNotAccepted')); return }
+      const activeSkillRef = selectedSkill ? `${selectedSkill.id}@v${selectedSkill.version}` : ''
+      if (onSend(userContent, { hasSelection, ...(userContent !== text && onEditQueue ? { preview: text } : {}), ...(activeSkillRef ? { skillRef: activeSkillRef } : {}) }) === false) { setSendError(t('panels.queueNotAccepted')); return }
       // Only consume the snapshot after every explicitly requested table is available.
       // Failures keep the entire draft/context intact and never reach the model.
+      if (selectedSkill) recordRecentSkillId(selectedSkill.id)
       if (attachment) onClearAttachment()
       setSelectedTables([])
       setHistOpen(false)
       setDraft('')
       setSkillRef('')
+      setSlashFilter(null)
     } catch {
       if (isCurrent()) setSendError(t('panels.contextLoadFailed'))
     } finally {
@@ -743,7 +869,37 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
   }
 
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+    const isIme = composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229
+      || (e.key === 'Enter' && Date.now() - compositionEndAtRef.current < 40)
+    if (slashMatches && !isIme) {
+      const flat = slashMatches.flat
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setSlashFilter(null)
+        return
+      }
+      if (flat.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault()
+          setSlashActiveIdx(prev => (Math.min(prev, flat.length - 1) + 1) % flat.length)
+          return
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault()
+          setSlashActiveIdx(prev => (Math.min(prev, flat.length - 1) - 1 + flat.length) % flat.length)
+          return
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          const picked = flat[Math.min(slashActiveIdx, flat.length - 1)]
+          if (picked) {
+            e.preventDefault()
+            pickSlashSkill(picked)
+            return
+          }
+        }
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !isIme) {
       e.preventDefault()
       if (!e.repeat) void send()
     }
@@ -831,6 +987,63 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
         </div>
       ) : (
         <div ref={scrollRef} className="grow" style={{ overflowY: 'auto', padding: '14px 12px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {msgs.length === 0 && recentBatch.items.length > 0 && (
+            <div className="col gap8">
+              <div className="row" style={{ justifyContent: 'space-between', padding: '0 2px' }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>
+                  {recentBatch.page === 0 ? t('panels.recentSkills') : t('panels.moreSkills')}
+                </span>
+                {recentBatch.totalPages > 1 && (
+                  <button
+                    type="button"
+                    className="row gap4"
+                    onClick={() => setSkillBatchPage((recentBatch.page + 1) % recentBatch.totalPages)}
+                    style={{ padding: '3px 7px', borderRadius: 6, fontSize: 11.5, fontWeight: 500, color: 'var(--text-tertiary)', cursor: 'pointer' }}
+                    onMouseEnter={e => { e.currentTarget.style.background = 'var(--surface-sunken)'; e.currentTarget.style.color = 'var(--accent-primary)' }}
+                    onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = 'var(--text-tertiary)' }}
+                  >
+                    <Icon name="refresh-cw" size={12} />
+                    <span>{t('panels.swapSkillBatch')}</span>
+                  </button>
+                )}
+              </div>
+              <div className="col gap6">
+                {recentBatch.items.map(skill => (
+                  <button
+                    key={skill.id}
+                    type="button"
+                    data-testid="recent-skill-card"
+                    disabled={preparing || !onSend}
+                    onClick={() => runSkillDirectly(skill)}
+                    className="row gap10"
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      padding: '9px 10px',
+                      borderRadius: 10,
+                      background: 'var(--surface-subtle)',
+                      border: '1px solid var(--border-hairline)',
+                      cursor: 'pointer',
+                    }}
+                    onMouseEnter={e => { e.currentTarget.style.borderColor = 'var(--accent-border)'; e.currentTarget.style.background = 'var(--accent-soft-alt)' }}
+                    onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--border-hairline)'; e.currentTarget.style.background = 'var(--surface-subtle)' }}
+                  >
+                    <div className="icon-badge" style={{ width: 26, height: 26, borderRadius: 7, background: 'var(--accent-soft)', color: 'var(--accent-primary)' }}>
+                      <Icon name="zap" size={13} />
+                    </div>
+                    <div className="col grow" style={{ minWidth: 0, gap: 1 }}>
+                      <div className="row gap6" style={{ minWidth: 0 }}>
+                        <span className="ell" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>{skillDisplayName(skill, lang)}</span>
+                        <span className="grow" />
+                        {skill.slug && <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-faint)', flex: 'none' }}>/{skill.slug}</span>}
+                      </div>
+                      <span className="ell" style={{ fontSize: 11, color: 'var(--text-faint)' }}>{skillDisplayDescription(skill, lang)}</span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {(() => {
             let ai = 0
             return msgs.map((m, i) => {
@@ -857,11 +1070,7 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
         </div>
       )}
       {/* composer */}
-      <div style={{ padding: 10, borderTop: '1px solid var(--border-hairline)', position: 'relative' }}>
-        {skills.length > 0 && <select aria-label={t('panels.messageSkill')} disabled={preparing} value={skillRef} onChange={event => setSkillRef(event.target.value)} style={{ maxWidth: '100%', color: 'var(--text-secondary)', background: 'var(--surface-card)' }}>
-          <option value="">{t('panels.messageSkill')}</option>
-          {skills.map(skill => <option key={skill.id} value={`${skill.id}@v${skill.version}`}>{skill.name} · v{skill.version}</option>)}
-        </select>}
+      <div ref={composerRef} style={{ padding: 10, borderTop: '1px solid var(--border-hairline)', position: 'relative' }}>
         {queued.length > 0 && <div style={{ maxHeight: 115, overflowY: 'auto', fontSize: 12, paddingBottom: 5 }}>
           <div role="status">{t(queuePaused ? 'panels.queuePaused' : 'panels.queueCount', { count: queued.length })}
             {queuePaused && !busy && !editingFollowup && <button className="btn sm" onClick={onResumeQueue}>{t('panels.queueResume')}</button>}</div>
@@ -873,14 +1082,82 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
             <IconBtn name="pencil" size={12} variant="bare" title={t('panels.queueEdit')} onClick={() => { onEditQueue?.(); setEditingFollowup({ id: item.id, text: item.preview }) }} />
             <IconBtn name="x" size={12} variant="bare" title={t('panels.queueRemove')} onClick={() => onRemoveQueued?.(item.id)} /></div>)}
         </div>}
-        {sendError && <div role="alert" style={{ fontSize: 12, color: 'var(--signal-red)', padding: '4px 2px 8px' }}>{sendError}</div>}
+        {sendError && <div role="alert" style={{ fontSize: 12, color: 'var(--danger-fg)', padding: '4px 2px 8px' }}>{sendError}</div>}
         {preparing && <div role="status" style={{ fontSize: 12, color: 'var(--text-tertiary)', padding: '4px 2px 8px' }}>{t('panels.contextPreparing')}</div>}
+        {/* / 技能斜杠下拉 — anchored above the composer. */}
+        {slashMatches && (
+          <div ref={slashListRef} id="ai-slash-skills-listbox" role="listbox" aria-label={t('panels.slashSkillsLabel')} className="pop-in" style={{ position: 'absolute', left: 10, right: 10, bottom: '100%', marginBottom: 6, zIndex: 50, background: 'var(--surface-elevated)', border: '1px solid var(--border-hairline-alt)', borderRadius: 10, boxShadow: 'var(--shadow-dropdown)', maxHeight: 256, overflowY: 'auto', padding: 5 }}>
+            {slashMatches.flat.length === 0 ? (
+              <div style={{ padding: '10px 8px', fontSize: 12, color: 'var(--text-faint)' }}>{t('panels.slashNoMatch')}</div>
+            ) : (
+              <>
+                {slashMatches.recommended.length > 0 && (
+                  <>
+                    <div style={{ padding: '4px 8px 3px', fontSize: 10.5, fontWeight: 600, color: 'var(--text-faint)' }}>{t('panels.slashRecommended')}</div>
+                    {slashMatches.recommended.map((item, idx) => {
+                      const active = idx === clampedSlashIdx
+                      return (
+                        <button
+                          key={item.id}
+                          id={`ai-slash-opt-${item.id}`}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          className="col"
+                          style={{ width: '100%', textAlign: 'left', padding: '6px 8px', borderRadius: 7, background: active ? 'var(--surface-sunken)' : 'transparent', border: 'none', cursor: 'pointer', gap: 1 }}
+                          onMouseEnter={() => setSlashActiveIdx(idx)}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => pickSlashSkill(item)}
+                        >
+                          <div className="row gap6" style={{ minWidth: 0 }}>
+                            {item.slug && <span className="mono" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--accent-primary)', flex: 'none' }}>/{item.slug}</span>}
+                            <span className="ell" style={{ fontSize: 12.5, fontWeight: 550, color: 'var(--text-primary)' }}>{skillDisplayName(item, lang)}</span>
+                          </div>
+                          <span className="ell" style={{ fontSize: 11, color: 'var(--text-faint)' }}>{skillDisplayDescription(item, lang)}</span>
+                        </button>
+                      )
+                    })}
+                  </>
+                )}
+                {slashMatches.others.length > 0 && (
+                  <>
+                    <div style={{ padding: '6px 8px 3px', fontSize: 10.5, fontWeight: 600, color: 'var(--text-faint)' }}>{t('panels.slashOthers')}</div>
+                    {slashMatches.others.map((item, i) => {
+                      const idx = slashMatches.recommended.length + i
+                      const active = idx === clampedSlashIdx
+                      return (
+                        <button
+                          key={item.id}
+                          id={`ai-slash-opt-${item.id}`}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          className="col"
+                          style={{ width: '100%', textAlign: 'left', padding: '6px 8px', borderRadius: 7, background: active ? 'var(--surface-sunken)' : 'transparent', border: 'none', cursor: 'pointer', gap: 1 }}
+                          onMouseEnter={() => setSlashActiveIdx(idx)}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => pickSlashSkill(item)}
+                        >
+                          <div className="row gap6" style={{ minWidth: 0 }}>
+                            {item.slug && <span className="mono" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--accent-primary)', flex: 'none' }}>/{item.slug}</span>}
+                            <span className="ell" style={{ fontSize: 12.5, fontWeight: 550, color: 'var(--text-primary)' }}>{skillDisplayName(item, lang)}</span>
+                          </div>
+                          <span className="ell" style={{ fontSize: 11, color: 'var(--text-faint)' }}>{skillDisplayDescription(item, lang)}</span>
+                        </button>
+                      )
+                    })}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        )}
         {/* @ 选表下拉 — anchored above the composer (SQL mode only). */}
         {isSql && mentionFilter != null && tableMetadataWarning && <div role="status" style={{fontSize:11,color:'var(--signal-amber)'}}>{t('workbench.searchMetadataErrors',{count:tableMetadataWarning.split(', ').length})}: {tableMetadataWarning}</div>}
         {isSql && mentionFilter != null && (
           <div className="pop-in" style={{ position: 'absolute', left: 10, right: 10, bottom: '100%', marginBottom: 6, zIndex: 50, background: 'var(--surface-elevated)', border: '1px solid var(--border-hairline-alt)', borderRadius: 10, boxShadow: 'var(--shadow-dropdown)', maxHeight: 220, overflowY: 'auto', padding: 5 }}>
             {tableListLoading ? <div role="status" style={{ padding: '10px 8px', fontSize: 12 }}>{t('panels.contextPreparing')}</div>
-              : tableListFailed ? <div role="alert" style={{ padding: '10px 8px', fontSize: 12, color: 'var(--signal-red)' }}>
+              : tableListFailed ? <div role="alert" style={{ padding: '10px 8px', fontSize: 12, color: 'var(--danger-fg)' }}>
                 {t('panels.tableListFailed')} <button className="btn sm" onClick={() => setTableListRevision(n => n + 1)}>{t('workbench.metadataRetry')}</button>
               </div>
               : mentionMatches.length === 0
@@ -898,10 +1175,21 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
               ))}
           </div>
         )}
-        {/* selected-table chips — one-time DDL context for the next message. */}
-        {isSql && selectedTables.length > 0 && (
+        {/* selected skill & selected-table chips */}
+        {(selectedSkill || (isSql && selectedTables.length > 0)) && (
           <div className="row" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-            {selectedTables.map((s, i) => (
+            {selectedSkill && (
+              <span data-testid="selected-skill-chip" className="row gap5 chip" style={{ background: 'var(--accent-soft-alt)', color: 'var(--accent-primary)', fontWeight: 600, paddingRight: 4, maxWidth: '100%' }}>
+                <Icon name="zap" size={11} />
+                {selectedSkill.slug && <span className="mono">/{selectedSkill.slug}</span>}
+                <span className="ell" style={{ maxWidth: 165 }}>{skillDisplayName(selectedSkill, lang)}</span>
+                <button type="button" className="icon-btn bare" style={{ width: 16, height: 16 }} title={t('panels.removeSkill')} disabled={preparing}
+                  onClick={() => setSkillRef('')}>
+                  <Icon name="x" size={11} />
+                </button>
+              </span>
+            )}
+            {isSql && selectedTables.map((s, i) => (
               <span key={`${s.schema}.${s.table}.${i}`} className="row gap5 chip" style={{ background: 'var(--accent-soft-alt)', color: 'var(--accent-primary)', fontWeight: 600, paddingRight: 4 }}>
                 <Icon name={s.kind === 'view' ? 'eye' : 'database'} size={11} />
                 {s.table}
@@ -926,9 +1214,32 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
           </div>
         )}
         <div className="col" style={{ background: 'var(--surface-sunken)', border: `1px solid ${attachment ? 'var(--accent-border)' : 'var(--border-hairline)'}`, borderRadius: 12, padding: 8 }}>
-          <textarea ref={taRef} value={draft} readOnly={preparing} onChange={e => onDraftChange(e.target.value)} onKeyDown={onKeyDown}
-            placeholder={attachment ? t('panels.composerPlaceholderAttached') : (isSql ? t('panels.composerPlaceholderSql') : t('panels.composerPlaceholderShell', { target }))}
-            rows={2} style={{ border: 'none', outline: 'none', background: 'transparent', resize: 'none', fontSize: 13, color: 'var(--text-primary)', fontFamily: 'inherit' }} />
+          <textarea
+            ref={taRef}
+            value={draft}
+            readOnly={preparing}
+            aria-expanded={slashMatches ? true : undefined}
+            aria-controls={slashMatches ? 'ai-slash-skills-listbox' : undefined}
+            aria-activedescendant={activeSlashOptionId}
+            onCompositionStart={() => { composingRef.current = true }}
+            onCompositionEnd={e => {
+              composingRef.current = false
+              compositionEndAtRef.current = Date.now()
+              const slash = skills.length > 0 ? parseLeadingSlash(e.currentTarget.value) : null
+              setSlashFilter(slash)
+            }}
+            onChange={e => onDraftChange(e.target.value)}
+            onKeyDown={onKeyDown}
+            placeholder={
+              attachment
+                ? t('panels.composerPlaceholderAttached')
+                : selectedSkill
+                  ? t('panels.composerPlaceholderWithSkill', { target: selectedSkill.slug ? `/${selectedSkill.slug}` : skillDisplayName(selectedSkill, lang) })
+                  : (isSql ? t('panels.composerPlaceholderSql') : t('panels.composerPlaceholderShell', { target }))
+            }
+            rows={2}
+            style={{ border: 'none', outline: 'none', background: 'transparent', resize: 'none', fontSize: 13, color: 'var(--text-primary)', fontFamily: 'inherit' }}
+          />
           <div className="row" style={{ gap: 8, marginTop: 4 }}>
             <div className="row gap4" style={{ flex: 1, minWidth: 0 }}>
               {!isSql && <div style={{ position: 'relative', flex: 'none' }}>
@@ -998,9 +1309,9 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
               <span className="ell" title={cfg.model || t('panels.modelInfo')} style={{ flex: 1, minWidth: 0, fontSize: 11, color: 'var(--text-faint)', alignSelf: 'center' }}>{cfg.model || t('panels.modelInfo')}</span>
             </div>
             {busy && onSample && <button className="btn sm" title={t('panels.sampleHint')} onClick={onSample}>{t('panels.sampleNow')}</button>}
-            {busy && <button className="btn sm" style={{ width: 32, padding: 0, flex: 'none', color: 'var(--signal-red)' }} title={t('panels.stop')} onClick={() => onAbort?.()}><Icon name="square" size={13} /></button>}
+            {busy && <button className="btn sm" style={{ width: 32, padding: 0, flex: 'none', color: 'var(--danger-fg)' }} title={t('panels.stop')} onClick={() => onAbort?.()}><Icon name="square" size={13} /></button>}
             {preparing ? <button className="btn sm" title={t('panels.contextCancel')} onClick={cancelPreparation}>{t('panels.contextCancel')}</button>
-              : <button className="btn btn-primary sm" title={t(busy || queued.length ? 'panels.queueAdd' : 'panels.send')} disabled={!cfg.model || !draft.trim() || !onSend} onClick={() => void send()}>{busy || queued.length ? t('panels.queueAdd') : <Icon name="send" size={14} />}</button>}
+              : <button className="btn btn-primary sm" title={t(busy || queued.length ? 'panels.queueAdd' : 'panels.send')} disabled={!cfg.model || (!draft.trim() && !selectedSkill) || !onSend} onClick={() => void send()}>{busy || queued.length ? t('panels.queueAdd') : <Icon name="send" size={14} />}</button>}
           </div>
         </div>
       </div>

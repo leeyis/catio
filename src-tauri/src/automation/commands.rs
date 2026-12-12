@@ -209,10 +209,37 @@ pub async fn automation_install_skill(
 }
 
 #[tauri::command]
-pub async fn automation_render_skill(state: State<'_, AutomationService>, sessions: State<'_, Arc<crate::ssh::manager::SessionManager>>, target: String, reference: String) -> Result<String, String> {
-    let skill = state.store.selected_skill(DESKTOP_OWNER, &target, &reference).ok_or("Skill no longer available for this target")?;
-    let context = super::prompt::target_context(&sessions, &target).await;
-    Ok(super::skill::render_template(&skill.prompt_template, &context))
+pub async fn automation_render_skill(
+    state: State<'_, AutomationService>,
+    sessions: State<'_, Arc<crate::ssh::manager::SessionManager>>,
+    target: String,
+    reference: String,
+    target_name: Option<String>,
+    engine: Option<String>,
+) -> Result<String, String> {
+    let skill = state
+        .store
+        .selected_skill(DESKTOP_OWNER, &target, &reference)
+        .ok_or("Skill no longer available for this target")?;
+    let context = super::prompt::target_context_with_meta(
+        &sessions,
+        &target,
+        target_name.as_deref(),
+        engine.as_deref(),
+    )
+    .await;
+    Ok(super::skill::render_skill_prompt(&skill, &context))
+}
+
+#[tauri::command]
+pub async fn automation_duplicate_skill(
+    state: State<'_, AutomationService>,
+    id: String,
+) -> Result<Skill, String> {
+    state
+        .store
+        .duplicate_skill(DESKTOP_OWNER, &id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

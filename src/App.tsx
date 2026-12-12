@@ -199,8 +199,12 @@ export default function App() {
   // Enabled global skills are auto-injected into Agent-panel messages so the
   // in-app Agent uses them without extra UI.
   const [agentSkills, setAgentSkills] = useState<Skill[]>([])
+  const refreshAgentSkills = () => {
+    if (isServer()) { setAgentSkills([]); return }
+    void automationListSkills().then(setAgentSkills).catch(() => setAgentSkills([]))
+  }
   useEffect(() => {
-    if (activePanel !== 'ai' || !panelOpen || !isTauri()) return
+    if (activePanel !== 'ai' || !panelOpen || isServer()) return
     let current = true
     void automationListSkills().then(skills => { if (current) setAgentSkills(skills) }).catch(() => { if (current) setAgentSkills([]) })
     return () => { current = false }
@@ -2279,7 +2283,12 @@ export default function App() {
         content: [{ type: 'text', text: m.content }],
       }))
 
-      const skillBlock = opts?.skillRef ? await automationRenderSkill(tab.sessionId ?? tab.connId, opts.skillRef) : ''
+      const skillBlock = opts?.skillRef
+        ? await automationRenderSkill(tab.sessionId ?? tab.connId, opts.skillRef, {
+            targetName: hostName,
+            engine: promptConnection?.engineId ?? tabEngine ?? (tab.kind === 'terminal' ? 'ssh' : undefined),
+          })
+        : ''
       const userText = skillBlock ? `${skillBlock}\n\n${text}` : text
 
       const request: AgentTurnRequest = {
@@ -2589,7 +2598,7 @@ export default function App() {
                 }}
                 onInsert={insertToTerminal} canInsert={canInsert} canInsertEditor={canInsertEditor} />}
               {activePanel === 'tasks' && <TasksPanel onClose={() => setPanelOpen(false)} targets={taskTargets} />}
-              {activePanel === 'skills' && <SkillsPanel onClose={() => setPanelOpen(false)} targets={taskTargets} />}
+              {activePanel === 'skills' && <SkillsPanel onClose={() => setPanelOpen(false)} targets={taskTargets} onChanged={refreshAgentSkills} />}
               {activePanel === 'mcp' && <McpPanel onClose={() => setPanelOpen(false)} />}
               {/* DetailsPanel branches internally on conn.kind === 'db': DB conns use the
                   onEditDb/onDeleteDb/onConnectDb handlers; host conns use the SSH handlers. */}

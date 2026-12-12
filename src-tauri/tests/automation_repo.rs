@@ -42,6 +42,15 @@ fn skill(owner: &str) -> Skill {
         version: 1,
         enabled: true,
         owner_id: owner.into(),
+        slug: String::new(),
+        description: String::new(),
+        name_en: None,
+        description_en: None,
+        category: None,
+        target_kind: Default::default(),
+        engines: Vec::new(),
+        tags: Vec::new(),
+        save_report: false,
     }
 }
 

@@ -5,6 +5,7 @@ import { Btn, IconBtn, Segmented } from '../atoms'
 import { PanelShell } from './PanelShell'
 import { AutoModal, SearchSelect, type TargetOption } from './AutoModal'
 import { isTauri } from '../../services/ssh'
+import { skillDisplayName } from '../../services/skillCatalog'
 import {
   automationCreateTask,
   automationDeleteTask,
@@ -62,7 +63,8 @@ function nextLabel(t: TaskTrigger): string {
 // ── panel ───────────────────────────────────────────────────────────────────
 
 export function TasksPanel({ onClose, targets }: { onClose: () => void; targets: TargetOption[] }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const lang = i18n.language || 'zh'
   const [tasks, setTasks] = useState<ScheduledTask[]>([])
   const [skills, setSkills] = useState<Skill[]>([])
   const [mcps, setMcps] = useState<McpConnection[]>([])
@@ -71,10 +73,10 @@ export function TasksPanel({ onClose, targets }: { onClose: () => void; targets:
   const [showNew, setShowNew] = useState(false)
   const [editing, setEditing] = useState<ScheduledTask | null>(null)
 
-  const refresh = () => void automationListTasks().then(setTasks)
+  const refresh = () => void automationListTasks().then(setTasks).catch(() => {})
   useEffect(() => { refresh() }, [])
-  useEffect(() => { void automationListSkills().then(setSkills) }, [])
-  useEffect(() => { void automationListMcps().then(setMcps) }, [])
+  useEffect(() => { void automationListSkills().then(setSkills).catch(() => setSkills([])) }, [])
+  useEffect(() => { void automationListMcps().then(setMcps).catch(() => setMcps([])) }, [])
   const refreshResults = () => void automationTaskResults().then(list =>
     setResults(Object.fromEntries(list.map(r => [r.taskId, r]))))
   useEffect(() => {
@@ -130,7 +132,11 @@ export function TasksPanel({ onClose, targets }: { onClose: () => void; targets:
         {tasks.map(task => {
           const [tc, tl] = triggerChip(task.trigger)
           const [kc, kl] = kindChip(task.kind)
-          const skillNames = task.skillIds.map(ref => { const [id, version] = ref.split('@v'); return `${skills.find(skill => skill.id === id)?.name ?? id}${version ? ` · v${version}` : ''}` })
+          const skillNames = task.skillIds.map(ref => {
+            const [id, version] = ref.split('@v')
+            const found = skills.find(skill => skill.id === id)
+            return `${found ? skillDisplayName(found, lang) : id}${version ? ` · v${version}` : ''}`
+          })
           const mcpNames = nameOf(task.mcpIds, mcps)
           const run = results[task.id]
           return (
@@ -149,7 +155,11 @@ export function TasksPanel({ onClose, targets }: { onClose: () => void; targets:
                   <span className="ell mono" style={{ fontSize: 10.5, color: 'var(--text-faint)' }} title={`${triggerExpr(task.trigger)} · 目标 ${task.targetRef ?? '—'}`}>
                     {triggerExpr(task.trigger)} · 目标 {task.targetRef || '—'}
                   </span>
-                  {skillNames.length > 0 && <span className="chip violet">{skillNames.join(' / ')}</span>}
+                  {skillNames.length > 0 && (
+                    <span className="chip" style={{ background: 'color-mix(in srgb, var(--signal-violet) 14%, transparent)', color: 'var(--signal-violet)' }}>
+                      {skillNames.join(' / ')}
+                    </span>
+                  )}
                   {mcpNames.length > 0 && <span className="chip">{`MCP ${mcpNames.join(' / ')}`}</span>}
                 </div>
                 <div className="row gap6" style={{ flexWrap: 'wrap', marginTop: 2 }}>
@@ -254,40 +264,75 @@ function CronField({ value, onChange }: { value: string; onChange: (expr: string
 
 function MultiSelect({ labelText, options, value, onChange }: {
   labelText: string
-  options: { id: string; name: string; sub?: string }[]
+  options: { id: string; name: string; sub?: string; monoSub?: string }[]
   value: string[]
   onChange: (ids: string[]) => void
 }) {
+  const { t } = useTranslation()
   const [open, setOpen] = useState(false)
+  const [filter, setFilter] = useState('')
   const toggle = (id: string) =>
     onChange(value.includes(id) ? value.filter(x => x !== id) : [...value, id])
+  const q = filter.trim().toLowerCase().replace(/^\//, '')
+  const filtered = q
+    ? options.filter(o =>
+      o.name.toLowerCase().includes(q)
+      || (o.monoSub?.toLowerCase().includes(q) ?? false)
+      || (o.sub?.toLowerCase().includes(q) ?? false)
+      || o.id.toLowerCase().includes(q),
+    )
+    : options
   return (
     <div className="col gap4">
       <span style={label}>{labelText}</span>
       <button type="button" onClick={() => setOpen(o => !o)}
         style={{ ...input, display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', height: 34 }}>
         <span style={{ color: value.length ? 'var(--text-primary)' : 'var(--text-faint)', fontSize: 12.5 }}>
-          {value.length ? `已选 ${value.length} 项` : '选择…'}
+          {value.length ? t('panels.taskSelectedCount', { count: value.length }) : t('panels.taskSelectPlaceholder')}
         </span>
         <Icon name="chevron-down" size={13} style={{ color: 'var(--text-faint)', transform: open ? 'rotate(180deg)' : 'none', transition: 'transform .15s' }} />
       </button>
       {open && (
-        <div className="col" style={{ gap: 2, border: '1px solid var(--border-hairline)', borderRadius: 8, padding: 4, background: 'var(--surface-card)' }}>
-          {options.map(o => (
-            <label key={o.id} className="row gap8" style={{ padding: '6px 8px', borderRadius: 6, cursor: 'pointer', background: value.includes(o.id) ? 'var(--accent-soft)' : 'transparent' }}>
-              <input type="checkbox" checked={value.includes(o.id)} onChange={() => toggle(o.id)} style={{ accentColor: 'var(--accent-primary)' }} />
-              <span style={{ fontSize: 12.5 }}>{o.name}</span>
-              {o.sub && <span className="chip">{o.sub}</span>}
-            </label>
-          ))}
-          {options.length === 0 && <span style={{ fontSize: 11, color: 'var(--text-faint)', padding: 6 }}>暂无可用项</span>}
+        <div className="col" style={{ gap: 4, border: '1px solid var(--border-hairline)', borderRadius: 8, padding: 6, background: 'var(--surface-card)' }}>
+          {options.length > 6 && (
+            <input
+              value={filter}
+              onChange={e => setFilter(e.target.value)}
+              placeholder={t('panels.taskSearchOptions')}
+              style={{ ...input, height: 28, fontSize: 12 }}
+            />
+          )}
+          <div className="col" style={{ gap: 2, maxHeight: 220, overflowY: 'auto' }}>
+            {filtered.map(o => (
+              <label key={o.id} className="row gap8" style={{ padding: '6px 8px', borderRadius: 6, cursor: 'pointer', background: value.includes(o.id) ? 'var(--accent-soft)' : 'transparent' }}>
+                <input type="checkbox" checked={value.includes(o.id)} onChange={() => toggle(o.id)} style={{ accentColor: 'var(--accent-primary)' }} />
+                <span className="ell" style={{ fontSize: 12.5, flex: 1, minWidth: 0 }}>{o.name}</span>
+                {o.monoSub && <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-faint)', flex: 'none' }}>{o.monoSub}</span>}
+                {o.sub && <span className="chip" style={{ flex: 'none' }}>{o.sub}</span>}
+              </label>
+            ))}
+            {filtered.length === 0 && <span style={{ fontSize: 11, color: 'var(--text-faint)', padding: 6 }}>{t('panels.skillNoMatch')}</span>}
+          </div>
         </div>
       )}
       {value.length > 0 && (
         <div className="row gap4" style={{ flexWrap: 'wrap' }}>
           {value.map(id => {
             const o = options.find(x => x.id === id)
-            return <span key={id} className="chip">{o?.name ?? id}</span>
+            return (
+              <span key={id} className="row gap4 chip" style={{ paddingRight: 4 }}>
+                <span>{o?.name ?? id}</span>
+                <button
+                  type="button"
+                  className="icon-btn bare"
+                  style={{ width: 14, height: 14 }}
+                  title={t('panels.taskRemoveOption')}
+                  onClick={() => toggle(id)}
+                >
+                  <Icon name="x" size={10} />
+                </button>
+              </span>
+            )
           })}
         </div>
       )}
@@ -315,7 +360,8 @@ function fromTask(t: ScheduledTask): Draft {
 }
 
 function TaskForm({ skills, targets, onDone, initial }: { skills: Skill[]; mcps: McpConnection[]; targets: TargetOption[]; onDone: () => void; initial?: ScheduledTask }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const lang = i18n.language || 'zh'
   const [saveFailed, setSaveFailed] = useState(false)
   const [d, setD] = useState<Draft>(() => initial ? fromTask(initial) : emptyDraft)
   const set = (patch: Partial<Draft>) => setD(p => ({ ...p, ...patch }))
@@ -375,7 +421,23 @@ function TaskForm({ skills, targets, onDone, initial }: { skills: Skill[]; mcps:
           : <>
             <textarea rows={3} style={{ ...input, height: 80, paddingTop: 8 }} value={d.prompt} onChange={e => set({ prompt: e.target.value })} placeholder="检查磁盘空间，超过 80% 时汇总最大文件并给出清理建议" />
             {d.kind === 'prompt' && <span>{t('panels.unattendedHint')}</span>}
-            <MultiSelect labelText="引用技能" options={skills.filter(s => s.enabled && (s.scope === 'global' || s.targetRef === d.targetRef)).map(s => ({ id: d.skillIds.find(ref => ref === s.id || ref.startsWith(`${s.id}@v`)) ?? `${s.id}@v${s.version}`, name: s.name, sub: s.riskPolicy === 'readonly' ? '只读' : s.riskPolicy === 'readonlyPreferred' ? '只读优先' : '确认写入' }))} value={d.skillIds} onChange={ids => set({ skillIds: ids })} />
+            <MultiSelect
+              labelText="引用技能"
+              options={skills
+                .filter(s => s.enabled && (s.scope === 'global' || s.targetRef === d.targetRef))
+                .map(s => ({
+                  id: d.skillIds.find(ref => ref === s.id || ref.startsWith(`${s.id}@v`)) ?? `${s.id}@v${s.version}`,
+                  name: skillDisplayName(s, lang),
+                  monoSub: s.slug ? `/${s.slug}` : undefined,
+                  sub: s.riskPolicy === 'readonly'
+                    ? t('panels.skillRiskReadonly')
+                    : s.riskPolicy === 'readonlyPreferred'
+                      ? t('panels.skillRiskReadonlyPreferred')
+                      : t('panels.skillRiskConfirmedWrite'),
+                }))}
+              value={d.skillIds}
+              onChange={ids => set({ skillIds: ids })}
+            />
           </>}
       </div>
       <div className="col gap4">
