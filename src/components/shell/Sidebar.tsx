@@ -46,6 +46,12 @@ export interface SidebarProps {
   onBatchMove?: (conns: Connection[], groupId: string) => void
   /** 批量维护：删除选中的连接（由 App 弹确认框后执行）。 */
   onBatchDelete?: (conns: Connection[]) => void
+  /** 右键菜单：直接打开数据库工作台或终端会话（跳过详情抽屉）。 */
+  onDirectConnect?: (conn: Connection) => void
+  /** 右键菜单：直接以编辑态打开连接配置弹窗。 */
+  onEditConnection?: (conn: Connection) => void
+  /** 右键菜单：直接以新建态打开连接弹窗。 */
+  onNewConnection?: (kind: 'host' | 'db') => void
 }
 
 export interface ConnRowProps {
@@ -53,6 +59,7 @@ export interface ConnRowProps {
   active?: boolean
   onOpen: (conn: Connection) => void
   onDetail?: (conn: Connection) => void
+  onContextMenu?: (e: React.MouseEvent, conn: Connection) => void
   nested?: boolean
   /** 批量维护模式：显示勾选框，行点击切换选中而非打开详情。 */
   selectable?: boolean
@@ -168,7 +175,7 @@ export function TitleBar({ theme, onToggleTheme, onOpenSettings, settingsActive 
 
 // ---- Sidebar ----
 
-export function Sidebar({ activeId, onOpen, onDetail, collapsed, onToggleCollapse, conns: vaultConns, currentUser, authEnabled, onLock, onEnableAuth, filter: filterProp, onFilterChange, onBatchMove, onBatchDelete }: SidebarProps) {
+export function Sidebar({ activeId, onOpen, onDetail, collapsed, onToggleCollapse, conns: vaultConns, currentUser, authEnabled, onLock, onEnableAuth, filter: filterProp, onFilterChange, onBatchMove, onBatchDelete, onDirectConnect, onEditConnection, onNewConnection }: SidebarProps) {
   const { t } = useTranslation()
   const serverAuth = useServerAuth()
   const D = useData()
@@ -178,6 +185,19 @@ export function Sidebar({ activeId, onOpen, onDetail, collapsed, onToggleCollaps
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds])
   const [query, setQuery] = useState('')
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({})
+  const [ctxMenu, setCtxMenu] = useState<{ conn: Connection; x: number; y: number } | null>(null)
+
+  useEffect(() => {
+    if (!ctxMenu) return
+    const close = () => setCtxMenu(null)
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setCtxMenu(null) }
+    window.addEventListener('click', close)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [ctxMenu])
 
   // ---- 批量维护 ----
   const [batchMode, setBatchMode] = useState(false)
@@ -193,11 +213,16 @@ export function Sidebar({ activeId, onOpen, onDetail, collapsed, onToggleCollaps
   }
   // 选中的连接（从当前列表过滤，自动剔除已删除的陈旧 id）。
   const selectedConns = allConns.filter(c => selectedIds.has(c.id))
-  // 统一注入到每个 ConnRow 的公共 props（含批量勾选）。
+  // 统一注入到每个 ConnRow 的公共 props（含批量勾选与右键菜单）。
   const rowProps = (conn: Connection) => ({
     conn,
     active: activeId === conn.id,
     onOpen, onDetail,
+    onContextMenu: (e: React.MouseEvent, target: Connection) => {
+      e.preventDefault()
+      e.stopPropagation()
+      setCtxMenu({ conn: target, x: e.clientX, y: e.clientY })
+    },
     selectable: batchMode,
     selected: selectedIds.has(conn.id),
     onSelectToggle: toggleSelect,
@@ -449,13 +474,102 @@ export function Sidebar({ activeId, onOpen, onDetail, collapsed, onToggleCollaps
           </>
         )}
       </div>
+      {/* Vault connection right-click context menu */}
+      {ctxMenu && (() => {
+        const target = ctxMenu.conn
+        const isDb = target.kind === 'db'
+        const isFav = favoriteSet.has(target.id)
+        const left = typeof window !== 'undefined' ? Math.min(ctxMenu.x, Math.max(8, window.innerWidth - 196)) : ctxMenu.x
+        const top = typeof window !== 'undefined' ? Math.min(ctxMenu.y, Math.max(8, window.innerHeight - 176)) : ctxMenu.y
+        return (
+          <div
+            data-testid="vault-context-menu"
+            role="menu"
+            onClick={e => e.stopPropagation()}
+            style={{
+              position: 'fixed',
+              left,
+              top,
+              zIndex: 220,
+              minWidth: 176,
+              background: 'var(--surface-card)',
+              border: '1px solid var(--border-hairline)',
+              borderRadius: 10,
+              boxShadow: 'var(--shadow-dropdown)',
+              padding: '4px 0',
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="row gap8"
+              onClick={() => { setCtxMenu(null); (onDirectConnect ?? onOpen)(target) }}
+              style={{
+                width: '100%', textAlign: 'left', padding: '7px 12px', border: 'none',
+                background: 'transparent', fontSize: 12.5, color: 'var(--text-primary)', cursor: 'pointer',
+              }}
+              onMouseEnter={e => { e.currentTarget.style.background = 'var(--accent-soft)' }}
+              onMouseLeave={e => { e.currentTarget.style.background = 'transparent' }}
+            >
+              <Icon name={isDb ? 'database' : 'terminal'} size={13} style={{ color: 'var(--text-tertiary)' }} />
+              <span>{t(isDb ? 'shell.ctxOpenDb' : 'shell.ctxOpenTerminal')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="row gap8"
+              onClick={() => { setCtxMenu(null); onEditConnection?.(target) }}
+              style={{
+                width: '100%', textAlign: 'left', padding: '7px 12px', border: 'none',
+                background: 'transparent', fontSize: 12.5, color: 'var(--text-primary)', cursor: 'pointer',
+              }}
+              onMouseEnter={e => { e.currentTarget.style.background = 'var(--accent-soft)' }}
+              onMouseLeave={e => { e.currentTarget.style.background = 'transparent' }}
+            >
+              <Icon name="pencil" size={13} style={{ color: 'var(--text-tertiary)' }} />
+              <span>{t('shell.ctxEditConn')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="row gap8"
+              onClick={() => { setCtxMenu(null); toggleConnectionFavorite(target.id) }}
+              style={{
+                width: '100%', textAlign: 'left', padding: '7px 12px', border: 'none',
+                background: 'transparent', fontSize: 12.5, color: 'var(--text-primary)', cursor: 'pointer',
+              }}
+              onMouseEnter={e => { e.currentTarget.style.background = 'var(--accent-soft)' }}
+              onMouseLeave={e => { e.currentTarget.style.background = 'transparent' }}
+            >
+              <Icon name="star" size={13} fill={isFav ? 'currentColor' : 'none'} style={{ color: isFav ? 'var(--signal-amber)' : 'var(--text-tertiary)' }} />
+              <span>{t(isFav ? 'shell.unfavorite' : 'shell.favorite')}</span>
+            </button>
+            <div style={{ height: 1, margin: '4px 0', background: 'var(--border-hairline)' }} />
+            <button
+              type="button"
+              role="menuitem"
+              className="row gap8"
+              onClick={() => { setCtxMenu(null); onNewConnection?.(isDb ? 'db' : 'host') }}
+              style={{
+                width: '100%', textAlign: 'left', padding: '7px 12px', border: 'none',
+                background: 'transparent', fontSize: 12.5, color: 'var(--text-primary)', cursor: 'pointer',
+              }}
+              onMouseEnter={e => { e.currentTarget.style.background = 'var(--accent-soft)' }}
+              onMouseLeave={e => { e.currentTarget.style.background = 'transparent' }}
+            >
+              <Icon name="plus" size={13} style={{ color: 'var(--text-tertiary)' }} />
+              <span>{t('shell.ctxNewConn')}</span>
+            </button>
+          </div>
+        )
+      })()}
     </div>
   )
 }
 
 // ---- ConnRow ----
 
-export function ConnRow({ conn, active, onOpen, onDetail, nested, selectable, selected, onSelectToggle, favorite, onFavoriteToggle }: ConnRowProps) {
+export function ConnRow({ conn, active, onOpen, onDetail, onContextMenu, nested, selectable, selected, onSelectToggle, favorite, onFavoriteToggle }: ConnRowProps) {
   const D = useData()
   const { t } = useTranslation()
   const [hover, setHover] = useState(false)
@@ -468,6 +582,7 @@ export function ConnRow({ conn, active, onOpen, onDetail, nested, selectable, se
   return (
     <div data-testid="conn-row" onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
       onClick={handlePrimary} onDoubleClick={handlePrimary}
+      onContextMenu={onContextMenu ? e => onContextMenu(e, conn) : undefined}
       style={{
         display: 'flex', alignItems: 'center', gap: 9, padding: nested ? '6px 9px' : '7px 9px', borderRadius: 10, cursor: 'pointer',
         background: active || (selectable && selected) ? 'var(--accent-soft)' : hover ? 'var(--surface-sunken)' : 'transparent',

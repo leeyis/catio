@@ -13,7 +13,7 @@ async fn native_preview_reread_and_embedded_import_share_the_review_contract() {
     let options=preview.parse_options.as_ref();
     let mapping=vec![ImportColumnMapping{source_column:"id".into(),target_column:"id".into()},ImportColumnMapping{source_column:"name".into(),target_column:"name".into()}];
     for db_type in [DatabaseType::Sqlite,DatabaseType::Duckdb] {
-        let drv=connect(&ConnectArgs{db_type,host:":memory:".into(),port:0,user:String::new(),database:None,driver_profile:None,options:None,secret:None,ssl:false,ssl_mode:None,ca_cert_path:None,ssl_reject_unauthorized:None}).await.unwrap();
+        let drv=connect(&ConnectArgs{db_type,host:":memory:".into(),port:0,user:String::new(),database:None,driver_profile:None,options:None,secret:None,ssl:false,ssl_mode:None,ca_cert_path:None,ssl_reject_unauthorized:None, transport: None, tls_server_name: None}).await.unwrap();
         drv.query("CREATE TABLE target(id INTEGER PRIMARY KEY,name VARCHAR)",0).await.unwrap();
         drv.query("INSERT INTO target VALUES(9,'original')",0).await.unwrap();
         std::fs::write(file.path(),b"report\nid;name\nunits;ignored\n1;modified").unwrap();

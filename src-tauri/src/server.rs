@@ -47,7 +47,7 @@ use crate::db::db_admin_sql::{
     DuplicateTableStructureSqlOptions, RenameObjectSqlOptions, TableAdminSqlOptions,
     TableChildObjectType,
 };
-use crate::db::driver::{self, ConnectArgs, EditRequest};
+use crate::db::driver::{self, ConnectArgs, Driver, EditRequest};
 use crate::db::DbError;
 use crate::db::history::{self, HistoryEntry, SnippetEntry};
 use crate::db::ids::IdGen;
@@ -111,6 +111,11 @@ pub struct AppState {
     /// (SessionManager)上,全局可见;此 side map 让 web head 据此过滤 tunnel_list、门控
     /// tunnel_close,使一个用户看不到也关不掉别人的隧道(admin 可见可关全部)。
     pub tunnel_owners: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    /// Active loopback local-forward ports (both DB transport tunnels and SSH L/D tunnels):
+    /// local_port -> owner user id. Prevents another user from piggybacking on `127.0.0.1:<port>`.
+    pub active_tunnel_ports: Arc<std::sync::Mutex<HashMap<u16, i64>>>,
+    /// SSH tunnel id -> bound local loopback port (for deterministic cleanup on `tunnel_close`).
+    pub ssh_tunnel_ports: Arc<std::sync::Mutex<HashMap<String, u16>>>,
     /// MCP display-name metadata (server-mode MCP). The owner maps above only know id→user; these
     /// add the friendly name + engine/host so `list_connections`/`list_hosts` render them. Keyed by
     /// the same live id, written on connect / removed on disconnect alongside the owner maps.
@@ -204,6 +209,8 @@ impl AppState {
             ssh_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
             vnc_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
             tunnel_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_tunnel_ports: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            ssh_tunnel_ports: Arc::new(std::sync::Mutex::new(HashMap::new())),
             conn_meta: Arc::new(std::sync::Mutex::new(HashMap::new())),
             ssh_meta: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mcp_ip_allowlist: Arc::new(mcp_ip_allowlist),
@@ -887,6 +894,124 @@ fn record_history(st: &AppState, actor: &User, conn_id: &str, sql: &str, dur: St
     let _ = history::save_history(dir, &list);
 }
 
+fn check_loopback_tunnel_port(
+    st: &AppState,
+    actor: &User,
+    host: &str,
+    port: u16,
+) -> Result<(), InvokeError> {
+    if port == 0 || !crate::db::transport::is_loopback_or_unspecified_host(host) {
+        return Ok(());
+    }
+    let owner = st.active_tunnel_ports.lock().unwrap().get(&port).copied();
+    if let Some(owner_id) = owner {
+        if owner_id != actor.id && !actor.is_admin {
+            return Err(DbError::ConnectFailed(format!(
+                "access to another user's local tunnel port {port} is denied"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Web Server transport guard:
+/// 1. Rejects `proxy_command` and server filesystem `key_path` (primary + jump).
+/// 2. Forces `local_port = 0` so no user can bind fixed ports on the server.
+/// 3. Validates `ssh_host_id` ownership against the caller's `connections` store.
+/// 4. Blocks piggybacking on another user's active loopback tunnel port.
+fn validate_and_sanitize_web_transport(
+    st: &AppState,
+    actor: &User,
+    target_host: &str,
+    target_port: u16,
+    transport: &mut Option<crate::db::transport::DbTransportConfig>,
+) -> Result<(), InvokeError> {
+    use crate::db::transport::{DbTransportConfig, SshTunnelAuth};
+    match transport {
+        None | Some(DbTransportConfig::Direct) => {
+            check_loopback_tunnel_port(st, actor, target_host, target_port)?;
+        }
+        Some(DbTransportConfig::SshTunnel(ref mut ssh)) => {
+            if ssh
+                .proxy_command
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err(DbError::Unsupported(
+                    "ProxyCommand is disabled in web server mode".into(),
+                )
+                .into());
+            }
+            if matches!(ssh.auth, SshTunnelAuth::KeyFile { .. }) {
+                return Err(DbError::Unsupported(
+                    "Server filesystem keyPath is disabled in web server mode".into(),
+                )
+                .into());
+            }
+            if ssh
+                .jump
+                .as_ref()
+                .is_some_and(|j| matches!(j.auth, SshTunnelAuth::KeyFile { .. }))
+            {
+                return Err(DbError::Unsupported(
+                    "Server filesystem keyPath is disabled in web server mode".into(),
+                )
+                .into());
+            }
+            // Force ephemeral local port in multi-user Web mode.
+            ssh.local_port = 0;
+
+            if let Some(ref host_id) = ssh.ssh_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let visible = st
+                    .auth
+                    .store_list("connections", actor.id, actor.is_admin)
+                    .map_err(InvokeError::from)?;
+                let owns_host = visible
+                    .iter()
+                    .any(|item| item.get("id").and_then(Value::as_str) == Some(*host_id));
+                if !owns_host {
+                    return Err(DbError::NotFound(format!(
+                        "SSH host profile not found: {host_id}"
+                    ))
+                    .into());
+                }
+            }
+
+            check_loopback_tunnel_port(st, actor, &ssh.host, ssh.port)?;
+            if let Some(ref j) = ssh.jump {
+                check_loopback_tunnel_port(st, actor, &j.host, j.port)?;
+            }
+        }
+        Some(DbTransportConfig::Socks5(ref mut proxy))
+        | Some(DbTransportConfig::HttpProxy(ref mut proxy)) => {
+            proxy.local_port = 0;
+            check_loopback_tunnel_port(st, actor, &proxy.host, proxy.port)?;
+        }
+    }
+    Ok(())
+}
+
+fn register_managed_transport_port(
+    st: &AppState,
+    actor: &User,
+    managed: &crate::db::transport::ManagedDriver,
+) {
+    if let Some(transport) = managed.transport() {
+        let port = transport.local_port();
+        let owner_id = actor.id;
+        st.active_tunnel_ports.lock().unwrap().insert(port, owner_id);
+        let registry = st.active_tunnel_ports.clone();
+        transport.set_on_drop(Box::new(move || {
+            if let Ok(mut map) = registry.lock() {
+                if map.get(&port).copied() == Some(owner_id) {
+                    map.remove(&port);
+                }
+            }
+        }));
+    }
+}
+
 /// Dispatch one `invoke(cmd, args)` to the shared core. Mirrors the Tauri command bodies.
 async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result<Value, InvokeError> {
     let conns = st.conns.as_ref();
@@ -910,8 +1035,13 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         "installation_settings" => to_json_val(&st.installation),
         // ── Connection lifecycle ────────────────────────────────────────────────
         "db_connect" => {
-            let a: ConnectArgs = from_arg(&args, "args")?;
-            let drv = driver::connect(&a).await?;
+            let mut a: ConnectArgs = from_arg(&args, "args")?;
+            validate_and_sanitize_web_transport(st, actor, &a.host, a.port, &mut a.transport)?;
+            let dir = user_data_dir(st, actor);
+            let _ = std::fs::create_dir_all(&dir);
+            let managed = driver::connect_managed(&a, Some(dir.as_path())).await?;
+            register_managed_transport_port(st, actor, &managed);
+            let drv: Arc<dyn driver::Driver> = Arc::new(managed);
             let version = drv.test().await?;
             let caps = drv.capabilities();
             let id = WEB_CONN_IDS.next();
@@ -925,11 +1055,39 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             to_json_val(ConnectResult { conn_id: id, version, capabilities: caps })
         }
         "db_test_connection" => {
-            let a: ConnectArgs = from_arg(&args, "args")?;
+            let mut a: ConnectArgs = from_arg(&args, "args")?;
+            validate_and_sanitize_web_transport(st, actor, &a.host, a.port, &mut a.transport)?;
+            let dir = user_data_dir(st, actor);
+            let _ = std::fs::create_dir_all(&dir);
             let started = Instant::now();
-            let drv = driver::connect(&a).await?;
-            let version = drv.test().await?;
+            let managed = driver::connect_managed(&a, Some(dir.as_path())).await?;
+            register_managed_transport_port(st, actor, &managed);
+            let version = managed.test().await?;
+            managed.close();
+            drop(managed);
+            tokio::task::yield_now().await;
             Ok(json!({ "version": version, "latencyMs": started.elapsed().as_millis() as u64 }))
+        }
+        "db_test_transport" => {
+            let transport_val: crate::db::transport::DbTransportConfig = from_arg(&args, "transport")?;
+            let target_host = require(&args, "targetHost")?.to_string();
+            let target_port = args
+                .get("targetPort")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .ok_or("`targetPort` required")?;
+            let mut transport_opt = Some(transport_val);
+            validate_and_sanitize_web_transport(st, actor, &target_host, target_port, &mut transport_opt)?;
+            let dir = user_data_dir(st, actor);
+            let _ = std::fs::create_dir_all(&dir);
+            let res = crate::db::transport::test_transport(
+                transport_opt.as_ref().unwrap(),
+                &target_host,
+                target_port,
+                Some(dir.as_path()),
+            )
+            .await?;
+            to_json_val(res)
         }
         "db_disconnect" => {
             let conn_id = require(&args, "connId")?;
@@ -1435,6 +1593,19 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
                 .await
                 .map_err(estr)?;
             st.tunnel_owners.lock().unwrap().insert(id.clone(), actor.id); // record owner for the gate
+            // Record bound loopback port for L/D tunnels so other users cannot piggyback via db_connect.
+            if let Some(status) = st.ssh.tunnel_status_list().await.into_iter().find(|t| t.id == id) {
+                if status.kind == "L" || status.kind == "D" {
+                    if let Some((_, p)) = status.bind.rsplit_once(':') {
+                        if let Ok(port) = p.parse::<u16>() {
+                            if port > 0 {
+                                st.active_tunnel_ports.lock().unwrap().insert(port, actor.id);
+                                st.ssh_tunnel_ports.lock().unwrap().insert(id.clone(), port);
+                            }
+                        }
+                    }
+                }
+            }
             Ok(Value::String(id))
         }
         "tunnel_close" => {
@@ -1444,6 +1615,9 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             }
             st.ssh.remove_tunnel(&tunnel_id).await;
             st.tunnel_owners.lock().unwrap().remove(&tunnel_id);
+            if let Some(port) = st.ssh_tunnel_ports.lock().unwrap().remove(&tunnel_id) {
+                st.active_tunnel_ports.lock().unwrap().remove(&port);
+            }
             Ok(Value::Null)
         }
         "tunnel_list" => {

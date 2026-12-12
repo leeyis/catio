@@ -3,7 +3,7 @@ use catio_lib::db::{driver::{connect,ConnectArgs},DatabaseType,manager::ConnMana
 use serde_json::json;
 async fn parent(manager:&ConnManager,id:&str){
     let a=ConnectArgs{db_type:DatabaseType::Sqlite,host:":memory:".into(),port:0,user:String::new(),database:None,
-        driver_profile:None,options:None,secret:None,ssl:false,ssl_mode:None,ca_cert_path:None,ssl_reject_unauthorized:None};
+        driver_profile:None,options:None,secret:None,ssl:false,ssl_mode:None,ca_cert_path:None,ssl_reject_unauthorized:None, transport: None, tls_server_name: None};
     manager.insert(id.into(),connect(&a).await.unwrap()).await;
 }
 #[tokio::test]

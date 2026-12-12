@@ -5,7 +5,7 @@ use serde_json::json;
 async fn manager()->Option<Arc<ConnManager>> {
     if std::env::var("CATIO_TEST_JDBC").ok().as_deref()!=Some("1"){eprintln!("SKIP CATIO_TEST_JDBC");return None;}
     let args=ConnectArgs{db_type:DatabaseType::Jdbc,host:String::new(),port:0,user:"sa".into(),database:Some("mem:session_test;DB_CLOSE_DELAY=-1".into()),
-        driver_profile:Some("h2".into()),options:None,secret:Some(String::new()),ssl:false,ssl_mode:None,ca_cert_path:None,ssl_reject_unauthorized:None};
+        driver_profile:Some("h2".into()),options:None,secret:Some(String::new()),ssl:false,ssl_mode:None,ca_cert_path:None,ssl_reject_unauthorized:None, transport: None, tls_server_name: None};
     let manager=Arc::new(ConnManager::default());manager.insert("jdbc".into(),connect(&args).await.unwrap()).await;Some(manager)
 }
 #[tokio::test]

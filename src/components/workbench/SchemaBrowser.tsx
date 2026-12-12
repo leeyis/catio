@@ -84,9 +84,11 @@ export interface SchemaBrowserProps {
   collapsed?: boolean
   /** 切换收起/展开(收起按钮与窄边展开按钮都调用它)。 */
   onToggleCollapse?: () => void
+  /** 点击底栏连接状态条时打开当前连接的编辑弹窗（可直达 `transport` 页签）。 */
+  onEditConnection?: (tab?: 'basic' | 'transport' | 'ssl' | 'safety') => void
 }
 
-export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespace, onPick, onPickObject, onPin, onPinObject, active, onNewQuery, onOpenER, onOpenCompare, onOpenCommands, onNewObjectTemplate, onRefresh, onObjectAdmin, onTransferData, onExportDatabase, schemas, conn, live, refreshing, loading, collapsed, onToggleCollapse, sqlActive, canSqlConsole = true, canEr = true, canStructureEdit = true, canViews = true, canFunctions = true, canDataCompare = true }: SchemaBrowserProps) {
+export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespace, onPick, onPickObject, onPin, onPinObject, active, onNewQuery, onOpenER, onOpenCompare, onOpenCommands, onNewObjectTemplate, onRefresh, onObjectAdmin, onTransferData, onExportDatabase, schemas, conn, live, refreshing, loading, collapsed, onToggleCollapse, onEditConnection, sqlActive, canSqlConsole = true, canEr = true, canStructureEdit = true, canViews = true, canFunctions = true, canDataCompare = true }: SchemaBrowserProps) {
   const { t } = useTranslation()
   const D = useData()
   // Live path: render every supplied namespace; mock path: the single seeded schema (pixel-identical).
@@ -242,12 +244,21 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
         </div>
       </div>
       {/* footer */}
-      <div className="row gap8" style={{ padding: '8px 12px', borderTop: '1px solid var(--border-hairline)' }}>
+      <button
+        type="button"
+        data-testid="explorer-conn-footer"
+        className={onEditConnection ? 'db-exp-foot clickable' : 'db-exp-foot'}
+        onClick={onEditConnection ? () => onEditConnection('transport') : undefined}
+        title={onEditConnection ? t('workbench.connectedFooterEditTitle') : undefined}
+      >
         <StatusDot status="up" size={6} />
         <span className="ell" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>{live
           ? t('workbench.connectedLiveFooter', { target: conn?.name ?? conn?.engine ?? '—' })
           : t('workbench.connectedFooter')}</span>
-      </div>
+        {onEditConnection && (
+          <Icon name="settings" size={11} style={{ marginLeft: 'auto', color: 'var(--text-faint)', flex: 'none' }} />
+        )}
+      </button>
     </div>
   )
 }

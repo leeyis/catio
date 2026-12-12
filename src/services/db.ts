@@ -5,6 +5,8 @@ import { classifyAiSqlExecution } from './aiSqlExecutionPolicy'
 export { getSchema, loadSchemaNamespace, preferredNamespace, searchSchemaObjects, cancelMetadataSearch, schemaColumnCatalog, invalidateSchemaCache, SCHEMA_INVALIDATED_EVENT } from './dbMetadata'
 export type { MetadataSearchResult } from './dbMetadata'
 import type { ErRelation, HistoryItem, QueryResult, ResultColumn, Snippet, TableStructure } from './types'
+import type { AuthMethod, JumpConfig } from './ssh'
+import type { DbTunnelProfile } from '../state/dbTunnelProfiles'
 import type { RedisEdit } from '../components/dbviews/redisEdit'
 
 // Transport: rpc() routes to Tauri invoke (desktop) or POST /api/invoke (server head);
@@ -21,6 +23,50 @@ export type DbType =
   | 'clickhouse' | 'elasticsearch' | 'rqlite' | 'mongodb' | 'redis'
   // Generic JDBC family (Oracle/DB2/Snowflake/…), served by the Java sidecar.
   | 'jdbc'
+
+export type DbTransportConfig =
+  | { mode: 'direct' }
+  | {
+      mode: 'sshTunnel'
+      sshHostId?: string
+      host: string
+      port: number
+      user: string
+      auth: AuthMethod
+      secret?: string
+      secondFactor?: string
+      privateKey?: string
+      jump?: JumpConfig
+      proxyCommand?: string
+      localPort?: number
+      trustHostKey?: string
+      trustJumpHostKey?: string
+    }
+  | {
+      mode: 'socks5'
+      host: string
+      port: number
+      username?: string
+      password?: string
+      localPort?: number
+    }
+  | {
+      mode: 'httpProxy'
+      host: string
+      port: number
+      username?: string
+      password?: string
+      localPort?: number
+    }
+
+export interface TransportTestResult {
+  ok: boolean
+  latencyMs: number
+  mode: string
+  localEndpoint?: string
+  targetEndpoint: string
+  hostKeyFingerprint?: string
+}
 
 export interface DbConnectArgs {
   dbType: DbType
@@ -41,6 +87,10 @@ export interface DbConnectArgs {
   caCertPath?: string
   /** 是否校验服务器证书。缺省/true=校验;false=接受无效证书(内网/测试)。 */
   sslRejectUnauthorized?: boolean
+  /** 可选传输层配置（SSH 隧道 / SOCKS5 / HTTP CONNECT）。 */
+  transport?: DbTransportConfig
+  /** 内部逻辑 TLS SNI 主机名（隧道重写 host=127.0.0.1 前保留原域名）。 */
+  tlsServerName?: string
   secret?: string
 }
 
@@ -108,17 +158,80 @@ export async function dbConnect(args: DbConnectArgs, name?: string): Promise<DbC
 }
 
 /** The non-secret subset of DbConnectArgs a saved profile carries (id/name etc. omitted). */
-export type DbConnectProfileLike = Omit<DbConnectArgs, 'secret'>
+export type DbConnectProfileLike = Omit<DbConnectArgs, 'secret' | 'transport' | 'tlsServerName'> & {
+  transport?: DbTunnelProfile | DbTransportConfig
+}
+
+function normalizeTransportForConnect(
+  raw?: DbTunnelProfile | DbTransportConfig,
+): DbTransportConfig | undefined {
+  if (!raw || raw.mode === 'direct') return undefined
+  if (raw.mode === 'sshTunnel') {
+    const r = raw as Record<string, unknown>
+    const host = typeof r.host === 'string' ? r.host : ''
+    const port = typeof r.port === 'number' && r.port > 0 ? r.port : 22
+    const user = typeof r.user === 'string' ? r.user : ''
+    const auth = (r.auth as AuthMethod | undefined) ?? { method: 'password' }
+    if (!host && !r.sshHostId) return undefined
+    return {
+      mode: 'sshTunnel',
+      ...(typeof r.sshHostId === 'string' && r.sshHostId ? { sshHostId: r.sshHostId } : {}),
+      host,
+      port,
+      user,
+      auth,
+      ...(typeof r.secret === 'string' && r.secret ? { secret: r.secret } : {}),
+      ...(typeof r.secondFactor === 'string' && r.secondFactor ? { secondFactor: r.secondFactor } : {}),
+      ...(r.jump ? { jump: r.jump as JumpConfig } : {}),
+      ...(typeof r.proxyCommand === 'string' && r.proxyCommand ? { proxyCommand: r.proxyCommand } : {}),
+      ...(typeof r.localPort === 'number' && r.localPort > 0 ? { localPort: r.localPort } : {}),
+      ...(typeof r.trustHostKey === 'string' && r.trustHostKey ? { trustHostKey: r.trustHostKey } : {}),
+      ...(typeof r.trustJumpHostKey === 'string' && r.trustJumpHostKey ? { trustJumpHostKey: r.trustJumpHostKey } : {}),
+    }
+  }
+  const r = raw as Record<string, unknown>
+  const host = typeof r.host === 'string' ? r.host : typeof r.proxyHost === 'string' ? r.proxyHost : ''
+  const defaultPort = raw.mode === 'socks5' ? 1080 : 8080
+  const port =
+    typeof r.port === 'number' && r.port > 0
+      ? r.port
+      : typeof r.proxyPort === 'number' && r.proxyPort > 0
+        ? r.proxyPort
+        : defaultPort
+  const username =
+    typeof r.username === 'string' && r.username
+      ? r.username
+      : typeof r.proxyUsername === 'string' && r.proxyUsername
+        ? r.proxyUsername
+        : undefined
+  const password = typeof r.password === 'string' && r.password ? r.password : undefined
+  const localPort = typeof r.localPort === 'number' && r.localPort > 0 ? r.localPort : undefined
+  if (!host) return undefined
+  return {
+    mode: raw.mode,
+    host,
+    port,
+    ...(username ? { username } : {}),
+    ...(password ? { password } : {}),
+    ...(localPort ? { localPort } : {}),
+  }
+}
 
 /**
- * Build the `dbConnect` args from a saved profile + an in-memory secret. Centralises
+ * Build the `dbConnect` args from a saved profile + an in-memory secret (+ optional
+ * runtime transport with resolved Vault host / transient secrets). Centralises
  * the field threading so EVERY connect path (sidebar/home direct-connect AND the
- * modal) carries the SAME fields — notably driverProfile/options AND the SSL/TLS
- * config (ssl/sslMode/caCertPath/sslRejectUnauthorized). Optional fields are omitted
- * when unset so the backend sees a clean payload (no `ssl: false` noise).
+ * modal) carries the SAME fields — driverProfile/options, SSL/TLS, AND transport.
  */
-export function dbConnectArgsFromProfile(profile: DbConnectProfileLike, secret?: string): DbConnectArgs {
+export function dbConnectArgsFromProfile(
+  profile: DbConnectProfileLike,
+  secret?: string,
+  runtimeTransport?: DbTransportConfig,
+): DbConnectArgs {
   if (isNativeFileDatabase(profile.dbType)) return { dbType: profile.dbType, host: profile.host, port: 0, user: '' }
+  const transport = runtimeTransport && runtimeTransport.mode !== 'direct'
+    ? runtimeTransport
+    : normalizeTransportForConnect(profile.transport)
   return {
     dbType: profile.dbType,
     ...(profile.driverProfile ? { driverProfile: profile.driverProfile } : {}),
@@ -131,6 +244,7 @@ export function dbConnectArgsFromProfile(profile: DbConnectProfileLike, secret?:
     ...(profile.sslMode ? { sslMode: profile.sslMode } : {}),
     ...(profile.caCertPath ? { caCertPath: profile.caCertPath } : {}),
     ...(profile.sslRejectUnauthorized === false ? { sslRejectUnauthorized: false } : {}),
+    ...(transport ? { transport } : {}),
     ...(secret ? { secret } : {}),
   }
 }
@@ -149,6 +263,19 @@ export interface TestConnResult {
 export async function testConnection(args: DbConnectArgs): Promise<TestConnResult> {
   if (!isTauri() && !isServer()) throw new Error('测试连接需要 Tauri 运行时')
   return rpc<TestConnResult>('db_test_connection', { args })
+}
+
+/**
+ * Run an ephemeral transport connectivity test (SSH tunnel / SOCKS5 / HTTP CONNECT)
+ * to `targetHost:targetPort` without creating a DB connection or leaving any port bound.
+ */
+export async function testTransport(
+  transport: DbTransportConfig,
+  targetHost: string,
+  targetPort: number,
+): Promise<TransportTestResult> {
+  if (!isTauri() && !isServer()) throw new Error('测试传输需要 Tauri 运行时')
+  return rpc<TransportTestResult>('db_test_transport', { transport, targetHost, targetPort })
 }
 
 export async function dbDisconnect(connId: string): Promise<void> {

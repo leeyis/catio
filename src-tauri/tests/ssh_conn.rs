@@ -389,3 +389,84 @@ async fn connects_to_real_openssh_when_env_set() {
         other => panic!("unexpected CATIO_TEST_OPENSSH_EXPECT={other}"),
     }
 }
+
+#[tokio::test]
+async fn jump_host_known_hosts_mismatch_is_rejected() {
+    let target = test_server::start().await;
+    let jump = test_server::start_forwarding().await;
+    let dir = tempfile::tempdir().unwrap();
+    let jump_hp = format!("{}:{}", jump.ip(), jump.port());
+    // Seed a bogus fingerprint for the jump host; target must not even be reached.
+    std::fs::write(
+        dir.path().join("known_hosts"),
+        format!("{jump_hp} SHA256:bogus-jump-fp\n"),
+    )
+    .unwrap();
+
+    let args = ConnectArgs {
+        host: target.ip().to_string(),
+        port: target.port(),
+        user: test_server::TEST_USER.into(),
+        auth: AuthMethod::Password,
+        secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
+        jump: Some(catio_lib::ssh::conn::JumpSpec {
+            host: jump.ip().to_string(),
+            port: jump.port(),
+            user: test_server::TEST_USER.into(),
+            auth: AuthMethod::Password,
+            secret: Some(test_server::TEST_PW.into()),
+            second_factor: None,
+        }),
+    };
+    let res = connect_checked(&args, Some(dir.path())).await;
+    assert!(
+        matches!(res, Err(catio_lib::ssh::SshError::HostKeyMismatch)),
+        "mismatched jump host key must fail with HostKeyMismatch"
+    );
+}
+
+#[tokio::test]
+async fn jump_host_unknown_marks_connection_untrusted_even_when_target_is_known() {
+    let target = test_server::start().await;
+    let jump = test_server::start_forwarding().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // Learn target fingerprint and trust ONLY target (NOT jump)
+    let target_only = ConnectArgs {
+        host: target.ip().to_string(),
+        port: target.port(),
+        user: test_server::TEST_USER.into(),
+        auth: AuthMethod::Password,
+        secret: Some(test_server::TEST_PW.into()),
+        second_factor: None,
+        jump: None,
+    };
+    let (h, target_fp, _, _, _) = connect_checked(&target_only, None).await.unwrap();
+    let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    std::fs::write(
+        dir.path().join("known_hosts"),
+        format!("{}:{} {target_fp}\n", target.ip(), target.port()),
+    )
+    .unwrap();
+
+    let args = ConnectArgs {
+        jump: Some(catio_lib::ssh::conn::JumpSpec {
+            host: jump.ip().to_string(),
+            port: jump.port(),
+            user: test_server::TEST_USER.into(),
+            auth: AuthMethod::Password,
+            secret: Some(test_server::TEST_PW.into()),
+            second_factor: None,
+        }),
+        ..target_only
+    };
+    let (handle, _fp, _, jump_h, trusted) = connect_checked(&args, Some(dir.path()))
+        .await
+        .expect("unknown jump host should connect with trusted=false");
+    assert!(!trusted, "unknown jump host must yield trusted=false");
+    let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    if let Some(jh) = jump_h {
+        let _ = jh.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
+}

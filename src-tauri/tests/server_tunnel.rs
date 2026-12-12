@@ -164,3 +164,124 @@ async fn tunnel_open_list_close_is_per_user_isolated() {
     let (_, body) = invoke(&admin, &base, "tunnel_list", json!({})).await;
     assert_eq!(body.as_array().unwrap().len(), 0, "admin's tunnel should be gone after close: {body}");
 }
+
+/// 双非 admin 用户 (`alice_and_bob`)：Alice 经 Web 建立活跃本地隧道回环端口后，
+/// Bob 不能经 `db_connect` / `db_test_connection` 蹭连 Alice 的 `127.0.0.1:<tunnel_port>`。
+#[tokio::test]
+async fn bob_cannot_piggyback_on_alices_loopback_tunnel_port() {
+    let ssh = test_server::start_forwarding().await;
+    let base = start().await;
+
+    // Bootstrap admin, then create two non-admin users: alice and bob.
+    let admin = jar();
+    invoke(&admin, &base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
+    let alice = jar();
+    invoke(&alice, &base, "auth_register", json!({ "username": "alice", "password": "secret123" })).await;
+    let bob = jar();
+    invoke(&bob, &base, "auth_register", json!({ "username": "bob", "password": "secret123" })).await;
+
+    // Spin up a mock rqlite HTTP server reachable via Alice's SSH tunnel.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let db_target = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"results":[{"columns":["1"],"types":["integer"],"values":[[1]]}]}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Alice opens an SSH session + L forward to db_target on an ephemeral loopback port.
+    let alice_sid = ssh_connect(&alice, &base, &ssh).await;
+    let (st, tid_val) = invoke(
+        &alice,
+        &base,
+        "tunnel_open",
+        json!({ "sessionId": alice_sid, "spec": { "kind": "L", "bind": "127.0.0.1:0", "target": db_target.to_string() } }),
+    ).await;
+    assert_eq!(st, 200, "alice tunnel_open failed: {tid_val}");
+    let tid = tid_val.as_str().unwrap().to_string();
+
+    // Extract Alice's bound local loopback port from tunnel_list.
+    let (_, list) = invoke(&alice, &base, "tunnel_list", json!({})).await;
+    let bind_str = list.as_array().unwrap()[0]["bind"].as_str().unwrap().to_string();
+    let alice_port: u16 = bind_str.rsplit_once(':').unwrap().1.parse().unwrap();
+
+    // Bob attempts to piggyback on Alice's loopback tunnel port via db_connect & db_test_connection → DENIED!
+    for cmd in ["db_connect", "db_test_connection"] {
+        let (st, body) = invoke(&bob, &base, cmd, json!({
+            "args": {
+                "dbType": "rqlite",
+                "host": "127.0.0.1",
+                "port": alice_port,
+                "user": "",
+            }
+        })).await;
+        assert_eq!(st, 400, "bob must be blocked from piggybacking on alice's tunnel port via {cmd}: {body}");
+        assert!(
+            body["error"].as_str().unwrap_or("").to_lowercase().contains("denied")
+                || body["error"].as_str().unwrap_or("").to_lowercase().contains("tunnel"),
+            "unexpected error for bob piggyback attempt: {body}"
+        );
+    }
+
+    // Alice herself CAN connect to her own tunnel port.
+    let (st, body) = invoke(&alice, &base, "db_test_connection", json!({
+        "args": {
+            "dbType": "rqlite",
+            "host": "127.0.0.1",
+            "port": alice_port,
+            "user": "",
+        }
+    })).await;
+    assert_eq!(st, 200, "alice must be allowed to connect through her own tunnel port: {body}");
+
+    // Also verify Alice's DB transport tunnel forces local_port=0 (never binds requested fixed port 19999)
+    // and enforces per-user known_hosts TOFU over Web /api/invoke.
+    let (st, body) = invoke(&alice, &base, "db_test_transport", json!({
+        "transport": {
+            "mode": "sshTunnel",
+            "host": ssh.ip().to_string(),
+            "port": ssh.port(),
+            "user": test_server::TEST_USER,
+            "auth": { "method": "password" },
+            "secret": test_server::TEST_PW,
+            "localPort": 19999,
+        },
+        "targetHost": db_target.ip().to_string(),
+        "targetPort": db_target.port(),
+    })).await;
+    assert_eq!(st, 400, "first db_test_transport must return HostKeyUnknown: {body}");
+    assert_eq!(body["kind"], "HostKeyUnknown", "{body}");
+    let fp = body["details"]["fingerprint"].as_str().expect("fingerprint in details").to_string();
+
+    let (st, body) = invoke(&alice, &base, "db_test_transport", json!({
+        "transport": {
+            "mode": "sshTunnel",
+            "host": ssh.ip().to_string(),
+            "port": ssh.port(),
+            "user": test_server::TEST_USER,
+            "auth": { "method": "password" },
+            "secret": test_server::TEST_PW,
+            "localPort": 19999,
+            "trustHostKey": fp,
+        },
+        "targetHost": db_target.ip().to_string(),
+        "targetPort": db_target.port(),
+    })).await;
+    assert_eq!(st, 200, "trusted db_test_transport should succeed: {body}");
+    assert_ne!(
+        body["localEndpoint"].as_str().unwrap_or(""),
+        "127.0.0.1:19999",
+        "web server must force local_port = 0"
+    );
+
+    let (st, _) = invoke(&alice, &base, "tunnel_close", json!({ "tunnelId": tid })).await;
+    assert_eq!(st, 200);
+}

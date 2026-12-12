@@ -36,6 +36,13 @@ pub struct ConnectArgs {
     /// （自签/过期/主机名不符），用于内网/测试环境。
     #[serde(default)]
     pub ssl_reject_unauthorized: Option<bool>,
+    /// 可选传输层配置（SSH 隧道 / SOCKS5 / HTTP CONNECT）。内部凭据仅内存、Debug 全脱敏。
+    #[serde(default)]
+    pub transport: Option<crate::db::transport::DbTransportConfig>,
+    /// 内部逻辑字段：隧道将 `host` 重写为 `127.0.0.1` 前保留原始目标主机名，
+    /// 供 `verify-full` TLS SNI 与证书主机名校验使用。
+    #[serde(default)]
+    pub tls_server_name: Option<String>,
 }
 
 // Hand-written Debug that redacts the secret (mirrors ssh/conn.rs ConnectArgs),
@@ -55,6 +62,8 @@ impl std::fmt::Debug for ConnectArgs {
             .field("ssl_mode", &self.ssl_mode)
             .field("ca_cert_path", &self.ca_cert_path)
             .field("ssl_reject_unauthorized", &self.ssl_reject_unauthorized)
+            .field("transport", &self.transport)
+            .field("tls_server_name", &self.tls_server_name)
             .finish()
     }
 }
@@ -512,6 +521,8 @@ mod tests {
             ssl_mode: Some("require".into()),
             ca_cert_path: None,
             ssl_reject_unauthorized: None,
+            transport: None,
+            tls_server_name: None,
         };
         let dbg = format!("{:?}", args);
         assert!(!dbg.contains("topsecret"), "secret 不得泄漏到 Debug");
@@ -519,8 +530,8 @@ mod tests {
     }
 }
 
-/// 按 db_type 建立驱动。后续每加一个引擎在此加一臂。
-pub async fn connect(args: &ConnectArgs) -> Result<Arc<dyn Driver>, DbError> {
+/// 内部直连驱动构建（不建传输层；由 `connect_managed` 在重写 `host:port` 后调用）。
+async fn connect_raw(args: &ConnectArgs) -> Result<Arc<dyn Driver>, DbError> {
     match args.db_type {
         DatabaseType::Postgres =>
             Ok(Arc::new(crate::db::drivers::postgres::PostgresDriver::connect(args).await?)),
@@ -545,4 +556,27 @@ pub async fn connect(args: &ConnectArgs) -> Result<Arc<dyn Driver>, DbError> {
         DatabaseType::Jdbc =>
             Ok(Arc::new(crate::db::drivers::jdbc::JdbcDriver::connect(args).await?)),
     }
+}
+
+/// 按 `db_type` 与可选 `transport` 建立托管驱动（隧道生命周期与驱动及所有 forked query session 绑定）。
+pub async fn connect_managed(
+    args: &ConnectArgs,
+    known_hosts_dir: Option<&std::path::Path>,
+) -> Result<crate::db::transport::ManagedDriver, DbError> {
+    let (effective, transport) =
+        crate::db::transport::establish_for_args(args, known_hosts_dir).await?;
+    let inner = connect_raw(&effective).await?;
+    Ok(crate::db::transport::ManagedDriver::new(inner, transport))
+}
+
+/// 按 db_type 建立驱动。后续每加一个引擎在此加一臂。
+pub async fn connect(args: &ConnectArgs) -> Result<Arc<dyn Driver>, DbError> {
+    if args
+        .transport
+        .as_ref()
+        .is_some_and(|t| !matches!(t, crate::db::transport::DbTransportConfig::Direct))
+    {
+        return Ok(Arc::new(connect_managed(args, None).await?));
+    }
+    connect_raw(args).await
 }

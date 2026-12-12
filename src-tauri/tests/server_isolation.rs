@@ -101,3 +101,131 @@ async fn live_connection_ownership_gate_blocks_cross_user_use() {
     // and an admin may use ANY connection (management) — already covered: admin owns it. A second
     // admin would also pass via the is_admin bypass.
 }
+
+/// Two non-admin users (`alice` and `bob`), each with their own cookie jar, bootstrapped by an admin.
+async fn alice_and_bob(base: &str) -> (reqwest::Client, reqwest::Client) {
+    let admin = jar();
+    invoke(&admin, base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
+    let alice = jar();
+    invoke(&alice, base, "auth_register", json!({ "username": "alice", "password": "secret123" })).await;
+    let bob = jar();
+    invoke(&bob, base, "auth_register", json!({ "username": "bob", "password": "secret123" })).await;
+    (alice, bob)
+}
+
+#[tokio::test]
+async fn web_transport_rejects_proxy_command_and_key_path() {
+    let base = start().await;
+    let (alice, _bob) = alice_and_bob(&base).await;
+
+    // 1. ProxyCommand rejected on db_connect / db_test_connection / db_test_transport
+    let proxy_cmd_transport = json!({
+        "mode": "sshTunnel",
+        "host": "127.0.0.1",
+        "port": 22,
+        "user": "ops",
+        "auth": { "method": "password" },
+        "proxyCommand": "nc %h %p"
+    });
+    for cmd in ["db_connect", "db_test_connection"] {
+        let (st, body) = invoke(&alice, &base, cmd, json!({
+            "args": {
+                "dbType": "postgres",
+                "host": "10.0.0.5",
+                "port": 5432,
+                "user": "pg",
+                "transport": proxy_cmd_transport,
+            }
+        })).await;
+        assert_eq!(st, 400, "{cmd} must reject proxyCommand in web mode: {body}");
+        assert_eq!(body["kind"], "Unsupported", "{body}");
+    }
+    let (st, body) = invoke(&alice, &base, "db_test_transport", json!({
+        "transport": proxy_cmd_transport,
+        "targetHost": "10.0.0.5",
+        "targetPort": 5432,
+    })).await;
+    assert_eq!(st, 400, "db_test_transport must reject proxyCommand: {body}");
+    assert_eq!(body["kind"], "Unsupported", "{body}");
+
+    // 2. Server filesystem keyPath rejected on primary and jump SSH auth
+    let key_path_transport = json!({
+        "mode": "sshTunnel",
+        "host": "127.0.0.1",
+        "port": 22,
+        "user": "ops",
+        "auth": { "method": "keyFile", "path": "/etc/passwd" }
+    });
+    let (st, body) = invoke(&alice, &base, "db_test_transport", json!({
+        "transport": key_path_transport,
+        "targetHost": "10.0.0.5",
+        "targetPort": 5432,
+    })).await;
+    assert_eq!(st, 400, "web mode must reject keyFile path: {body}");
+    assert_eq!(body["kind"], "Unsupported", "{body}");
+
+    let jump_key_transport = json!({
+        "mode": "sshTunnel",
+        "host": "127.0.0.1",
+        "port": 22,
+        "user": "ops",
+        "auth": { "method": "password" },
+        "jump": {
+            "host": "127.0.0.1",
+            "port": 22,
+            "user": "jump",
+            "auth": { "method": "keyFile", "path": "/root/.ssh/id_rsa" }
+        }
+    });
+    let (st, body) = invoke(&alice, &base, "db_test_transport", json!({
+        "transport": jump_key_transport,
+        "targetHost": "10.0.0.5",
+        "targetPort": 5432,
+    })).await;
+    assert_eq!(st, 400, "web mode must reject jump keyFile path: {body}");
+    assert_eq!(body["kind"], "Unsupported", "{body}");
+}
+
+#[tokio::test]
+async fn bob_cannot_reference_alices_ssh_host_id() {
+    let base = start().await;
+    let (alice, bob) = alice_and_bob(&base).await;
+
+    // Alice saves her own SSH bastion host in store="connections"
+    let (st, _) = invoke(&alice, &base, "store_set", json!({
+        "store": "connections",
+        "itemId": "alice-bastion",
+        "payload": { "id": "alice-bastion", "name": "alice-bastion", "host": "10.0.0.9", "port": 22, "user": "alice" }
+    })).await;
+    assert_eq!(st, 200);
+
+    // Bob tries to reference Alice's sshHostId in db_connect and db_test_transport → denied!
+    let bad_transport = json!({
+        "mode": "sshTunnel",
+        "sshHostId": "alice-bastion",
+        "host": "10.0.0.9",
+        "port": 22,
+        "user": "alice",
+        "auth": { "method": "password" },
+        "secret": "pw"
+    });
+    let (st, body) = invoke(&bob, &base, "db_test_transport", json!({
+        "transport": bad_transport,
+        "targetHost": "10.0.0.5",
+        "targetPort": 5432,
+    })).await;
+    assert_eq!(st, 400, "bob must not reference alice's sshHostId: {body}");
+    assert_eq!(body["kind"], "NotFound", "{body}");
+
+    let (st, body) = invoke(&bob, &base, "db_connect", json!({
+        "args": {
+            "dbType": "postgres",
+            "host": "10.0.0.5",
+            "port": 5432,
+            "user": "pg",
+            "transport": bad_transport,
+        }
+    })).await;
+    assert_eq!(st, 400, "bob db_connect must not reference alice's sshHostId: {body}");
+    assert_eq!(body["kind"], "NotFound", "{body}");
+}

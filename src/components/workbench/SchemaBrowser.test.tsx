@@ -228,4 +228,17 @@ describe('SchemaBrowser', () => {
     expect(screen.getByTitle('已复制')).toBeInTheDocument()
     expect(screen.getAllByTitle('复制名称')).toHaveLength(2)
   })
+
+  it('clicking Explorer connection footer triggers onEditConnection("transport")', () => {
+    const onEdit = vi.fn()
+    render(
+      <LanguageProvider><DataProvider>
+        <SchemaBrowser onPick={noop} active={null} onNewQuery={noop} onOpenER={noop}
+          onEditConnection={onEdit}
+          erActive={false} sqlActive={false} schemas={NS} conn={CONN} live />
+      </DataProvider></LanguageProvider>,
+    )
+    fireEvent.click(screen.getByTestId('explorer-conn-footer'))
+    expect(onEdit).toHaveBeenCalledWith('transport')
+  })
 })

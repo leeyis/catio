@@ -1,7 +1,7 @@
 use catio_lib::db::{driver::{connect, ConnectArgs}, sql_file::{SqlStatementSplitter, SqlParsingOptions}, DatabaseType};
 use serde_json::json;
 fn args(db_type: DatabaseType) -> ConnectArgs { ConnectArgs { db_type, host: ":memory:".into(), port: 0, user: String::new(), database: None,
-    driver_profile: None, options: None, secret: None, ssl: false, ssl_mode: None, ca_cert_path: None, ssl_reject_unauthorized: None } }
+    driver_profile: None, options: None, secret: None, ssl: false, ssl_mode: None, ca_cert_path: None, ssl_reject_unauthorized: None, transport: None, tls_server_name: None } }
 fn fragmented(source: &str, engine: DatabaseType) -> Vec<String> {
     let mut splitter = SqlStatementSplitter::with_options(SqlParsingOptions::for_database_type(engine)); let mut statements = Vec::new();
     for ch in source.chars() { statements.extend(splitter.push_chunk(&ch.to_string())); }

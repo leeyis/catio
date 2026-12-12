@@ -49,6 +49,36 @@ impl Drop for PgCancelOnDrop {
     }
 }
 
+/// Wraps `MakeRustlsConnect` so tunneled connections (`host = 127.0.0.1`) still send
+/// the original `tls_server_name` as TLS SNI and verify the server certificate against it.
+#[derive(Clone)]
+struct SniOverrideMakeTlsConnect {
+    inner: tokio_postgres_rustls::MakeRustlsConnect,
+    server_name: Option<String>,
+}
+
+impl<S> tokio_postgres::tls::MakeTlsConnect<S> for SniOverrideMakeTlsConnect
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    tokio_postgres_rustls::MakeRustlsConnect: tokio_postgres::tls::MakeTlsConnect<S>,
+{
+    type Stream = <tokio_postgres_rustls::MakeRustlsConnect as tokio_postgres::tls::MakeTlsConnect<S>>::Stream;
+    type TlsConnect = <tokio_postgres_rustls::MakeRustlsConnect as tokio_postgres::tls::MakeTlsConnect<S>>::TlsConnect;
+    type Error = <tokio_postgres_rustls::MakeRustlsConnect as tokio_postgres::tls::MakeTlsConnect<S>>::Error;
+
+    fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        let sni = self
+            .server_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(domain);
+        <tokio_postgres_rustls::MakeRustlsConnect as tokio_postgres::tls::MakeTlsConnect<S>>::make_tls_connect(
+            &mut self.inner,
+            sni,
+        )
+    }
+}
+
 impl PostgresDriver {
     pub async fn connect(args: &ConnectArgs) -> Result<Self, DbError> {
         let dbname = args.database.clone()
@@ -75,7 +105,10 @@ impl PostgresDriver {
         } else {
             let tls_config = build_tls_config(args)
                 .map_err(|e| DbError::ConnectFailed(e))?;
-            let connector = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
+            let connector = SniOverrideMakeTlsConnect {
+                inner: tokio_postgres_rustls::MakeRustlsConnect::new(tls_config),
+                server_name: args.tls_server_name.clone(),
+            };
             let mgr = Manager::from_config(cfg, connector, ManagerConfig {
                 recycling_method: RecyclingMethod::Fast,
             });
@@ -487,6 +520,8 @@ mod tls_tests {
             ssl_mode: None,
             ca_cert_path: None,
             ssl_reject_unauthorized: None,
+            transport: None,
+            tls_server_name: None,
         }
     }
 

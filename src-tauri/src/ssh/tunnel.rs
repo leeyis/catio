@@ -212,6 +212,87 @@ where
     let _ = w.shutdown().await;
 }
 
+/// 可测试核心：在已认证的 `russh::client::Handle` 上开启一条本地（L）转发，由调用方传入
+/// `CancellationToken` 统一控制 accept 循环与所有活跃桥接任务的终止。
+///
+/// 供 `db::transport`（DB-over-SSH 隧道）复用：不依赖 `SessionManager`，取消令牌触发时立即
+/// 停止监听、断开所有在途桥接并释放本地端口。
+pub async fn open_local_forward_on_handle(
+    ssh_handle: Arc<russh::client::Handle<crate::ssh::conn::ClientHandler>>,
+    bind: &str,
+    target: &str,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<LocalForward, SshError> {
+    let (target_host, target_port) = parse_target(target)?;
+
+    let listener = TcpListener::bind(bind)
+        .await
+        .map_err(|e| SshError::Tunnel(format!("bind {bind}: {e}")))?;
+    let bind_addr = listener
+        .local_addr()
+        .map_err(|e| SshError::Tunnel(e.to_string()))?;
+
+    let id = TUN_IDS.next();
+    let up = Arc::new(AtomicU64::new(0));
+    let down = Arc::new(AtomicU64::new(0));
+
+    let up_loop = up.clone();
+    let down_loop = down.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (inbound, _peer) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = listener.accept() => match res {
+                    Ok(v) => v,
+                    Err(_) => break,
+                },
+            };
+            let host = target_host.clone();
+            let port = target_port;
+            let ssh_handle = ssh_handle.clone();
+            let up = up_loop.clone();
+            let down = down_loop.clone();
+            let conn_cancel = cancel.clone();
+            tokio::spawn(async move {
+                let channel = tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => return,
+                    res = ssh_handle.channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0) => match res {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    },
+                };
+                let stream = channel.into_stream();
+                let (ri, wi) = tokio::io::split(inbound);
+                let (rc, wc) = tokio::io::split(stream);
+                let up_task = tokio::spawn(copy_counting(ri, wc, up));
+                let down_task = tokio::spawn(copy_counting(rc, wi, down));
+                let up_abort = up_task.abort_handle();
+                let down_abort = down_task.abort_handle();
+                tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => {
+                        up_abort.abort();
+                        down_abort.abort();
+                    }
+                    _ = async {
+                        let _ = tokio::join!(up_task, down_task);
+                    } => {}
+                }
+            });
+        }
+    });
+
+    Ok(LocalForward {
+        id,
+        bind_addr,
+        up,
+        down,
+        abort: handle.abort_handle(),
+    })
+}
+
 /// 可测试核心：开启一条本地（L）转发。
 ///
 /// - 在 `bind` 上绑定一个 TCP 监听器（支持 "127.0.0.1:0" → OS 选端口，返回真实地址）。

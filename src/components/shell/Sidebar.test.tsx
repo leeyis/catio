@@ -110,3 +110,51 @@ describe('Sidebar footer auth state', () => {
     expect(screen.queryByText('未设登录密码')).toBeNull()
   })
 })
+
+describe('Sidebar Vault context menu', () => {
+  it('opens right-click menu on DB and Host rows with direct open, edit, favorite, and new actions', () => {
+    const dbConn: Connection = {
+      id: 'db-ctx-1',
+      group: '',
+      kind: 'db',
+      name: 'prod-orders',
+      sub: 'postgres · 10.0.1.10:5432',
+      icon: 'database',
+      engine: 'postgres',
+      status: 'idle',
+    }
+    const onDirectOpen = vi.fn()
+    const onEdit = vi.fn()
+    const onNew = vi.fn()
+    wrap(
+      <Sidebar
+        conns={[dbConn, CONN]}
+        filter="db"
+        onOpen={() => {}}
+        onDetail={() => {}}
+        onDirectConnect={onDirectOpen}
+        onEditConnection={onEdit}
+        onNewConnection={onNew}
+      />,
+    )
+
+    fireEvent.contextMenu(screen.getByText('prod-orders'))
+    const menu = screen.getByTestId('vault-context-menu')
+    expect(menu).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: '打开数据库' })).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: '编辑连接' })).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: '收藏' })).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: '新建连接' })).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('menuitem', { name: '编辑连接' }))
+    expect(onEdit).toHaveBeenCalledWith(dbConn)
+
+    fireEvent.contextMenu(screen.getByText('prod-orders'))
+    fireEvent.click(screen.getByRole('menuitem', { name: '打开数据库' }))
+    expect(onDirectOpen).toHaveBeenCalledWith(dbConn)
+
+    fireEvent.contextMenu(screen.getByText('prod-orders'))
+    fireEvent.click(screen.getByRole('menuitem', { name: '新建连接' }))
+    expect(onNew).toHaveBeenCalledWith('db')
+  })
+})

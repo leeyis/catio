@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import type { DbConnectArgs, DbConnectResult, DbCapabilities } from '../services/db'
 import { isNativeFileDatabase } from '../services/dbConnectionPolicy'
+import { sanitizeTunnelProfile, type DbTunnelProfile } from './dbTunnelProfiles'
 import type { Connection } from '../services/types'
 import { storeLoad, storeUpsert, storeRemove, onStoresChanged, type StoreItem } from '../services/userStore'
 
@@ -24,7 +25,7 @@ export function generateProfileId(): string {
 // ---- Persisted connection profiles (localStorage) ----
 
 /** Connection profile = connect args minus the secret (never persisted). */
-export type DbProfile = Omit<DbConnectArgs, 'secret'> & StoreItem & {
+export type DbProfile = Omit<DbConnectArgs, 'secret' | 'transport' | 'tlsServerName'> & StoreItem & {
   id: string
   name: string
   /** Optional vault group id; defaults to DEFAULT_DB_GROUP when rendered. */
@@ -39,6 +40,8 @@ export type DbProfile = Omit<DbConnectArgs, 'secret'> & StoreItem & {
   /** 自动扫描导入的「草稿」连接：识别到该库但凭证字典未命中，未验证可登录。
    *  侧栏标「需要认证」，首连需手动补密码；成功连接后清除。 */
   needsAuth?: boolean
+  /** Optional non-secret SSH tunnel / proxy transport config (zero secrets persisted). */
+  transport?: DbTunnelProfile
 }
 
 export function listDbConnections(): DbProfile[] {
@@ -46,7 +49,17 @@ export function listDbConnections(): DbProfile[] {
 }
 
 export function saveDbConnection(p: DbProfile): void {
-  storeUpsert(STORE, KEY, p)
+  // Defensive sanitization: strip any accidental runtime secret or transport credentials before persistence.
+  const { secret: _dropSecret, tlsServerName: _dropSni, transport: rawTransport, ...rest } = p as DbProfile & {
+    secret?: unknown
+    tlsServerName?: unknown
+  }
+  const cleanTransport = isNativeFileDatabase(p.dbType) ? undefined : sanitizeTunnelProfile(rawTransport)
+  const sanitized: DbProfile = {
+    ...rest,
+    ...(cleanTransport ? { transport: cleanTransport } : {}),
+  }
+  storeUpsert(STORE, KEY, sanitized)
   notify()
 }
 

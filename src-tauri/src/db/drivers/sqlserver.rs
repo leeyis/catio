@@ -105,7 +105,14 @@ impl SqlServerDriver {
         let database = args.database.clone();
 
         let mut config = Config::new();
-        config.host(&host);
+        // Use original logical hostname for TLS SNI when tunneled through 127.0.0.1:<local_port>,
+        // while dialing the actual TCP socket at (args.host, args.port).
+        config.host(
+            args.tls_server_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&host),
+        );
         config.port(port);
         config.authentication(AuthMethod::sql_server(&user, &pass));
         if let Some(db) = &database {
@@ -119,7 +126,7 @@ impl SqlServerDriver {
             SqlServerTrust::Verify => {}
         }
 
-        let tcp = TcpStream::connect(config.get_addr())
+        let tcp = TcpStream::connect((host.as_str(), port))
             .await
             .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
         let tcp=tcp.into_std().map_err(|e|DbError::ConnectFailed(e.to_string()))?;
@@ -181,6 +188,8 @@ mod trust_tests {
             ssl_mode: None,
             ca_cert_path: None,
             ssl_reject_unauthorized: None,
+            transport: None,
+            tls_server_name: None,
         }
     }
 

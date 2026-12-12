@@ -233,6 +233,7 @@ pub fn run() {
             automation::commands::automation_read_skill_file,
             db::commands::db_connect,
             db::commands::db_test_connection,
+            db::commands::db_test_transport,
             db::commands::db_disconnect,
             db::commands::db_query,
             db::commands::db_cancel_query,

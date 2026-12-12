@@ -514,6 +514,8 @@ mod uri_tests {
             ssl_mode: None,
             ca_cert_path: None,
             ssl_reject_unauthorized: None,
+            transport: None,
+            tls_server_name: None,
         }
     }
 

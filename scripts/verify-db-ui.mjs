@@ -212,7 +212,7 @@ const SEED_HOST_PROFILES = [
     host: '10.0.0.1',
     port: 22,
     user: 'ops',
-    auth: 'key',
+    auth: { method: 'password' },
     proto: 'ssh',
     group: 'grp-prod',
   },
@@ -272,6 +272,8 @@ function createRpcHandler() {
         }
       case 'db_test_connection':
         return { version: 'PostgreSQL 16.2', latencyMs: 4 }
+      case 'db_test_transport':
+        return { ok: true, latencyMs: 6, message: 'SSH tunnel verified via 10.0.0.1:22' }
       case 'db_disconnect':
         return null
       case 'db_schema_catalog':
@@ -728,11 +730,11 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
     await page.waitForSelector('[data-modal-backdrop="true"]', { timeout: 5000 })
     await page.waitForSelector('.engine-glyph', { timeout: 5000 })
 
-    // Ensure SSL checkbox is visible in DB mode (it lives in NewConnectionModal)
+    // Verify DB create basic tab (backdrop, EngineGlyph, group <select>, Vault rows)
     const modalCheck = await evaluateUiInvariants(page, {
       theme,
       expectModal: true,
-      expectCheckbox: true,
+      expectCheckbox: false,
       expectEngineGlyph: true,
       expectSelects: true,
       expectConnRows: true,
@@ -743,14 +745,211 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
     agg.leftStripes += modalCheck.metrics.leftStripes
     agg.wcagFailures += modalCheck.metrics.wcagFailures
 
+    // Capture Create-DB basic view BEFORE switching sub-tabs so screenshot shows pristine initial state
     if (screenshotsDir && viewport.width === 1440) {
       fs.mkdirSync(screenshotsDir, { recursive: true })
-      await page.screenshot({ path: path.join(screenshotsDir, `wu03-${mode}-${theme}-modal.png`) })
+      const prefix = suite === 'wave0-conn' ? 'wu01' : 'wu03'
+      await page.screenshot({ path: path.join(screenshotsDir, `${prefix}-${mode}-${theme}-modal-new-db.png`), animations: 'disabled' })
+    }
+
+    // Verify SSL / TLS tab custom checkbox (appearance: none)
+    await page.locator('[data-testid="db-tab-ssl"]').click()
+    const sslCheckbox = page.locator('[data-testid="conn-modal"] input[type="checkbox"]').first()
+    await sslCheckbox.check()
+    const sslCheck = await evaluateUiInvariants(page, {
+      theme,
+      expectModal: true,
+      expectCheckbox: true,
+      expectEngineGlyph: false,
+      expectSelects: false,
+      expectConnRows: true,
+    })
+    await sslCheckbox.uncheck()
+    allFailures.push(...sslCheck.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/modal-ssl] ${f}`))
+    agg.selectArrowsMissing += sslCheck.metrics.selectArrowsMissing
+    agg.fallbackIcons += sslCheck.metrics.fallbackIcons
+    agg.leftStripes += sslCheck.metrics.leftStripes
+    agg.wcagFailures += sslCheck.metrics.wcagFailures
+
+    await page.locator('[data-testid="db-tab-basic"]').click()
+
+    const runWave0Conn = suite === 'wave0-conn' || suite === 'wave0' || suite === 'all'
+    if (runWave0Conn) {
+      // 1a. Modal shell geometry + transparent 4 sub-tabs + kind-cards height stability (<= 1px)
+      const shellCheck = await page.evaluate(() => {
+        const errs = []
+        const card = document.querySelector('[data-testid="conn-modal"]')
+        if (!card) {
+          errs.push('missing [data-testid="conn-modal"]')
+        } else {
+          const rect = card.getBoundingClientRect()
+          if (rect.width < 580 || rect.width > 624) {
+            errs.push(`modal width=${Math.round(rect.width)}px outside expected ~620px`)
+          }
+          const radius = getComputedStyle(card).borderRadius
+          if (!radius.startsWith('18px')) {
+            errs.push(`modal borderRadius=${radius}, expected 18px`)
+          }
+        }
+        const subtabs = document.querySelector('[data-testid="db-subtabs"]')
+        if (!subtabs) {
+          errs.push('missing [data-testid="db-subtabs"]')
+        } else {
+          const bg = getComputedStyle(subtabs).backgroundColor
+          if (bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+            errs.push(`db-subtabs background is "${bg}", expected transparent`)
+          }
+          const tabs = subtabs.querySelectorAll('[role="tab"]')
+          if (tabs.length !== 4) {
+            errs.push(`db-subtabs has ${tabs.length} tabs, expected 4`)
+          }
+        }
+        const kindBox = document.querySelector('[data-testid="kind-cards"]')
+        const hDb = kindBox ? kindBox.getBoundingClientRect().height : 0
+        return { errs, hDb }
+      })
+      allFailures.push(...shellCheck.errs.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave0-conn] ${f}`))
+
+      // Switch to Host mode & check height stability <= 1px + no DB sub-tabs + Web protocol filtering
+      await page.locator('[data-testid="kind-card-host"]').click()
+      const hostInfo = await page.evaluate((hDb) => {
+        const errs = []
+        const kindBox = document.querySelector('[data-testid="kind-cards"]')
+        const hHost = kindBox ? kindBox.getBoundingClientRect().height : 0
+        if (Math.abs(hHost - hDb) > 1) {
+          errs.push(`kind-cards height shifted by ${Math.abs(hHost - hDb).toFixed(2)}px (${hDb.toFixed(1)} -> ${hHost.toFixed(1)})`)
+        }
+        if (document.querySelector('[data-testid="db-subtabs"]')) {
+          errs.push('Host mode must not render DB sub-tabs')
+        }
+        const modalText = document.querySelector('[data-testid="conn-modal"]')?.textContent || ''
+        return { errs, modalText }
+      }, shellCheck.hDb)
+      allFailures.push(...hostInfo.errs.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave0-conn:host] ${f}`))
+      if (mode === 'server') {
+        for (const forbidden of ['RDP', 'Serial']) {
+          if (await page.locator('[data-testid="conn-modal"] button', { hasText: new RegExp(`^${forbidden}$`) }).count() > 0) {
+            allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-conn:host] Web mode must hide ${forbidden} protocol`)
+          }
+        }
+      }
+      const hostInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...hostInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave0-conn:host] ${f}`))
+      agg.selectArrowsMissing += hostInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += hostInv.metrics.fallbackIcons
+      agg.leftStripes += hostInv.metrics.leftStripes
+      agg.wcagFailures += hostInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        await page.screenshot({ path: path.join(screenshotsDir, `wu01-${mode}-${theme}-modal-new-host.png`), animations: 'disabled' })
+      }
+
+      // Switch back to DB mode → open SSH / Proxy tab
+      await page.locator('[data-testid="kind-card-db"]').click()
+      await page.locator('[data-testid="db-tab-transport"]').click()
+      await page.locator('[data-testid="transport-enable-toggle"] [role="switch"]').click()
+      await page.waitForSelector('[data-testid="transport-route-preview"]', { timeout: 5000 })
+
+      const checkRouteNoHardcodedIp = async (label, expectedSubstr) => {
+        const text = (await page.locator('[data-testid="transport-route-preview"]').textContent()) || ''
+        if (text.includes('10.0.4.2')) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-conn:${label}] route preview contains hardcoded 10.0.4.2: ${text}`)
+        }
+        if (!text.includes('<host>:')) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-conn:${label}] unfilled host should display <host>:<port>, got: ${text}`)
+        }
+        if (expectedSubstr && !text.includes(expectedSubstr)) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-conn:${label}] route preview missing "${expectedSubstr}", got: ${text}`)
+        }
+      }
+
+      // Mode 1: SSH Tunnel (reusing seeded Vault host prod-bastion)
+      await checkRouteNoHardcodedIp('ssh-reuse', 'prod-bastion:22')
+      // Click Test Transport and verify db_test_transport response renders
+      await page.locator('[data-testid="btn-test-transport"]').click()
+      await page.locator('[data-testid="btn-test-transport"]', { hasText: /6\s*ms/ }).waitFor({ state: 'visible', timeout: 5000 })
+
+      const transportInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...transportInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave0-conn:transport] ${f}`))
+      agg.selectArrowsMissing += transportInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += transportInv.metrics.fallbackIcons
+      agg.leftStripes += transportInv.metrics.leftStripes
+      agg.wcagFailures += transportInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        await page.screenshot({ path: path.join(screenshotsDir, `wu01-${mode}-${theme}-modal-transport.png`), animations: 'disabled' })
+      }
+
+      // Mode 2: SOCKS5
+      await page.locator('[data-testid="conn-modal"] button', { hasText: /^SOCKS5$/ }).click()
+      await checkRouteNoHardcodedIp('socks5', 'SOCKS5')
+
+      // Mode 3: HTTP Proxy
+      await page.locator('[data-testid="conn-modal"] button', { hasText: /HTTP 代理|HTTP Proxy/ }).click()
+      await checkRouteNoHardcodedIp('http-proxy', 'HTTP')
+
+      // Verify file DB (SQLite) hides SSH/Proxy and SSL/TLS tabs
+      await page.locator('[data-testid="db-tab-basic"]').click()
+      await page.locator('[data-testid="conn-modal"] button:has(.engine-glyph)').first().click()
+      await page.locator('[data-testid="conn-modal"] button', { hasText: /^SQLite$/ }).first().click()
+      if ((await page.locator('[data-testid="db-tab-transport"]').count()) > 0 || (await page.locator('[data-testid="db-tab-ssl"]').count()) > 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-conn:sqlite] file DB must hide SSH/Proxy and SSL/TLS tabs`)
+      }
     }
 
     // Close NewConnectionModal via its explicit close (×) button
     await page.locator('[data-modal-backdrop="true"] button:has(svg[data-icon="x"])').first().click()
     await page.waitForSelector('[data-modal-backdrop="true"]', { state: 'hidden', timeout: 5000 })
+
+    // Vault right-click context menu → Edit Connection modal (wave0-conn)
+    if (runWave0Conn) {
+      const pgRowCtx = page.locator('[data-testid="conn-row"]', { hasText: 'prod-orders-pg' }).first()
+      await pgRowCtx.click({ button: 'right' })
+      await page.waitForSelector('[data-testid="vault-context-menu"]', { timeout: 5000 })
+      const menuItems = await page.locator('[data-testid="vault-context-menu"] [role="menuitem"]').count()
+      if (menuItems !== 4) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-conn:ctx] expected 4 Vault context menu items, got ${menuItems}`)
+      }
+      await page.locator('[data-testid="vault-context-menu"] [role="menuitem"]', { hasText: /编辑连接|Edit connection/ }).click()
+      await page.waitForSelector('[data-testid="conn-modal"]', { timeout: 5000 })
+      if ((await page.locator('[data-testid="kind-cards"]').count()) > 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-conn:edit] Edit mode must hide Host/DB kind cards`)
+      }
+      const editInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: true,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...editInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave0-conn:edit] ${f}`))
+      agg.selectArrowsMissing += editInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += editInv.metrics.fallbackIcons
+      agg.leftStripes += editInv.metrics.leftStripes
+      agg.wcagFailures += editInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        await page.screenshot({ path: path.join(screenshotsDir, `wu01-${mode}-${theme}-modal-edit-db.png`), animations: 'disabled' })
+      }
+
+      await page.locator('[data-modal-backdrop="true"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-modal-backdrop="true"]', { state: 'hidden', timeout: 5000 })
+    }
 
     // Step 2: Connect to the seeded PostgreSQL profile → open DbWorkbench → DataGrid + SqlConsole!
     const pgRow = page.locator('[data-testid="conn-row"]', { hasText: 'prod-orders-pg' }).first()
@@ -792,8 +991,25 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
     agg.leftStripes += gridCheck.metrics.leftStripes
     agg.wcagFailures += gridCheck.metrics.wcagFailures
 
-    if (screenshotsDir && viewport.width === 1440) {
+    if (screenshotsDir && viewport.width === 1440 && !runWave0Conn) {
       await page.screenshot({ path: path.join(screenshotsDir, `wu03-${mode}-${theme}-grid.png`) })
+    }
+
+    // Step 2b (wave0-conn): Explorer footer click opens Edit modal directly on SSH / Proxy tab
+    if (runWave0Conn) {
+      const footerBtn = page.locator('[data-testid="explorer-conn-footer"]').first()
+      await footerBtn.waitFor({ state: 'visible', timeout: 5000 })
+      await footerBtn.click()
+      await page.waitForSelector('[data-testid="conn-modal"]', { timeout: 5000 })
+      const transportSelected = await page.locator('[data-testid="db-tab-transport"]').getAttribute('aria-selected')
+      if (transportSelected !== 'true') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-conn:footer] expected Explorer footer click to open SSH/Proxy tab (aria-selected=${transportSelected})`)
+      }
+      if ((await page.locator('[data-testid="kind-cards"]').count()) > 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-conn:footer] Explorer footer edit modal must hide kind cards`)
+      }
+      await page.locator('[data-modal-backdrop="true"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-modal-backdrop="true"]', { state: 'hidden', timeout: 5000 })
     }
 
     // Step 3: Open SQL Console (verifies namespace/limit/timeout <select> arrows + run dropdown accent surface!)

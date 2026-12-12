@@ -23,7 +23,7 @@ import { DetailsPanel } from './components/panels/DetailsPanel'
 import { TasksPanel } from './components/panels/TasksPanel'
 import { SkillsPanel } from './components/panels/SkillsPanel'
 import { McpPanel } from './components/panels/McpPanel'
-import { NewConnectionModal } from './components/modals/NewConnectionModal'
+import { NewConnectionModal, type DbModalTab } from './components/modals/NewConnectionModal'
 import { ConnectSecretPrompt } from './components/modals/ConnectSecretPrompt'
 import { HostKeyPrompt } from './components/modals/HostKeyPrompt'
 import { ConfirmModal } from './components/modals/ConfirmModal'
@@ -40,7 +40,8 @@ import { readTermBufferTail } from './services/termBuffers'
 import { buildAgentSystemPrompt } from './services/agentPrompt'
 import { useData } from './state/DataContext'
 import { isNativeFileDatabase } from './services/dbConnectionPolicy'
-import { dbConnect, dbConnectArgsFromProfile, dbDisconnect, closeQuerySession, getHistory as getDbHistory, clearDbHistory, deleteDbHistory, deleteDbHistoryForProfile, dbErrMsg } from './services/db'
+import { dbConnect, dbConnectArgsFromProfile, dbDisconnect, closeQuerySession, getHistory as getDbHistory, clearDbHistory, deleteDbHistory, deleteDbHistoryForProfile, dbErrMsg, type DbTransportConfig } from './services/db'
+import { buildRuntimeTransportConfig } from './state/dbTunnelProfiles'
 import {
   useDbConnections, useActiveDbConnections, dbProfileToConnection, listActiveDbConnections,
   setActiveDbConnection, removeDbConnection, removeActiveDbConnection, saveDbConnection,
@@ -214,6 +215,8 @@ export default function App() {
   const [showNew, setShowNew] = useState<boolean>(false)
   // EDIT mode for the DB NewConnectionModal (null = create/new DB profile).
   const [editProfile, setEditProfile] = useState<DbProfile | null>(null)
+  const [editDbInitialTab, setEditDbInitialTab] = useState<DbModalTab | undefined>(undefined)
+  const [newModalKind, setNewModalKind] = useState<'host' | 'db' | undefined>(undefined)
   // Sidebar vault filter: favorite | host | db.
   const [sidebarFilter, setSidebarFilter] = useState<string>('favorite')
   // EDIT mode for the SSH NewConnectionModal (null = create/new host profile).
@@ -1372,8 +1375,18 @@ export default function App() {
   }
 
   // ---- DB details-panel actions (operate on the saved DbProfile) ----
-  function editDbProfile(profile: DbProfile) {
+  function openNewModal(kind?: 'host' | 'db') {
+    setEditing(null)
+    setEditProfile(null)
+    setEditDbInitialTab(undefined)
+    setNewModalKind(kind)
+    setShowNew(true)
+  }
+  function editDbProfile(profile: DbProfile, initialTab?: DbModalTab) {
     // Open the New Connection modal in EDIT mode pre-filled with this profile.
+    setEditing(null)
+    setNewModalKind(undefined)
+    setEditDbInitialTab(initialTab)
     setEditProfile(profile)
     setShowNew(true)
   }
@@ -1392,7 +1405,7 @@ export default function App() {
     setPanelOpen(false)
     setDetailConn(null)
   }
-  async function connectDbProfile(profile: DbProfile, secret: string) {
+  async function connectDbProfile(profile: DbProfile, secret: string, explicitRuntimeTransport?: DbTransportConfig) {
     // If a live connection already exists for this profile, open the workbench directly.
     const existing = listActiveDbConnections().find(a => a.profileId === profile.id)
     if (existing) {
@@ -1405,10 +1418,25 @@ export default function App() {
     // IMPORTANT: thread the FULL non-secret arg set via dbConnectArgsFromProfile —
     // driverProfile + options (else a reconnect loses MongoDB's
     // directConnection/authSource or a protocol-family variant connects as the base),
-    // AND the SSL/TLS config (ssl/sslMode/caCertPath/sslRejectUnauthorized) — without
-    // it the sidebar/home direct-connect path silently dropped TLS.
+    // SSL/TLS config, AND SSH/Proxy runtime transport (resolving Vault SSH host + cached secret).
     if (isNativeFileDatabase(profile.dbType) && !profile.host.trim()) throw new Error(t('modals.databasePathRequired'))
-    const result = await dbConnect(dbConnectArgsFromProfile(profile, secret || undefined), profile.name)
+    let runtimeTransport = explicitRuntimeTransport
+    if (!runtimeTransport && profile.transport && profile.transport.mode !== 'direct') {
+      const sshSecret =
+        profile.transport.mode === 'sshTunnel' && profile.transport.source !== 'inline' && profile.transport.sshHostId
+          ? (getSessionSecret(profile.transport.sshHostId) ?? (await cachedSecret(profile.transport.sshHostId)) ?? undefined)
+          : undefined
+      runtimeTransport = buildRuntimeTransportConfig(
+        profile.transport,
+        { sshSecret },
+        loadProfiles(),
+        { isServerMode: isServer() },
+      )
+    }
+    const result = await dbConnect(
+      dbConnectArgsFromProfile(profile, secret || undefined, runtimeTransport),
+      profile.name,
+    )
     setActiveDbConnection(result, profile)
     // Auth succeeded → cache the secret (when auth + vault allow).
     if (!isNativeFileDatabase(profile.dbType)) rememberConnSecret(profile.id, secret)
@@ -1419,6 +1447,21 @@ export default function App() {
     setView('workbench')
     // Success → auto-hide the connection details panel.
     closeDetailPanel()
+  }
+
+  async function reconnectDbProfile(profile: DbProfile, secret?: string, runtimeTransport?: DbTransportConfig) {
+    const actives = listActiveDbConnections().filter(a => a.profileId === profile.id)
+    for (const a of actives) {
+      try { await dbDisconnect(a.connId) } catch { /* best-effort */ }
+      removeActiveDbConnection(a.connId)
+    }
+    bumpDbActive()
+    const resolvedSecret = secret ?? getSessionSecret(profile.id) ?? (await cachedSecret(profile.id)) ?? ''
+    try {
+      await connectDbProfile(profile, resolvedSecret, runtimeTransport)
+    } catch (err) {
+      setConnectError(dbErrMsg(err))
+    }
   }
 
   // DetailsPanel "连接": try a cached secret first. Returns true if it connected,
@@ -1502,9 +1545,18 @@ export default function App() {
 
   // 编辑 — open NewConnectionModal in EDIT mode prefilled from the profile.
   function editConn(conn: Connection) {
+    if (conn.kind === 'db') {
+      const dbp = dbProfiles.find(p => p.id === conn.id)
+      if (dbp) editDbProfile(dbp)
+      return
+    }
     const profile = profiles.find(p => p.id === conn.id)
     if (!profile) return
+    setEditProfile(null)
+    setEditDbInitialTab(undefined)
+    setNewModalKind(undefined)
     setEditing(profile)
+    setShowNew(true)
   }
 
   // 复制 — duplicate the profile under a fresh, unique id.
@@ -2455,6 +2507,9 @@ export default function App() {
       <div style={{ flex: 1, minHeight: 0, minWidth: 0, position: 'relative', display: 'flex' }}>
         <div className="body" style={{ flex: 1 }}>
           <Sidebar activeId={detailConn ? detailConn.id : (cur ? cur.connId : undefined)} onOpen={openDetail} onDetail={openDetail}
+            onDirectConnect={conn => { void openConn(conn) }}
+            onEditConnection={editConn}
+            onNewConnection={kind => openNewModal(kind)}
             collapsed={sidebarCollapsed} onToggleCollapse={() => setSidebarCollapsed(c => !c)}
             conns={vaultConns} currentUser={currentName} authEnabled={authEnabled} onLock={lockApp} onEnableAuth={() => goSettings('security')}
             filter={sidebarFilter} onFilterChange={setSidebarFilter}
@@ -2464,7 +2519,7 @@ export default function App() {
           <div className="card-surface grow col" style={{ overflow: 'hidden', position: 'relative' }}>
             {/* view body */}
             <div className="grow col" style={{ minHeight: 0 }}>
-              {view === 'home' && <HomeView onOpen={openConn} onNew={() => setShowNew(true)} onAutoScan={() => setView('scan')} canScan={!isServer() || !!serverAuth.user?.isAdmin} owned={ownsVault} userName={authEnabled ? currentName : ''} authEnabled={authEnabled} conns={vaultConns}
+              {view === 'home' && <HomeView onOpen={openConn} onNew={() => openNewModal()} onAutoScan={() => setView('scan')} canScan={!isServer() || !!serverAuth.user?.isAdmin} owned={ownsVault} userName={authEnabled ? currentName : ''} authEnabled={authEnabled} conns={vaultConns}
                 recent={recentSessions.map(r => { const conn = vaultConns.find(c => c.id === r.connId); return conn ? { conn, ts: r.ts } : null }).filter((x): x is { conn: Connection; ts: number } => !!x)} />}
 
               {view === 'scan' && <ScanWizard onClose={() => setView('home')} onImported={() => { reloadProfiles() /* db 自动刷新 */ }}
@@ -2474,9 +2529,9 @@ export default function App() {
 
               {/* tab bar — only in workbench when there are tabs */}
               {view === 'workbench' && tabs.length > 0 && (
-                <WorkbenchTabs tabs={tabs} activeTab={activeTab} onActivate={setActiveTab} onClose={closeTab} onCloseOthers={closeOthers} onCloseAll={closeAll} onNew={() => setShowNew(true)} onDuplicate={duplicateTab} onRename={renameTab} terminalConnected={terminalTabConnected} />
+                <WorkbenchTabs tabs={tabs} activeTab={activeTab} onActivate={setActiveTab} onClose={closeTab} onCloseOthers={closeOthers} onCloseAll={closeAll} onNew={() => openNewModal()} onDuplicate={duplicateTab} onRename={renameTab} terminalConnected={terminalTabConnected} />
               )}
-              {view === 'workbench' && tabs.length === 0 && <EmptyWorkbench onNew={() => setShowNew(true)} />}
+              {view === 'workbench' && tabs.length === 0 && <EmptyWorkbench onNew={() => openNewModal()} />}
 
               {/* persistent panes container — ALWAYS mounted regardless of view.
                   One pane per tab; visibility toggled via CSS display so the live
@@ -2516,7 +2571,16 @@ export default function App() {
                           <SplitTerminal tabId={tab.id} conn={tabConn} sessionId={tab.sessionId} active={isShown} connected={terminalTabConnected(tab)} resolveSessionId={resolveSessionId} mxCandidates={mxCandidates} ensureSession={ensureSession} onConnectTarget={onConnectTarget} sendToPty={sendToPty} onSessionClosed={markSshSessionClosed} onReconnect={() => reconnectTerminalTab(tab.id)} onChannel={(_sid, chan) => setChanMap(m => { const n = { ...m }; if (chan) n[tab.id] = chan; else delete n[tab.id]; return n })} />
                         )}
                         {tab.kind === 'sql' && tabConn && (
-                          <DbWorkbench conn={tabConn} density={density} active={isShown} workspaceTabId={tab.id} />
+                          <DbWorkbench
+                            conn={tabConn}
+                            density={density}
+                            active={isShown}
+                            workspaceTabId={tab.id}
+                            onEditConnection={initialTab => {
+                              const dbp = dbProfiles.find(p => p.id === tabConn.id)
+                              if (dbp) editDbProfile(dbp, initialTab)
+                            }}
+                          />
                         )}
                         {tab.kind === 'remote-file' && tab.path && (
                           <RemoteFileEditor sessionId={tab.sessionId} path={tab.path}
@@ -2650,11 +2714,12 @@ export default function App() {
           default kind comes from the sidebar filter. */}
       {(showNew || editing || editProfile) && (
         <NewConnectionModal
-          key={editing ? editing.id : editProfile ? editProfile.id : 'new'}
+          key={editing ? editing.id : editProfile ? `${editProfile.id}:${editDbInitialTab ?? 'basic'}` : `new:${newModalKind ?? sidebarFilter}`}
           editProfile={editing ?? editProfile ?? undefined}
-          initialKind={sidebarFilter === 'host' ? 'host' : sidebarFilter === 'db' ? 'db' : undefined}
+          initialKind={newModalKind ?? (sidebarFilter === 'host' ? 'host' : sidebarFilter === 'db' ? 'db' : undefined)}
+          initialTab={editDbInitialTab}
           onSaved={reloadProfiles}
-          onClose={() => { setShowNew(false); setEditing(null); setEditProfile(null) }}
+          onClose={() => { setShowNew(false); setEditing(null); setEditProfile(null); setEditDbInitialTab(undefined); setNewModalKind(undefined) }}
           credentialStorageEnabled={isServer() || authEnabled}
           onOpenSecuritySettings={() => goSettings('security')}
           hidden={view === 'settings'}
@@ -2677,6 +2742,9 @@ export default function App() {
             if (secret) rememberConnSecret(profile.id, secret)
             bumpDbActive()
             void openConn(dbProfileToConnection(profile, true))
+          }}
+          onReconnectDb={(profile, secret, runtimeTransport) => {
+            void reconnectDbProfile(profile, secret, runtimeTransport)
           }}
         />
       )}

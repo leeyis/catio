@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 async fn database() -> Arc<dyn Driver> { database_for(DatabaseType::Sqlite).await }
 async fn database_for(db_type: DatabaseType) -> Arc<dyn Driver> {
     connect(&ConnectArgs {db_type,host:":memory:".into(),port:0,user:String::new(),database:None,
-        driver_profile:None,options:None,secret:None,ssl:false,ssl_mode:None,ca_cert_path:None,ssl_reject_unauthorized:None}).await.unwrap()
+        driver_profile:None,options:None,secret:None,ssl:false,ssl_mode:None,ca_cert_path:None,ssl_reject_unauthorized:None, transport: None, tls_server_name: None}).await.unwrap()
 }
 fn input(bytes: &[u8]) -> tempfile::NamedTempFile {let mut file=tempfile::NamedTempFile::new().unwrap();file.write_all(bytes).unwrap();file.flush().unwrap();file}
 fn request(file: &tempfile::NamedTempFile) -> SqlFileRequest {SqlFileRequest{execution_id:"qa-file".into(),conn_id:"qa-connection".into(),file_path:file.path().to_string_lossy().into(),continue_on_error:false,expected_fingerprint:None}}

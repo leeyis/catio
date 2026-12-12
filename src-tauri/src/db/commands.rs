@@ -1,5 +1,5 @@
 use crate::db::{DbError, ids::IdGen};
-use crate::db::driver::{self, ConnectArgs, EditRequest, TableInfo, TableStructure, ErRelation};
+use crate::db::driver::{self, ConnectArgs, Driver, EditRequest, TableInfo, TableStructure, ErRelation};
 use crate::db::manager::ConnManager;
 use crate::db::result::QueryResult;
 use crate::db::capabilities::Capabilities;
@@ -47,9 +47,14 @@ pub struct ConnectResult {
 }
 
 #[tauri::command]
-pub async fn db_connect(args: ConnectArgs, mgr: tauri::State<'_, ConnManager>)
-    -> Result<ConnectResult, DbError> {
-    let drv = driver::connect(&args).await?;
+pub async fn db_connect(
+    args: ConnectArgs,
+    mgr: tauri::State<'_, ConnManager>,
+    app: tauri::AppHandle,
+) -> Result<ConnectResult, DbError> {
+    let kh_dir = app_data_dir(&app)?;
+    let drv: std::sync::Arc<dyn driver::Driver> =
+        std::sync::Arc::new(driver::connect_managed(&args, Some(kh_dir.as_path())).await?);
     let version = drv.test().await?;
     let caps = drv.capabilities();
     let id = CONN_IDS.next();
@@ -64,16 +69,46 @@ pub struct TestConnResult {
     pub latency_ms: u64,
 }
 
-/// Ephemeral connectivity test: build a driver, run `test()` (returns the server
-/// version string), and report the round-trip latency. The driver is dropped at
-/// the end of this fn — it is NOT inserted into the ConnManager.
-#[tauri::command]
-pub async fn db_test_connection(args: ConnectArgs) -> Result<TestConnResult, DbError> {
+/// Transport-agnostic core for `db_test_connection` (used by Desktop, Web Server, scan, and tests).
+/// Any ephemeral SSH/proxy tunnel opened for the test is dropped and yielded before returning.
+pub async fn db_test_connection_core(
+    args: ConnectArgs,
+    known_hosts_dir: Option<&std::path::Path>,
+) -> Result<TestConnResult, DbError> {
     let started = Instant::now();
-    let drv = driver::connect(&args).await?;
+    let drv = driver::connect_managed(&args, known_hosts_dir).await?;
     let version = drv.test().await?;
     let latency_ms = started.elapsed().as_millis() as u64;
+    drv.close();
+    drop(drv);
+    tokio::task::yield_now().await;
     Ok(TestConnResult { version, latency_ms })
+}
+
+/// Ephemeral connectivity test: build a driver, run `test()` (returns the server
+/// version string), and report the round-trip latency. The driver (and any temporary
+/// tunnel) is dropped immediately before returning — it is NOT inserted into ConnManager.
+#[tauri::command]
+pub async fn db_test_connection(
+    args: ConnectArgs,
+    app: tauri::AppHandle,
+) -> Result<TestConnResult, DbError> {
+    let kh_dir = app_data_dir(&app)?;
+    db_test_connection_core(args, Some(kh_dir.as_path())).await
+}
+
+/// Ephemeral transport test (`db_test_transport`): validates SSH tunnel / SOCKS5 / HTTP CONNECT
+/// reachability to `target_host:target_port`, enforcing `known_hosts` TOFU for SSH tunnels and
+/// releasing any ephemeral local port before returning.
+#[tauri::command]
+pub async fn db_test_transport(
+    transport: crate::db::transport::DbTransportConfig,
+    target_host: String,
+    target_port: u16,
+    app: tauri::AppHandle,
+) -> Result<crate::db::transport::TransportTestResult, DbError> {
+    let kh_dir = app_data_dir(&app)?;
+    crate::db::transport::test_transport(&transport, &target_host, target_port, Some(kh_dir.as_path())).await
 }
 
 #[tauri::command]

@@ -206,3 +206,51 @@ describe('generateProfileId', () => {
     expect(ids.size).toBe(20)
   })
 })
+
+describe('DB tunnel profile persistence (zero secrets on disk)', () => {
+  it('strips secrets/passwords/privateKey when persisting DbProfile.transport', async () => {
+    const { buildTransportRoutePreview } = await import('./dbTunnelProfiles')
+    const dirtyProfile = {
+      id: 'db-tun-1',
+      name: 'private-pg',
+      dbType: 'postgres',
+      host: 'db.internal',
+      port: 5432,
+      user: 'app',
+      secret: 'DB_SECRET_NEVER_SAVE',
+      transport: {
+        mode: 'sshTunnel',
+        source: 'reuse',
+        sshHostId: 'host-bastion-1',
+        host: 'bastion.corp',
+        port: 22,
+        user: 'ops',
+        secret: 'SSH_SECRET_NEVER_SAVE',
+        secondFactor: 'MFA_NEVER_SAVE',
+        privateKey: 'PEM_NEVER_SAVE',
+        password: 'PROXY_PW_NEVER_SAVE',
+      },
+    } as unknown as DbProfile
+
+    saveDbConnection(dirtyProfile)
+    const raw = localStorage.getItem('catio-db-connections') ?? ''
+    for (const leaked of ['DB_SECRET_NEVER_SAVE', 'SSH_SECRET_NEVER_SAVE', 'MFA_NEVER_SAVE', 'PEM_NEVER_SAVE', 'PROXY_PW_NEVER_SAVE']) {
+      expect(raw).not.toContain(leaked)
+    }
+    const [saved] = listDbConnections()
+    expect(saved.transport?.mode).toBe('sshTunnel')
+    expect(saved.transport?.sshHostId).toBe('host-bastion-1')
+
+    const previewEmpty = buildTransportRoutePreview(saved.transport, '', '5432', [
+      { id: 'host-bastion-1', name: 'prod-bastion', host: '10.0.0.1', port: 22 },
+    ])
+    expect(previewEmpty.target).toBe('<host>:5432')
+    expect(JSON.stringify(previewEmpty)).not.toContain('10.0.4.2')
+
+    const previewFilled = buildTransportRoutePreview(saved.transport, 'pg.internal.corp', '5432', [
+      { id: 'host-bastion-1', name: 'prod-bastion', host: '10.0.0.1', port: 22 },
+    ])
+    expect(previewFilled.via).toBe('prod-bastion:22')
+    expect(previewFilled.target).toBe('pg.internal.corp:5432')
+  })
+})

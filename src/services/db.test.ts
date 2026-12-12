@@ -327,4 +327,43 @@ describe('services/db', () => {
     expect(r[0].id).toBe('hist-1')
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
   })
+
+  it('testTransport forwards to db_test_transport under Tauri and throws outside Tauri', async () => {
+    const { testTransport } = await import('./db')
+    const transport = { mode: 'socks5' as const, host: '127.0.0.1', port: 1080 }
+    await expect(testTransport(transport, 'db.internal', 5432)).rejects.toThrow('Tauri')
+
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
+    invokeMock.mockResolvedValue({ ok: true, latencyMs: 8, mode: 'socks5', targetEndpoint: 'db.internal:5432' })
+    const r = await testTransport(transport, 'db.internal', 5432)
+    expect(invokeMock).toHaveBeenCalledWith('db_test_transport', {
+      transport,
+      targetHost: 'db.internal',
+      targetPort: 5432,
+    })
+    expect(r.ok).toBe(true)
+    expect(r.latencyMs).toBe(8)
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+  })
+
+  it('dbConnectArgsFromProfile threads transport for network DBs and omits it for file DBs', async () => {
+    const { dbConnectArgsFromProfile } = await import('./db')
+    const args = dbConnectArgsFromProfile({
+      dbType: 'postgres',
+      host: 'db.internal',
+      port: 5432,
+      user: 'app',
+      transport: { mode: 'socks5', proxyHost: '127.0.0.1', proxyPort: 1080 },
+    }, 'pw')
+    expect(args.transport).toEqual({ mode: 'socks5', host: '127.0.0.1', port: 1080 })
+
+    const fileArgs = dbConnectArgsFromProfile({
+      dbType: 'sqlite',
+      host: ':memory:',
+      port: 0,
+      user: '',
+      transport: { mode: 'socks5', proxyHost: '127.0.0.1', proxyPort: 1080 },
+    })
+    expect('transport' in fileArgs).toBe(false)
+  })
 })

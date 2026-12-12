@@ -96,7 +96,7 @@ export function WorkbenchTabs({ tabs, activeTab, onActivate, onClose, onCloseOth
           </div>
         );
       })}
-      <button className="icon-btn bare" style={{ width: 28, height: 28, marginLeft: 2 }} onClick={onNew} title={t('workbench.newTab')}><Icon name="plus" size={16} /></button>
+      <button data-testid="wb-new-conn" className="icon-btn bare" style={{ width: 28, height: 28, marginLeft: 2 }} onClick={onNew} title={t('workbench.newTab')}><Icon name="plus" size={16} /></button>
       <div className="grow" />
 
       {/* context menu */}

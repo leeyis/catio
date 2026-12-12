@@ -1,7 +1,7 @@
 use catio_lib::db::{driver::{connect, ConnectArgs, Driver}, DatabaseType};
 use serde_json::{json, Value};
 fn args(db_type: DatabaseType) -> ConnectArgs { ConnectArgs { db_type, host: ":memory:".into(), port: 0, user: String::new(), database: None,
-    driver_profile: None, options: None, secret: None, ssl: false, ssl_mode: None, ca_cert_path: None, ssl_reject_unauthorized: None } }
+    driver_profile: None, options: None, secret: None, ssl: false, ssl_mode: None, ca_cert_path: None, ssl_reject_unauthorized: None, transport: None, tls_server_name: None } }
 fn external(kind: DatabaseType, key: &str) -> Option<ConnectArgs> {
     let Ok(raw) = std::env::var(key) else { eprintln!("SKIP {key}"); return None; };
     let p: Vec<_> = raw.splitn(5, ':').collect();

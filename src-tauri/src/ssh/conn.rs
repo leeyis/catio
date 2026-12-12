@@ -28,6 +28,75 @@ use crate::ssh::SshError;
 
 static SESS_IDS: IdGen = IdGen::new("sess");
 
+/// Records the most recent `known_hosts` mismatch `(expected, actual)` per `host:port`
+/// so callers of `connect_checked` (such as `db::transport`) can surface structured
+/// `DbError::HostKeyMismatch { host_port, expected, actual }` without breaking
+/// `SshError::HostKeyMismatch`'s unit-variant contract.
+fn mismatch_details() -> &'static std::sync::Mutex<HashMap<String, (String, String)>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, String)>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn record_mismatch_detail(host_port: String, expected: String, actual: String) {
+    if let Ok(mut guard) = mismatch_details().lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(host_port, (expected, actual));
+    }
+}
+
+pub(crate) fn take_mismatch_detail(host_port: &str) -> Option<(String, String)> {
+    mismatch_details().lock().ok()?.remove(host_port)
+}
+
+/// Records an untrusted jump host fingerprint per `jump_host:jump_port` so
+/// `db::transport` can surface the exact jump hop in `DbError::HostKeyUnknown`.
+fn untrusted_jumps() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn record_untrusted_jump(host_port: String, fingerprint: String) {
+    if let Ok(mut guard) = untrusted_jumps().lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(host_port, fingerprint);
+    }
+}
+
+pub(crate) fn take_untrusted_jump(host_port: &str) -> Option<String> {
+    untrusted_jumps().lock().ok()?.remove(host_port)
+}
+
+fn verify_host_key_against_dir(
+    known_hosts_dir: Option<&std::path::Path>,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+) -> Result<bool, SshError> {
+    let Some(dir) = known_hosts_dir else {
+        return Ok(true);
+    };
+    let host_port = format!("{host}:{port}");
+    let path = dir.join("known_hosts");
+    let map = std::fs::read_to_string(&path)
+        .map(|s| crate::ssh::knownhosts::parse(&s))
+        .unwrap_or_default();
+    match crate::ssh::knownhosts::verify(&map, &host_port, fingerprint) {
+        crate::ssh::knownhosts::Verdict::Trusted => Ok(true),
+        crate::ssh::knownhosts::Verdict::Unknown => Ok(false),
+        crate::ssh::knownhosts::Verdict::Mismatch => {
+            let expected = map.get(&host_port).cloned().unwrap_or_default();
+            record_mismatch_detail(host_port, expected, fingerprint.to_string());
+            Err(SshError::HostKeyMismatch)
+        }
+    }
+}
+
 /// 客户端 KEX 算法偏好顺序。相对 russh 默认(`SAFE_KEX_ORDER`)做两处优化:
 ///   1. **补上 `ecdh-sha2-nistp*`**——russh 虽编译了该实现却未在默认列表提供;
 ///   2. 把**固定小群 DH**(`group14`=2048bit 最快、`group16`=4096bit)排到
@@ -595,26 +664,7 @@ async fn authenticate_prepared(
     }
 }
 
-/// 建立 SSH 连接、完成认证，成功后返回 (handle, fingerprint, forwarded, jump)。
-/// 不含 TOFU / known_hosts 逻辑——由 connect_checked 上层处理。
-///
-/// - `args.jump = None` → 直连（与历史行为逐字节等价），`jump` 返回 `None`。
-/// - `args.jump = Some(j)` → 先连+认证跳板，再经其 direct-tcpip channel
-///   `connect_stream` 到目标并认证。返回的 jump handle 必须由调用方存活——
-///   它一旦 drop，direct-tcpip channel/stream（即目标会话的传输）随之断开。
-async fn connect_core_with_forwarded(
-    args: &ConnectArgs,
-    target_forwarded: Option<ForwardedRoutes>,
-) -> Result<
-    (
-        Handle<ClientHandler>,
-        String,
-        ForwardedRoutes,
-        Option<Handle<ClientHandler>>,
-        Arc<AtomicBool>,
-    ),
-    SshError,
-> {
+fn build_client_config() -> Arc<client::Config> {
     // 逻辑会话不设空闲/业务超时；keepalive 仅用于探测 NAT/失效的物理 socket。
     // russh 在 `alive_timeouts > keepalive_max` 时断开（30s × (6 + 1) = 210s），相比原先的
     // 3 次（恰为 120s）能容忍大文件拷贝/导出期间的高负载与瞬时拥塞，避免在 120s 处误判掉线。
@@ -628,7 +678,84 @@ async fn connect_core_with_forwarded(
         kex: std::borrow::Cow::Borrowed(KEX_ORDER),
         ..Default::default()
     };
-    let config = Arc::new(config);
+    Arc::new(config)
+}
+
+/// 在任意 `AsyncRead + AsyncWrite` 字节流（例如桌面端 `ProxyCommand` 子进程 stdio）上执行
+/// 完整 SSH 握手、`known_hosts` 校验与认证。
+pub(crate) async fn connect_over_stream_checked<S>(
+    args: &ConnectArgs,
+    stream: S,
+    known_hosts_dir: Option<&std::path::Path>,
+) -> Result<(Handle<ClientHandler>, String, bool), SshError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let prepared = prepare_auth(
+        &args.auth,
+        args.secret.as_deref(),
+        args.second_factor.as_deref(),
+    )?;
+    let config = build_client_config();
+    let handler = ClientHandler::default();
+    let fp_slot = handler.fingerprint.clone();
+
+    let mut handle = client::connect_stream(config, stream, handler)
+        .await
+        .map_err(|e| SshError::HostUnreachable(e.to_string()))?;
+
+    let fingerprint = fp_slot
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+
+    let trusted = match verify_host_key_against_dir(known_hosts_dir, &args.host, args.port, &fingerprint) {
+        Ok(t) => t,
+        Err(err) => {
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await
+                .ok();
+            return Err(err);
+        }
+    };
+
+    if !authenticate_prepared(&mut handle, &args.user, prepared).await? {
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await
+            .ok();
+        return Err(SshError::AuthFailed);
+    }
+
+    Ok((handle, fingerprint, trusted))
+}
+
+/// 建立 SSH 连接、执行 `known_hosts` 校验（含跳板主机与目标主机）并完成认证，
+/// 成功后返回 `(handle, fingerprint, forwarded, jump, trusted, disconnected)`。
+///
+/// - `args.jump = None` → 直连（与历史行为逐字节等价），`jump` 返回 `None`。
+/// - `args.jump = Some(j)` → 先连跳板、校验跳板 `known_hosts`（Mismatch 立即断连拒绝）、
+///   认证跳板，再经其 direct-tcpip channel `connect_stream` 到目标、校验目标 `known_hosts`
+///   并认证。`trusted = jump_trusted && target_trusted`。返回的 jump handle 必须由调用方保活——
+///   它一旦 drop，direct-tcpip channel/stream（即目标会话的传输）随之断开。
+async fn connect_core_with_forwarded(
+    args: &ConnectArgs,
+    known_hosts_dir: Option<&std::path::Path>,
+    target_forwarded: Option<ForwardedRoutes>,
+) -> Result<
+    (
+        Handle<ClientHandler>,
+        String,
+        ForwardedRoutes,
+        Option<Handle<ClientHandler>>,
+        bool,
+        Arc<AtomicBool>,
+    ),
+    SshError,
+> {
+    let config = build_client_config();
 
     match &args.jump {
         // ── 直连路径（与历史行为等价）─────────────────────────────────────
@@ -657,30 +784,80 @@ async fn connect_core_with_forwarded(
                 .and_then(|g| g.clone())
                 .unwrap_or_default();
 
+            let trusted = match verify_host_key_against_dir(
+                known_hosts_dir,
+                &args.host,
+                args.port,
+                &fingerprint,
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await
+                        .ok();
+                    return Err(err);
+                }
+            };
+
             if !authenticate_prepared(&mut handle, &args.user, prepared).await? {
+                handle
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await
+                    .ok();
                 return Err(SshError::AuthFailed);
             }
 
-            Ok((handle, fingerprint, forwarded, None, disconnected))
+            Ok((handle, fingerprint, forwarded, None, trusted, disconnected))
         }
 
-        // ── 跳板路径：connect→auth(jump)→direct-tcpip→connect_stream→auth(target) ──
+        // ── 跳板路径：connect(jump)→verify_kh(jump)→auth(jump)→direct-tcpip→connect_stream→verify_kh(target)→auth(target) ──
         Some(j) => {
             let jump_prepared =
                 prepare_auth(&j.auth, j.secret.as_deref(), j.second_factor.as_deref())?;
 
-            // 1. 连接 + 认证跳板主机。跳板主机密钥 TOFU 在 v1 暂接受任意 key
-            //    （ClientHandler::default 的 check_server_key 返回 Ok(true) 并记录指纹）。
-            //    跳板 TOFU 校验留作后续（follow-up）。
+            // 1. 连接跳板主机并校验跳板主机密钥（Mismatch 立即断连，绝不发送跳板凭据）。
+            let jump_handler = ClientHandler::default();
+            let jump_fp_slot = jump_handler.fingerprint.clone();
             let mut jump_handle = client::connect(
                 config.clone(),
                 (j.host.as_str(), j.port),
-                ClientHandler::default(),
+                jump_handler,
             )
             .await
             .map_err(|e| SshError::HostUnreachable(format!("jump: {e}")))?;
 
+            let jump_fingerprint = jump_fp_slot
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_default();
+
+            let jump_trusted = match verify_host_key_against_dir(
+                known_hosts_dir,
+                &j.host,
+                j.port,
+                &jump_fingerprint,
+            ) {
+                Ok(true) => true,
+                Ok(false) => {
+                    record_untrusted_jump(format!("{}:{}", j.host, j.port), jump_fingerprint);
+                    false
+                }
+                Err(err) => {
+                    jump_handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await
+                        .ok();
+                    return Err(err);
+                }
+            };
+
             if !authenticate_prepared(&mut jump_handle, &j.user, jump_prepared).await? {
+                jump_handle
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await
+                    .ok();
                 // 认证失败发生在跳板这一跳。
                 return Err(SshError::AuthFailed);
             }
@@ -698,7 +875,7 @@ async fn connect_core_with_forwarded(
                 .map_err(|e| SshError::Tunnel(format!("jump->target: {e}")))?;
             let stream = ch.into_stream();
 
-            // 3. 在该流上对目标运行一条全新的 SSH 客户端会话并认证。
+            // 3. 在该流上对目标运行一条全新的 SSH 客户端会话、校验 known_hosts 并认证。
             let target_handler = target_forwarded
                 .clone()
                 .map(ClientHandler::with_forwarded)
@@ -717,12 +894,47 @@ async fn connect_core_with_forwarded(
                 .and_then(|g| g.clone())
                 .unwrap_or_default();
 
+            let target_trusted = match verify_host_key_against_dir(
+                known_hosts_dir,
+                &args.host,
+                args.port,
+                &fingerprint,
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await
+                        .ok();
+                    jump_handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await
+                        .ok();
+                    return Err(err);
+                }
+            };
+
             if !authenticate_prepared(&mut handle, &args.user, target_prepared).await? {
+                handle
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await
+                    .ok();
+                jump_handle
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await
+                    .ok();
                 return Err(SshError::AuthFailed);
             }
 
             // 4. 把跳板 handle 一并返回，由调用方保活，维持 direct-tcpip 通道。
-            Ok((handle, fingerprint, forwarded, Some(jump_handle), disconnected))
+            Ok((
+                handle,
+                fingerprint,
+                forwarded,
+                Some(jump_handle),
+                jump_trusted && target_trusted,
+                disconnected,
+            ))
         }
     }
 }
@@ -809,35 +1021,7 @@ async fn connect_checked_with_forwarded(
     ),
     SshError,
 > {
-    let (handle, fingerprint, forwarded, jump, disconnected) =
-        connect_core_with_forwarded(args, forwarded).await?;
-
-    // TOFU 针对的是**目标**主机指纹，键为 target_host:target_port（行为不变）。
-    // 跳板主机密钥的 TOFU 在 v1 暂接受任意 key（见 connect_core），后续再补。
-    let trusted = match known_hosts_dir {
-        None => true,
-        Some(dir) => {
-            let host_port = format!("{}:{}", args.host, args.port);
-            let path = dir.join("known_hosts");
-            let map = std::fs::read_to_string(&path)
-                .map(|s| crate::ssh::knownhosts::parse(&s))
-                .unwrap_or_default();
-            match crate::ssh::knownhosts::verify(&map, &host_port, &fingerprint) {
-                crate::ssh::knownhosts::Verdict::Trusted => true,
-                crate::ssh::knownhosts::Verdict::Unknown => false,
-                crate::ssh::knownhosts::Verdict::Mismatch => {
-                    handle
-                        .disconnect(russh::Disconnect::ByApplication, "", "en")
-                        .await
-                        .ok();
-                    // 跳板 handle 随作用域 drop，链路一并断开。
-                    return Err(SshError::HostKeyMismatch);
-                }
-            }
-        }
-    };
-
-    Ok((handle, fingerprint, forwarded, jump, trusted, disconnected))
+    connect_core_with_forwarded(args, known_hosts_dir, forwarded).await
 }
 
 /// 第一次失败后等待 1 秒，随后 2/4/8/16 秒，30 秒封顶；无限重试直到用户断开。

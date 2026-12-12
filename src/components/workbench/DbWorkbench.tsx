@@ -36,6 +36,8 @@ export interface DbWorkbenchProps {
    * active query console responds).
    */
   active?: boolean
+  /** Open current DB connection edit modal (e.g. from Explorer footer → `'transport'`). */
+  onEditConnection?: (tab?: 'basic' | 'transport' | 'ssl' | 'safety') => void
 }
 
 /** All-enabled capabilities — used when no active backend connection is found (mock/demo). */
@@ -85,7 +87,7 @@ export const tabIdOf = {
   compare: () => 'compare',
 }
 
-export function DbWorkbench({ conn, density, active: shown = true, workspaceTabId }: DbWorkbenchProps) {
+export function DbWorkbench({ conn, density, active: shown = true, workspaceTabId, onEditConnection }: DbWorkbenchProps) {
   const { t } = useTranslation()
   const D = useData()
   const workbenchId=workspaceTabId??conn.id
@@ -424,6 +426,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
         canSqlConsole={caps.sqlConsole} canEr={caps.er} canStructureEdit={caps.structureEdit}
         canViews={caps.views} canFunctions={caps.functions} canDataCompare={canDataCompare}
         collapsed={effectiveCollapsed} onToggleCollapse={() => setSidebarCollapsed(c => !c)}
+        onEditConnection={onEditConnection}
         schemas={connId ? namespaces : undefined} connId={connId??undefined} onLoadNamespace={metadata.loadNamespace} conn={connId ? conn : undefined} live={!!connId} loading={schemaLoading} />
       {!effectiveCollapsed&&<div role="separator" aria-orientation="vertical" aria-label={t('dbviews.resizeColumnHint')} tabIndex={0} onKeyDown={event=>{if(['ArrowLeft','ArrowRight'].includes(event.key)){event.preventDefault();setSidebarWidth(width=>Math.max(176,Math.min(360,width+(event.key==='ArrowLeft'?-12:12))))}}} onPointerDown={event=>{event.preventDefault();sidebarDrag.current={x:event.clientX,width:sidebarWidth};event.currentTarget.setPointerCapture(event.pointerId)}} onPointerMove={event=>{const drag=sidebarDrag.current;if(drag)setSidebarWidth(Math.max(176,Math.min(360,drag.width+event.clientX-drag.x)))}} onPointerUp={event=>{sidebarDrag.current=null;event.currentTarget.releasePointerCapture(event.pointerId)}} onLostPointerCapture={()=>{sidebarDrag.current=null}} style={{width:5,flex:'none',cursor:'col-resize',background:'var(--surface-subtle)'}}/>}
       <div className="col grow" style={{ minWidth: 0, minHeight: 0, overflow: 'hidden', position: 'relative' }}>

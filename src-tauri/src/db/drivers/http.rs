@@ -46,7 +46,23 @@ impl HttpClient {
                 builder = builder.add_root_certificate(ca);
             }
         }
-        let host = if args.host.contains(':') && !args.host.starts_with('[') { format!("[{}]", args.host) } else { args.host.clone() };
+        // Preserve original DNS hostname for TLS SNI / verify-full when tunneled over 127.0.0.1:<port>.
+        let sni_host = args
+            .tls_server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.parse::<std::net::IpAddr>().is_err());
+        let effective_host = if let Some(sni) = sni_host {
+            if let Ok(ip) = args.host.parse::<std::net::IpAddr>() {
+                builder = builder.resolve(sni, std::net::SocketAddr::new(ip, args.port));
+                sni.to_string()
+            } else {
+                args.host.clone()
+            }
+        } else {
+            args.host.clone()
+        };
+        let host = if effective_host.contains(':') && !effective_host.starts_with('[') { format!("[{}]", effective_host) } else { effective_host };
         let base_url = format!("{}://{}:{}", if secure { "https" } else { "http" }, host, args.port);
         Ok(Self { client: builder.build().map_err(|e| DbError::ConnectFailed(e.to_string()))?, base_url,
             auth: (!args.user.is_empty()).then(|| (args.user.clone(), args.secret.clone().unwrap_or_default())) })

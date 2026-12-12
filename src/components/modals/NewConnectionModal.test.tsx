@@ -7,8 +7,10 @@ import type { ConnectionProfile } from '../../state/connections'
 // ---- mock the db service so the test-connection path is driven without Tauri ----
 const h = vi.hoisted(() => ({
   testConnection: vi.fn(),
+  testTransport: vi.fn(),
   dbConnect: vi.fn(),
   saveProfile: vi.fn(),
+  loadProfiles: vi.fn((): ConnectionProfile[] => []),
   saveDbConnection: vi.fn(),
   sshTest: vi.fn(),
   dialogOpen: vi.fn(),
@@ -18,9 +20,9 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 }))
 vi.mock('../../services/db', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../../services/db')>()
-  return { ...mod, testConnection: h.testConnection, dbConnect: h.dbConnect }
+  return { ...mod, testConnection: h.testConnection, testTransport: h.testTransport, dbConnect: h.dbConnect }
 })
-vi.mock('../../state/connections', () => ({ saveProfile: h.saveProfile }))
+vi.mock('../../state/connections', () => ({ saveProfile: h.saveProfile, loadProfiles: h.loadProfiles }))
 vi.mock('../../state/dbConnections', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../state/dbConnections')>()
   return { ...actual, saveDbConnection: h.saveDbConnection, generateProfileId: () => 'db-generated-id' }
@@ -215,7 +217,8 @@ describe('NewConnectionModal — multi-engine catalog', () => {
     const inputs = () => Array.from(container.querySelectorAll('input')) as HTMLInputElement[]
     const host = inputs().find(i => i.getAttribute('placeholder') === '127.0.0.1')!
     fireEvent.change(host, { target: { value: '127.0.0.1' } })
-    // enable SSL
+    // Switch to SSL / TLS sub-tab and enable SSL
+    fireEvent.click(screen.getByRole('tab', { name: /SSL \/ TLS/ }))
     fireEvent.click(screen.getByLabelText('启用 SSL/TLS'))
     // fill CA cert path (revealed only after SSL is on)
     const ca = inputs().find(i => i.getAttribute('placeholder') === '/path/to/ca.pem')!
@@ -634,5 +637,119 @@ describe('NewConnectionModal — SSH key file picker & 2FA', () => {
 
     fireEvent.click(screen.getByText(/私钥已加密，请填写密钥口令/).closest('button')!)
     await waitFor(() => expect(screen.getByText(/公钥已通过，请填写账号密码完成二次认证/)).toBeTruthy())
+  })
+})
+
+describe('NewConnectionModal — WU-01 dual-mode shell & SSH / Proxy transport', () => {
+  beforeEach(() => {
+    h.testConnection.mockReset()
+    h.testTransport.mockReset()
+    h.dbConnect.mockReset()
+    h.saveDbConnection.mockReset()
+    h.loadProfiles.mockReturnValue([
+      { id: 'vault-bastion', name: 'prod-bastion', host: '10.0.0.1', port: 22, user: 'ops', auth: { method: 'password' } },
+    ])
+  })
+
+  it('shows Host/DB kind cards in create mode, hides them in edit mode, and DB edit save updates profile without auto-connect', () => {
+    const onClose = vi.fn()
+    const onSaved = vi.fn()
+    // 1. Create mode shows kind cards + 4 DB sub-tabs
+    const createView = wrap(<NewConnectionModal onClose={onClose} />)
+    expect(screen.getByTestId('kind-card-host')).toBeTruthy()
+    expect(screen.getByTestId('kind-card-db')).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /常规/ })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /SSH \/ 代理/ })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /SSL \/ TLS/ })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /安全与超时/ })).toBeTruthy()
+    createView.unmount()
+
+    // 2. Edit mode hides kind cards, prefills DB profile, and Save updates profile without calling dbConnect
+    wrap(
+      <NewConnectionModal
+        onClose={onClose}
+        onSaved={onSaved}
+        editProfile={{
+          id: 'db-existing-1',
+          name: 'orders-pg',
+          dbType: 'postgres',
+          engineId: 'postgres',
+          host: 'pg.corp.internal',
+          port: 5432,
+          user: 'reader',
+        }}
+      />,
+    )
+    expect(screen.queryByTestId('kind-card-host')).toBeNull()
+    expect(screen.queryByTestId('kind-card-db')).toBeNull()
+    expect(screen.getByText('编辑连接')).toBeTruthy()
+    expect(screen.getByDisplayValue('pg.corp.internal')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(h.saveDbConnection).toHaveBeenCalledTimes(1)
+    expect(h.saveDbConnection.mock.calls[0][0]).toMatchObject({ id: 'db-existing-1', host: 'pg.corp.internal' })
+    expect(h.dbConnect).not.toHaveBeenCalled()
+    expect(onSaved).toHaveBeenCalledTimes(1)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('hides SSH/Proxy and SSL/TLS tabs when a file database (SQLite) is selected', () => {
+    wrap(<NewConnectionModal onClose={() => {}} />)
+    expect(screen.getByRole('tab', { name: /SSH \/ 代理/ })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /SSL \/ TLS/ })).toBeTruthy()
+
+    fireEvent.click(screen.getByText('PostgreSQL'))
+    fireEvent.click(screen.getByText('SQLite'))
+
+    expect(screen.queryByRole('tab', { name: /SSH \/ 代理/ })).toBeNull()
+    expect(screen.queryByRole('tab', { name: /SSL \/ TLS/ })).toBeNull()
+    expect(screen.getByRole('tab', { name: /常规/ })).toBeTruthy()
+  })
+
+  it('supports 3 transport modes with dynamic route preview (zero 10.0.4.2) and tests transport via db_test_transport', async () => {
+    h.testTransport.mockResolvedValue({
+      ok: true,
+      latencyMs: 9,
+      mode: 'sshTunnel',
+      targetEndpoint: 'db.prod.local:5432',
+      hostKeyFingerprint: 'SHA256:testfp',
+    })
+    const { container } = wrap(<NewConnectionModal onClose={() => {}} />)
+
+    // Switch to SSH / Proxy tab before filling host: route preview must show <host>:5432 and NEVER 10.0.4.2
+    fireEvent.click(screen.getByRole('tab', { name: /SSH \/ 代理/ }))
+    fireEvent.click(screen.getByRole('switch'))
+
+    const routeBox = screen.getByTestId('transport-route-preview')
+    expect(routeBox.textContent).toContain('<host>:5432')
+    expect(routeBox.textContent).not.toContain('10.0.4.2')
+
+    // Switch back to basic tab, enter real host, then return to transport tab
+    fireEvent.click(screen.getByRole('tab', { name: /常规/ }))
+    const hostInput = Array.from(container.querySelectorAll('input')).find(i => i.placeholder === '127.0.0.1')!
+    fireEvent.change(hostInput, { target: { value: 'db.prod.local' } })
+    fireEvent.click(screen.getByRole('tab', { name: /SSH \/ 代理/ }))
+
+    expect(screen.getByTestId('transport-route-preview').textContent).toContain('db.prod.local:5432')
+    expect(screen.getByTestId('transport-route-preview').textContent).toContain('prod-bastion:22')
+
+    // Click Test Transport button -> calls db_test_transport
+    fireEvent.click(screen.getByTestId('btn-test-transport'))
+    await waitFor(() => expect(h.testTransport).toHaveBeenCalledTimes(1))
+    expect(h.testTransport.mock.calls[0][0]).toMatchObject({
+      mode: 'sshTunnel',
+      sshHostId: 'vault-bastion',
+      host: '10.0.0.1',
+      port: 22,
+      user: 'ops',
+    })
+    expect(h.testTransport.mock.calls[0][1]).toBe('db.prod.local')
+    expect(h.testTransport.mock.calls[0][2]).toBe(5432)
+
+    // Switch through SOCKS5 and HTTP Proxy modes
+    fireEvent.click(screen.getByText('SOCKS5'))
+    expect(screen.getByTestId('transport-route-preview').textContent).toContain('SOCKS5')
+    fireEvent.click(screen.getByText('HTTP 代理'))
+    expect(screen.getByTestId('transport-route-preview').textContent).toContain('HTTP')
   })
 })

@@ -24,7 +24,15 @@ impl ConnManager {
         let driver={let mut connections=self.conns.lock().await;
             let driver=connections.remove(id);self.running.cancel_connection(id);self.running.cancel_connection(&format!("metadata:{id}"));driver};
         self.sessions.close_parent(id).await;
-        if let Some(driver)=driver {driver.close();true}else{false}
+        if let Some(driver) = driver {
+            driver.close();
+            drop(driver);
+            // Allow cancelled ManagedTransport accept loops to drop their TcpListener before returning.
+            tokio::task::yield_now().await;
+            true
+        } else {
+            false
+        }
     }
     /// Lock order is connections -> session registry -> execution registry. No I/O under these locks.
     pub async fn open_query_session(&self,connection:&str)->Result<QuerySessionInfo,DbError> {

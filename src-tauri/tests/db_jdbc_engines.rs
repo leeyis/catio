@@ -27,6 +27,8 @@ fn jdbc_args(env_var: &str, profile: &str) -> Option<ConnectArgs> {
         ssl_mode: None,
         ca_cert_path: None,
         ssl_reject_unauthorized: None,
+        transport: None,
+        tls_server_name: None,
         host: parts[0].into(),
         port: parts[1].parse().ok()?,
         user: parts[2].into(),

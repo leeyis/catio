@@ -26,6 +26,200 @@ pub struct ImportedHost {
     pub user: String,
     pub identity_file: Option<String>,
     pub jump: Option<ImportedJump>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_command: Option<String>,
+}
+
+/// Shell wrapper programs forbidden in `ProxyCommand` — Catio spawns the command
+/// directly without invoking `sh -c` / `cmd /c` / `powershell`.
+const FORBIDDEN_PROXY_SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wsl",
+    "command",
+];
+
+/// Validate a `%h` host token substituted into `ProxyCommand`: must be non-empty,
+/// must not start with `-` (prevents option injection), and must contain only safe
+/// hostname / IP literal characters (zero whitespace or shell metacharacters).
+pub fn validate_proxy_command_host(host: &str) -> Result<(), String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed != host {
+        return Err("ProxyCommand host (%h) must not be empty or contain whitespace".into());
+    }
+    if host.starts_with('-') {
+        return Err("ProxyCommand host (%h) must not start with '-'".into());
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
+    {
+        return Err("ProxyCommand host (%h) contains disallowed shell metacharacters".into());
+    }
+    Ok(())
+}
+
+fn program_basename_lower(program: &str) -> String {
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+/// Tokenize a `ProxyCommand` template without invoking a shell, rejecting shell
+/// metacharacters (`;`, `|`, `&`, `$`, `` ` ``, `(`, `)`, `<`, `>`, newlines, NUL)
+/// and shell wrappers (`sh`, `bash`, `cmd`, `powershell`, etc.).
+fn tokenize_proxy_command(template: &str) -> Result<Vec<String>, String> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return Err("ProxyCommand must not be empty".into());
+    }
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '\0' | '\r' | '\n') {
+            return Err("ProxyCommand must not contain control characters".into());
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '$' | '`' => {
+                    return Err("ProxyCommand must not contain shell expansion characters".into());
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    } else {
+                        return Err("ProxyCommand has trailing escape inside double quotes".into());
+                    }
+                }
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '!' => {
+                return Err(format!(
+                    "ProxyCommand contains disallowed shell metacharacter '{ch}'"
+                ));
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+
+    if in_single || in_double {
+        return Err("ProxyCommand has unclosed quote".into());
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    if args.is_empty() {
+        return Err("ProxyCommand must not be empty".into());
+    }
+
+    let base = program_basename_lower(&args[0]);
+    if FORBIDDEN_PROXY_SHELLS.contains(&base.as_str()) {
+        return Err(format!(
+            "ProxyCommand shell wrapper '{base}' is forbidden; invoke the proxy binary directly"
+        ));
+    }
+    if base == "env" {
+        // Disallow `env sh -c ...` shell smuggling.
+        if let Some(next_prog) = args.iter().skip(1).find(|a| !a.starts_with('-') && !a.contains('=')) {
+            let next_base = program_basename_lower(next_prog);
+            if FORBIDDEN_PROXY_SHELLS.contains(&next_base.as_str()) {
+                return Err(format!(
+                    "ProxyCommand shell wrapper 'env {next_base}' is forbidden"
+                ));
+            }
+        }
+    }
+
+    Ok(args)
+}
+
+/// Validate a raw `ProxyCommand` template during `~/.ssh/config` import (no host/port yet).
+pub fn validate_proxy_command_template(template: &str) -> Result<(), String> {
+    tokenize_proxy_command(template).map(|_| ())
+}
+
+/// Parse, validate, and expand `%h` / `%p` / `%%` in a `ProxyCommand` template into
+/// `(program, args)` suitable for direct `Command::new(program).args(args)` execution
+/// WITHOUT a shell (`sh -c` is strictly forbidden).
+pub fn parse_and_validate_proxy_command(
+    template: &str,
+    host: &str,
+    port: u16,
+) -> Result<(String, Vec<String>), String> {
+    validate_proxy_command_host(host)?;
+    if port == 0 {
+        return Err("ProxyCommand port (%p) must be between 1 and 65535".into());
+    }
+    let raw_tokens = tokenize_proxy_command(template)?;
+    let port_str = port.to_string();
+
+    let mut expanded = Vec::with_capacity(raw_tokens.len());
+    for token in raw_tokens {
+        let mut out = String::with_capacity(token.len());
+        let mut chars = token.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                match chars.next() {
+                    Some('h') => out.push_str(host),
+                    Some('p') => out.push_str(&port_str),
+                    Some('%') => out.push('%'),
+                    Some(other) => {
+                        return Err(format!("Unsupported ProxyCommand token '%{other}'"));
+                    }
+                    None => out.push('%'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        expanded.push(out);
+    }
+
+    let program = expanded.remove(0);
+    // Re-check expanded program name in case someone wrote `%h` as program.
+    let base = program_basename_lower(&program);
+    if FORBIDDEN_PROXY_SHELLS.contains(&base.as_str()) {
+        return Err(format!(
+            "ProxyCommand shell wrapper '{base}' is forbidden"
+        ));
+    }
+    Ok((program, expanded))
 }
 
 fn ssh_config_path() -> Option<PathBuf> {
@@ -41,6 +235,7 @@ struct RawBlock {
     port: Option<u16>,
     identity_file: Option<String>,
     proxy_jump: Option<String>,
+    proxy_command: Option<String>,
 }
 
 /// Split an ssh_config line into (keyword, value). Supports both `Key value`
@@ -105,6 +300,15 @@ pub fn parse_ssh_config(content: &str) -> Vec<ImportedHost> {
                         b.proxy_jump = Some(first.to_string());
                     }
                 }
+                "proxycommand" => {
+                    let cmd = value.trim();
+                    if !cmd.is_empty()
+                        && !cmd.eq_ignore_ascii_case("none")
+                        && validate_proxy_command_template(cmd).is_ok()
+                    {
+                        b.proxy_command = Some(cmd.to_string());
+                    }
+                }
                 _ => {}
             }
         }
@@ -144,6 +348,7 @@ pub fn parse_ssh_config(content: &str) -> Vec<ImportedHost> {
                 user: b.user.clone().unwrap_or_default(),
                 identity_file: b.identity_file.clone(),
                 jump,
+                proxy_command: b.proxy_command.clone(),
             });
         }
     }
@@ -215,5 +420,77 @@ Host behind
         assert_eq!(jump.host, "gw.example.com");
         assert_eq!(jump.user, "jumper");
         assert_eq!(jump.port, 2200);
+    }
+
+    #[test]
+    fn parses_valid_proxy_command_and_rejects_shell_injection() {
+        let cfg = "\
+Host cf-db
+    HostName db.internal.example
+    User ops
+    ProxyCommand cloudflared access ssh --hostname %h --port %p
+
+Host unsafe-shell
+    HostName 10.0.0.2
+    ProxyCommand sh -c 'nc %h %p'
+";
+        let hosts = parse_ssh_config(cfg);
+        let cf = hosts.iter().find(|h| h.alias == "cf-db").unwrap();
+        assert_eq!(
+            cf.proxy_command.as_deref(),
+            Some("cloudflared access ssh --hostname %h --port %p")
+        );
+        let unsafe_host = hosts.iter().find(|h| h.alias == "unsafe-shell").unwrap();
+        assert!(
+            unsafe_host.proxy_command.is_none(),
+            "sh -c ProxyCommand must be dropped during ssh_config import"
+        );
+
+        // Expansion succeeds for valid host/port
+        let (prog, args) = parse_and_validate_proxy_command(
+            "cloudflared access ssh --hostname %h --port %p",
+            "db.internal.example",
+            2222,
+        )
+        .unwrap();
+        assert_eq!(prog, "cloudflared");
+        assert_eq!(
+            args,
+            vec!["access", "ssh", "--hostname", "db.internal.example", "--port", "2222"]
+        );
+
+        // Reject shell metacharacters in %h
+        for bad_host in [
+            "db;rm -rf /",
+            "db|cat /etc/passwd",
+            "$(whoami).evil",
+            "`id`",
+            "host with space",
+            "-oProxyCommand=evil",
+            "",
+        ] {
+            assert!(
+                parse_and_validate_proxy_command("nc %h %p", bad_host, 22).is_err(),
+                "must reject dangerous host: {bad_host}"
+            );
+        }
+
+        // Reject port 0 and shell wrappers
+        assert!(parse_and_validate_proxy_command("nc %h %p", "10.0.0.1", 0).is_err());
+        for bad_cmd in [
+            "sh -c 'nc %h %p'",
+            "/bin/bash -c 'nc %h %p'",
+            "cmd.exe /c nc %h %p",
+            "powershell -Command nc %h %p",
+            "env sh -c 'nc %h %p'",
+            "nc %h %p; id",
+            "nc %h %p | tee /tmp/x",
+            "nc $(echo %h) %p",
+        ] {
+            assert!(
+                parse_and_validate_proxy_command(bad_cmd, "10.0.0.1", 22).is_err(),
+                "must reject dangerous ProxyCommand: {bad_cmd}"
+            );
+        }
     }
 }

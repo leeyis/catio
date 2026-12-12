@@ -23,6 +23,8 @@ fn h2_args() -> Option<ConnectArgs> {
         ssl_mode: None,
         ca_cert_path: None,
         ssl_reject_unauthorized: None,
+        transport: None,
+        tls_server_name: None,
         host: String::new(),
         port: 0,
         user: "sa".into(),
@@ -140,6 +142,8 @@ async fn jdbc_unknown_engine_is_unsupported() {
         ssl_mode: None,
         ca_cert_path: None,
         ssl_reject_unauthorized: None,
+        transport: None,
+        tls_server_name: None,
         host: "h".into(), port: 1, user: "u".into(), secret: None,
         database: None,
     };

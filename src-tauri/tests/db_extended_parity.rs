@@ -3,7 +3,7 @@ use serde_json::json;
 fn args(db_type: DatabaseType) -> ConnectArgs {
     ConnectArgs { db_type, host: ":memory:".into(), port: 0, user: String::new(), database: None,
         driver_profile: None, options: None, secret: None, ssl: false, ssl_mode: None,
-        ca_cert_path: None, ssl_reject_unauthorized: None }
+        ca_cert_path: None, ssl_reject_unauthorized: None, transport: None, tls_server_name: None }
 }
 fn external(db: DatabaseType, env: &str) -> Option<ConnectArgs> {
     let Ok(raw) = std::env::var(env) else { eprintln!("SKIP: {env} is not configured"); return None; };
