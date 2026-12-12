@@ -939,6 +939,124 @@ svg.lucide { display: block; flex: none; }
   display: flex; flex-direction: column; overflow: hidden;
 }
 .modal-card.sm { width: 430px; }
+.modal-card.conn-modal { width: 620px; border-radius: 18px; background: var(--surface-card); }
+.modal-card.conn-modal .modal-tabs { background: transparent; }
+.conn-modal-hd {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 18px 20px 14px; border-bottom: 1px solid var(--border-hairline);
+}
+.conn-modal-title { font-size: 17px; font-weight: 700; letter-spacing: -0.3px; color: var(--text-primary); }
+.conn-modal-sub { font-size: 12px; color: var(--text-faint); }
+.kind-cards { display: flex; gap: 10px; padding: 14px 20px 10px; }
+.kind-card {
+  flex: 1; text-align: left; padding: 13px 14px; border-radius: 14px;
+  border: 1px solid var(--border-hairline); background: var(--surface-card);
+  display: flex; align-items: center; gap: 10px; transition: all .14s;
+}
+.kind-card:hover { border-color: var(--border-hairline-alt); background: var(--surface-subtle); }
+.kind-card.active {
+  border: 2px solid var(--accent-primary); padding: 12px 13px;
+  background: var(--accent-soft-alt);
+}
+.kind-badge {
+  width: 36px; height: 36px; border-radius: 10px; flex: none;
+  display: grid; place-items: center;
+  background: var(--surface-sunken); color: var(--text-tertiary);
+}
+.kind-card.active .kind-badge { background: var(--accent-soft); color: var(--accent-primary); }
+.kind-title { font-size: 13.5px; font-weight: 700; color: var(--text-primary); }
+.kind-card.active .kind-title { color: var(--accent-primary); }
+.kind-sub { font-size: 11px; color: var(--text-faint); }
+
+.engine-picker { position: relative; }
+.engine-trigger {
+  width: 100%; display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px;
+  border-radius: 10px; border: 1px solid var(--border-hairline-alt);
+  background-color: var(--surface-sunken); cursor: pointer; text-align: left;
+  transition: border-color .12s, background-color .12s, box-shadow .12s;
+}
+.engine-trigger:hover { border-color: var(--text-faint); }
+.engine-trigger.open {
+  border-color: var(--accent-primary); background-color: var(--surface-card);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 12%, transparent);
+}
+.engine-trigger .chev { color: var(--text-faint); transition: transform .14s; flex: none; }
+.engine-trigger.open .chev { transform: rotate(180deg); }
+.engine-glyph {
+  width: 22px; height: 22px; border-radius: 6px; padding: 2px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--logo-tile-bg); border: 1px solid var(--logo-tile-border);
+}
+.engine-dropdown {
+  position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 80;
+  background: var(--surface-elevated); border: 1px solid var(--border-hairline-alt);
+  border-radius: 10px; box-shadow: var(--shadow-dropdown);
+  max-height: 296px; overflow-y: auto; display: none;
+}
+.engine-dropdown.open { display: block; }
+.engine-dd-search {
+  position: sticky; top: 0; z-index: 2; padding: 8px;
+  background: var(--surface-elevated); border-bottom: 1px solid var(--border-hairline);
+}
+.engine-dd-search-box { position: relative; display: flex; align-items: center; }
+.engine-dd-search-box .search-ic { position: absolute; left: 10px; color: var(--text-faint); pointer-events: none; display: grid; place-items: center; }
+.engine-dd-search input {
+  width: 100%; height: 32px; padding: 0 10px 0 30px; border-radius: 8px;
+  border: 1px solid var(--border-hairline-alt); background-color: var(--surface-sunken);
+  color: var(--text-primary); font-size: 12.5px; outline: none;
+}
+.engine-dd-search input:focus { border-color: var(--accent-primary); background-color: var(--surface-card); }
+.engine-dd-group {
+  padding: 7px 12px 3px; font-size: 10.5px; font-weight: 700;
+  letter-spacing: 0.04em; color: var(--text-faint);
+}
+.engine-dd-opt {
+  width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+  font-size: 13px; color: var(--text-primary); text-align: left; transition: background .1s;
+}
+.engine-dd-opt:hover { background: var(--surface-sunken); }
+.engine-dd-opt.active { background: var(--accent-soft); color: var(--accent-primary); font-weight: 600; }
+
+.input-with-icon {
+  height: 36px; border-radius: 10px; border: 1px solid var(--border-hairline-alt);
+  background-color: var(--surface-sunken); padding: 0 12px 0 10px;
+  display: flex; align-items: center; gap: 6px;
+  transition: border-color .12s, background-color .12s, box-shadow .12s;
+}
+.input-with-icon:hover { border-color: var(--text-faint); }
+.input-with-icon:focus-within {
+  border-color: var(--accent-primary); background-color: var(--surface-card);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 12%, transparent);
+}
+.input-with-icon input {
+  flex: 1; min-width: 0; height: 100%; border: none !important; background: transparent !important;
+  padding: 0 !important; box-shadow: none !important; font-size: 13px; color: var(--text-primary); outline: none;
+}
+.jdbc-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+  border-radius: 10px; border: 1px solid var(--border-hairline); background: var(--surface-subtle);
+}
+.tunnel-card { border: 1px solid var(--border-hairline); border-radius: 14px; overflow: hidden; }
+.tunnel-card-hd {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 14px; background: var(--surface-subtle); transition: background .14s;
+}
+.tunnel-card-hd.on { background: var(--accent-soft-alt); }
+.tunnel-card-bd {
+  padding: 14px; border-top: 1px solid var(--border-hairline);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.ssh-host-pick {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 8px 10px; border-radius: 10px; text-align: left;
+  border: 1px solid var(--border-hairline); background: var(--surface-card); transition: all .12s;
+}
+.ssh-host-pick:hover { border-color: var(--border-hairline-alt); background: var(--surface-subtle); }
+.ssh-host-pick.active { border: 1.5px solid var(--accent-primary); background: var(--accent-soft); }
+.tab-dot-ind {
+  display: inline-block; width: 6px; height: 6px; border-radius: 999px;
+  background: var(--accent-primary); margin-left: 5px; vertical-align: middle;
+}
 .modal-hd { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px 14px; border-bottom: 1px solid var(--border-hairline); }
 .modal-hd h3 { margin: 0; font-size: 14.5px; font-weight: 600; color: var(--text-primary); }
 .modal-bd { flex: 1; overflow-y: auto; padding: 16px 20px; }
@@ -1099,7 +1217,7 @@ svg.lucide { display: block; flex: none; }
         <div class="row" style="justify-content:space-between;margin-bottom:8px;">
           <div class="row gap8">
             <span class="vault-title">VAULT</span>
-            <span class="badge-accent mono">8</span>
+            <span id="vault-count-badge" class="badge-accent mono">8</span>
           </div>
           <div class="row gap2">
             <button class="icon-btn" id="btn-batch-mode" title="批量维护" onclick="toggleBatchMode()"><span data-icon="check-check" data-size="15"></span></button>
@@ -1180,7 +1298,7 @@ svg.lucide { display: block; flex: none; }
           <span id="active-wb-title">prod-orders-pg</span>
           <span class="tab-x" onclick="event.stopPropagation()"><span data-icon="x" data-size="12"></span></span>
         </div>
-        <button class="icon-btn" title="新建连接" onclick="openConnModal('basic')"><span data-icon="plus" data-size="15"></span></button>
+        <button class="icon-btn" title="新建连接" onclick="openNewConnModal(state.vaultFilter === 'host' ? 'host' : 'db')"><span data-icon="plus" data-size="15"></span></button>
       </div>
 
       <!-- ======== APP PANE 1: DB WORKBENCH ======== -->
@@ -1655,27 +1773,12 @@ svg.lucide { display: block; flex: none; }
 
 <!-- ======================== MODALS ======================== -->
 <div id="modal-conn" class="modal-backdrop" onclick="if(event.target===this)closeModals()">
-  <div class="modal-card">
-    <div class="modal-hd">
-      <div class="row gap8">
-        <span class="conn-tile db-logo" style="width:24px;height:24px;border-radius:6px;padding:3px;" data-dblogo="postgres"></span>
-        <h3>prod-orders-pg</h3>
-        <span class="tag-prod">PROD</span>
-      </div>
-      <button class="icon-btn" onclick="closeModals()"><span data-icon="x" data-size="15"></span></button>
-    </div>
-    <div class="modal-tabs" id="conn-modal-tabs">
-      <button class="on" data-ctab="basic" onclick="setConnTab('basic')">常规</button>
-      <button data-ctab="transport" onclick="setConnTab('transport')">SSH / 代理</button>
-      <button data-ctab="ssl" onclick="setConnTab('ssl')">SSL / TLS</button>
-      <button data-ctab="safety" onclick="setConnTab('safety')">安全与超时</button>
-    </div>
+  <div class="modal-card conn-modal" onclick="closeEngineDropdownOutside(event)">
+    <div id="conn-modal-header" class="conn-modal-hd"></div>
+    <div id="conn-kind-cards" class="kind-cards"></div>
+    <div id="conn-modal-tabs" class="modal-tabs"></div>
     <div id="conn-modal-body" class="modal-bd scrollon"></div>
-    <div class="modal-ft">
-      <button class="btn pill btn-secondary" style="margin-right:auto;" onclick="runConnTestDemo()">测试连接</button>
-      <button class="btn pill btn-ghost" onclick="closeModals()">取消</button>
-      <button class="btn pill btn-primary" onclick="closeModals();toast('已保存连接配置')">保存</button>
-    </div>
+    <div id="conn-modal-footer" class="modal-ft" style="justify-content:space-between;padding:14px 20px;background:var(--surface-card);"></div>
   </div>
 </div>
 
@@ -1776,7 +1879,7 @@ svg.lucide { display: block; flex: none; }
 
 <script>
 const ICON_PATHS = {"sparkles": "<path d=\"M9.94 14.06 6 18l-2-2 3.94-3.94\"/><path d=\"m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z\"/>", "sparkle": "<path d=\"m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z\"/>", "plus": "<path d=\"M5 12h14M12 5v14\"/>", "minus": "<path d=\"M5 12h14\"/>", "x": "<path d=\"M18 6 6 18M6 6l12 12\"/>", "check": "<path d=\"M20 6 9 17l-5-5\"/>", "chevron-down": "<path d=\"m6 9 6 6 6-6\"/>", "chevron-right": "<path d=\"m9 6 6 6-6 6\"/>", "chevron-left": "<path d=\"m15 6-6 6 6 6\"/>", "chevron-up": "<path d=\"m18 15-6-6-6 6\"/>", "arrow-right": "<path d=\"M5 12h14M12 5l7 7-7 7\"/>", "arrow-up-right": "<path d=\"M7 7h10v10M7 17 17 7\"/>", "arrow-up": "<path d=\"m5 12 7-7 7 7\"/><path d=\"M12 19V5\"/>", "bookmark": "<path d=\"m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z\"/>", "git-compare": "<circle cx=\"18\" cy=\"18\" r=\"3\"/><circle cx=\"6\" cy=\"6\" r=\"3\"/><path d=\"M13 6h3a2 2 0 0 1 2 2v7\"/><path d=\"M11 18H8a2 2 0 0 1-2-2V9\"/>", "grip-vertical": "<circle cx=\"9\" cy=\"12\" r=\"1\"/><circle cx=\"9\" cy=\"5\" r=\"1\"/><circle cx=\"9\" cy=\"19\" r=\"1\"/><circle cx=\"15\" cy=\"12\" r=\"1\"/><circle cx=\"15\" cy=\"5\" r=\"1\"/><circle cx=\"15\" cy=\"19\" r=\"1\"/>", "external-link": "<path d=\"M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\"/>", "info": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 16v-4M12 8h.01\"/>", "square": "<rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/>", "search": "<circle cx=\"11\" cy=\"11\" r=\"8\"/><path d=\"m21 21-4.3-4.3\"/>", "settings": "<path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/>", "terminal": "<path d=\"m4 17 6-6-6-6M12 19h8\"/>", "terminal-square": "<path d=\"m7 11 2-2-2-2M11 13h4\"/><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/>", "server": "<rect x=\"2\" y=\"3\" width=\"20\" height=\"8\" rx=\"2\"/><rect x=\"2\" y=\"13\" width=\"20\" height=\"8\" rx=\"2\"/><path d=\"M6 7h.01M6 17h.01\"/>", "database": "<ellipse cx=\"12\" cy=\"5\" rx=\"9\" ry=\"3\"/><path d=\"M3 5v14a9 3 0 0 0 18 0V5\"/><path d=\"M3 12a9 3 0 0 0 18 0\"/>", "hard-drive": "<path d=\"M22 12H2M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z\"/><path d=\"M6 16h.01M10 16h.01\"/>", "folder": "<path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>", "folder-open": "<path d=\"m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.55 6a2 2 0 0 1-1.94 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2\"/>", "folder-plus": "<path d=\"M12 10v6\"/><path d=\"M9 13h6\"/><path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>", "file": "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/>", "file-code": "<path d=\"M10 12.5 8 15l2 2.5M14 12.5l2 2.5-2 2.5\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/>", "plug": "<path d=\"M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z\"/>", "key": "<path d=\"m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4\"/><path d=\"m21 2-9.6 9.6\"/><circle cx=\"7.5\" cy=\"15.5\" r=\"5.5\"/>", "lock": "<rect width=\"18\" height=\"11\" x=\"3\" y=\"11\" rx=\"2\"/><path d=\"M7 11V7a5 5 0 0 1 10 0v4\"/>", "shield": "<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1Z\"/>", "wifi": "<path d=\"M12 20h.01M2 8.82a15 15 0 0 1 20 0M5 12.859a10 10 0 0 1 14 0M8.5 16.429a5 5 0 0 1 7 0\"/>", "cpu": "<rect width=\"16\" height=\"16\" x=\"4\" y=\"4\" rx=\"2\"/><rect width=\"6\" height=\"6\" x=\"9\" y=\"9\" rx=\"1\"/><path d=\"M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2\"/>", "activity": "<path d=\"M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2\"/>", "layers": "<path d=\"M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z\"/><path d=\"m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65\"/><path d=\"m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65\"/>", "trash-2": "<path d=\"M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M10 11v6M14 11v6\"/>", "broom": "<path d=\"m13 11 9-9\"/><path d=\"M14.6 12.6c.8.8.9 2.1.2 3L10 22l-8-8 6.4-4.8c.9-.7 2.2-.6 3 .2Z\"/><path d=\"m6.8 10.4 6.8 6.8\"/><path d=\"m5 17 1.4-1.4\"/>", "pencil": "<path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\"/>", "copy": "<rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"/><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/>", "refresh-cw": "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/>", "play": "<polygon points=\"6 3 20 12 6 21 6 3\"/>", "play-circle": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><polygon points=\"10 8 16 12 10 16 10 8\"/>", "save": "<path d=\"M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z\"/><path d=\"M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7M7 3v4a1 1 0 0 0 1 1h7\"/>", "download": "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3\"/>", "upload": "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12\"/>", "history": "<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\"/><path d=\"M3 3v5h5M12 7v5l4 2\"/>", "code": "<path d=\"m16 18 6-6-6-6M8 6l-6 6 6 6\"/>", "list": "<path d=\"M3 12h.01M3 18h.01M3 6h.01M8 12h13M8 18h13M8 6h13\"/>", "layout-grid": "<rect width=\"7\" height=\"7\" x=\"3\" y=\"3\" rx=\"1\"/><rect width=\"7\" height=\"7\" x=\"14\" y=\"3\" rx=\"1\"/><rect width=\"7\" height=\"7\" x=\"14\" y=\"14\" rx=\"1\"/><rect width=\"7\" height=\"7\" x=\"3\" y=\"14\" rx=\"1\"/>", "git-branch": "<line x1=\"6\" x2=\"6\" y1=\"3\" y2=\"15\"/><circle cx=\"18\" cy=\"6\" r=\"3\"/><circle cx=\"6\" cy=\"18\" r=\"3\"/><path d=\"M18 9a9 9 0 0 1-9 9\"/>", "network": "<rect x=\"9\" y=\"2\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"3\" y=\"16\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"15\" y=\"16\" width=\"6\" height=\"6\" rx=\"1\"/><path d=\"M12 8v4M6 16v-1a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1\"/>", "alarm-clock": "<circle cx=\"12\" cy=\"13\" r=\"8\"/><path d=\"M12 9v4l2 2\"/><path d=\"M5 3 2 6\"/><path d=\"m22 6-3-3\"/><path d=\"M6.38 18.7 4 21\"/><path d=\"M17.64 18.67 20 21\"/>", "m": "<path d=\"M4 20V4l8 10 8-10v16\"/>", "panel-right": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M15 3v18\"/>", "panel-left": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M9 3v18\"/>", "sidebar": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M9 3v18\"/>", "columns": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M12 3v18\"/>", "rows": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M3 12h18\"/>", "split-square": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M12 3v18\"/>", "star": "<polygon points=\"12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2\"/>", "message-square": "<path d=\"M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z\"/>", "message-circle": "<path d=\"M7.9 20A9 9 0 1 0 4 16.1L2 22Z\"/>", "send": "<path d=\"M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z\"/><path d=\"m21.854 2.147-10.94 10.939\"/>", "filter": "<polygon points=\"22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3\"/>", "arrow-up-down": "<path d=\"m21 16-4 4-4-4M17 20V4M3 8l4-4 4 4M7 4v16\"/>", "eye": "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/>", "eye-off": "<path d=\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49M14.084 14.158a3 3 0 0 1-4.242-4.242\"/><path d=\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143M2 2l20 20\"/>", "command": "<path d=\"M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3\"/>", "sun": "<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41\"/>", "moon": "<path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"/>", "monitor": "<rect width=\"20\" height=\"14\" x=\"2\" y=\"3\" rx=\"2\"/><path d=\"M8 21h8M12 17v4\"/>", "palette": "<path d=\"M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z\"/><circle cx=\"13.5\" cy=\"6.5\" r=\".5\" fill=\"currentColor\"/><circle cx=\"17.5\" cy=\"10.5\" r=\".5\" fill=\"currentColor\"/><circle cx=\"6.5\" cy=\"12.5\" r=\".5\" fill=\"currentColor\"/><circle cx=\"8.5\" cy=\"7.5\" r=\".5\" fill=\"currentColor\"/>", "bell": "<path d=\"M10.268 21a2 2 0 0 0 3.464 0M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326\"/>", "user": "<circle cx=\"12\" cy=\"8\" r=\"5\"/><path d=\"M20 21a8 8 0 0 0-16 0\"/>", "dollar-sign": "<line x1=\"12\" x2=\"12\" y1=\"2\" y2=\"22\"/><path d=\"M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6\"/>", "hash": "<line x1=\"4\" x2=\"20\" y1=\"9\" y2=\"9\"/><line x1=\"4\" x2=\"20\" y1=\"15\" y2=\"15\"/><line x1=\"10\" x2=\"8\" y1=\"3\" y2=\"21\"/><line x1=\"16\" x2=\"14\" y1=\"3\" y2=\"21\"/>", "type": "<path d=\"M4 7V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2M9 20h6M12 4v16\"/>", "calendar": "<path d=\"M8 2v4M16 2v4\"/><rect width=\"18\" height=\"18\" x=\"3\" y=\"4\" rx=\"2\"/><path d=\"M3 10h18\"/>", "clock": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><polyline points=\"12 6 12 12 16 14\"/>", "zap": "<path d=\"M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z\"/>", "flame": "<path d=\"M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z\"/>", "trending-up": "<polyline points=\"22 7 13.5 15.5 8.5 10.5 2 17\"/><polyline points=\"16 7 22 7 22 13\"/>", "radar": "<path d=\"M19.07 4.93A10 10 0 0 0 6.99 3.34M4 6h.01M2.29 9.62A10 10 0 1 0 21.31 8.35M16.24 7.76A6 6 0 1 0 8.23 16.67M12 18h.01M17.99 11.66A6 6 0 0 1 15.77 16.67M12 12h.01\"/><path d=\"M12 12 8.23 16.67\"/>", "more-horizontal": "<circle cx=\"12\" cy=\"12\" r=\"1\"/><circle cx=\"19\" cy=\"12\" r=\"1\"/><circle cx=\"5\" cy=\"12\" r=\"1\"/>", "more-vertical": "<circle cx=\"12\" cy=\"12\" r=\"1\"/><circle cx=\"12\" cy=\"5\" r=\"1\"/><circle cx=\"12\" cy=\"19\" r=\"1\"/>", "table": "<path d=\"M12 3v18M3 9h18M3 15h18\"/><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/>", "table-2": "<path d=\"M9 3H5a2 2 0 0 0-2 2v4m6-6h10a2 2 0 0 1 2 2v4M9 3v18m0 0h10a2 2 0 0 0 2-2V9M9 21H5a2 2 0 0 1-2-2V9m0 0h18\"/>", "maximize-2": "<path d=\"M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7\"/>", "minimize-2": "<path d=\"M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7\"/>", "link": "<path d=\"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71\"/><path d=\"M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71\"/>", "circle": "<circle cx=\"12\" cy=\"12\" r=\"10\"/>", "circle-check": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"m9 12 2 2 4-4\"/>", "alert-triangle": "<path d=\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z\"/><path d=\"M12 9v4M12 17h.01\"/>", "wrench": "<path d=\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z\"/>", "box": "<path d=\"M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z\"/><path d=\"m3.3 7 8.7 5 8.7-5M12 22V12\"/>", "gauge": "<path d=\"m12 14 4-4M3.34 19a10 10 0 1 1 17.32 0\"/>", "circle-dot": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><circle cx=\"12\" cy=\"12\" r=\"3\" fill=\"currentColor\"/>", "snippet": "<path d=\"M16 3h2a2 2 0 0 1 2 2v2M8 3H6a2 2 0 0 0-2 2v2M16 21h2a2 2 0 0 0 2-2v-2M8 21H6a2 2 0 0 1-2-2v-2\"/><path d=\"M9 9h6v6H9z\"/>", "function-square": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M9 17c2 0 2.8-1 2.8-2.8V10c0-2 1-3.3 3.2-3M9 11.2h5.7\"/>", "corner-down-right": "<path d=\"m15 10 5 5-5 5M4 4v7a4 4 0 0 0 4 4h12\"/>", "arrow-right-to-line": "<path d=\"M17 12H3M11 8l4 4-4 4M21 4v16\"/>", "wand": "<path d=\"m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72\"/><path d=\"m14 7 3 3M5 6v4M19 14v4M10 2v2M7 8H3M21 16h-4M11 3H9\"/>", "eraser": "<path d=\"m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21\"/><path d=\"M22 21H7\"/><path d=\"m5 11 9 9\"/>", "message-square-code": "<path d=\"M10 7.5 8 10l2 2.5M14 7.5l2 2.5-2 2.5\"/><path d=\"M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z\"/>", "arrow-left": "<path d=\"m12 19-7-7 7-7M19 12H5\"/>", "check-check": "<path d=\"M18 6 7 17l-5-5M22 10l-7.5 7.5L13 16\"/>", "loader": "<path d=\"M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83\"/>", "arrow-down": "<path d=\"M12 5v14M19 12l-7 7-7-7\"/>", "git-commit": "<circle cx=\"12\" cy=\"12\" r=\"3\"/><line x1=\"3\" x2=\"9\" y1=\"12\" y2=\"12\"/><line x1=\"15\" x2=\"21\" y1=\"12\" y2=\"12\"/>", "sliders": "<line x1=\"4\" x2=\"4\" y1=\"21\" y2=\"14\"/><line x1=\"4\" x2=\"4\" y1=\"10\" y2=\"3\"/><line x1=\"12\" x2=\"12\" y1=\"21\" y2=\"12\"/><line x1=\"12\" x2=\"12\" y1=\"8\" y2=\"3\"/><line x1=\"20\" x2=\"20\" y1=\"21\" y2=\"16\"/><line x1=\"20\" x2=\"20\" y1=\"12\" y2=\"3\"/><line x1=\"2\" x2=\"6\" y1=\"14\" y2=\"14\"/><line x1=\"10\" x2=\"14\" y1=\"8\" y2=\"8\"/><line x1=\"18\" x2=\"22\" y1=\"16\" y2=\"16\"/>", "compass": "<path d=\"m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z\"/><circle cx=\"12\" cy=\"12\" r=\"10\"/>", "globe": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20M2 12h20\"/>", "pin": "<path d=\"M12 17v5\"/><path d=\"M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z\"/>", "rotate-ccw": "<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\"/><path d=\"M3 3v5h5\"/>", "arrow-left-right": "<path d=\"M8 3 4 7l4 4\"/><path d=\"M4 7h16\"/><path d=\"m16 21 4-4-4-4\"/><path d=\"M20 17H4\"/>", "bar-chart-2": "<line x1=\"18\" x2=\"18\" y1=\"20\" y2=\"10\"/><line x1=\"12\" x2=\"12\" y1=\"20\" y2=\"4\"/><line x1=\"6\" x2=\"6\" y1=\"20\" y2=\"14\"/>", "file-text": "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><path d=\"M10 9H8\"/><path d=\"M16 13H8\"/><path d=\"M16 17H8\"/>", "panel-left-close": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M9 3v18\"/><path d=\"m16 15-3-3 3-3\"/>"};
-const DB_LOGOS = {"postgres": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#326690\" d=\"M637.03 195.02c46.746-10.137 96.82-8.857 141.824 8.244a188.6 188.6 0 0 1 79.719 59.085c9.881 12.595 11.161 29.44 11.776 44.902.512 36.813-6.861 73.216-16.23 108.544-17.92 65.536-45.057 128.359-79.156 186.829a170 170 0 0 1-11.11 16.589l-1.28-6.503c4.25-11.264 10.445-21.862 12.851-33.792 8.55-33.792 1.331-68.454-1.74-102.4-3.226-32.05 7.577-63.232 7.32-95.232 1.23-15.616-4.863-30.412-10.854-44.492-21.504-48.64-55.808-91.956-99.737-121.703-10.701-7.424-22.682-12.646-33.383-20.07\"/><path fill=\"#326690\" d=\"M507.29 199.475a220.16 220.16 0 0 1 163.532 44.954 261.9 261.9 0 0 1 83.61 116.94c-26.675-.972-56.986-2.047-78.592 16.692-19.558 16.691-22.118 45.21-17.715 69.12 10.24 56.985 43.469 105.318 67.993 156.518 6.503 12.032 15.258 22.528 23.552 33.28-9.932 5.069-20.992 9.882-26.624 20.173-9.83 16.077-6.348 35.686-8.806 53.555-5.632 50.023-11.264 100.096-19.302 149.76-3.79 23.808-13.824 49.152-36.096 60.98-22.733 11.775-49.255 19.097-74.906 15.103-24.32-4.3-39.629-27.238-46.592-49.612-5.018-18.74-5.53-38.298-6.963-57.55a1793 1793 0 0 1-1.331-139.775c1.024-18.227-8.192-37.171-24.27-46.08-7.782-4.352-16.895-4.967-25.6-5.632 6.862-34.304 27.495-63.847 34.56-98.048 9.217-42.291 4.097-86.323-5.273-128.103-4.608-20.838-20.275-39.27-41.165-44.339-32.153-8.192-64.512 4.557-93.286 18.074 3.584-47.207 16.128-95.54 44.698-133.888a132.56 132.56 0 0 1 88.576-52.122\"/><path fill=\"#326690\" d=\"M262.246 203.264c51.2-9.933 103.68.614 152.781 15.77a228.7 228.7 0 0 0-48.384 83.456 340.9 340.9 0 0 0-16.384 129.126c2.048 30.72.973 61.491-3.123 92.006a125.65 125.65 0 0 0 39.68 107.47c-19.866 23.5-40.96 45.926-60.211 69.99-8.55 10.137-19.968 22.17-34.509 19.148-16.947-4.966-27.75-20.582-37.171-34.662-25.549-41.267-40.96-87.86-55.04-134.144-15.77-54.784-29.082-110.438-36.762-167.014-3.789-43.008-1.433-89.19 20.378-127.488 16.333-29.082 46.745-47.565 78.745-53.607zm437.095 198.605c-6.298 5.222.512 12.953 5.837 15.462 13.107 7.731 30.976-3.072 31.436-18.227a37.53 37.53 0 0 0-37.273 2.765m-6.963-7.168c18.841-13.466 43.468-10.445 65.228-9.114-.921 30.413-10.24 60.263-7.168 90.931 2.714 37.888 13.568 78.592-4.096 114.535-23.705-47.667-54.374-93.184-65.024-146.279-3.072-16.896-3.788-38.297 11.06-50.022z\"/><path fill=\"#326690\" d=\"M439.45 402.79c-3.584 1.332-7.424 3.79-6.656 8.192 2.56 15.207 22.681 24.423 35.328 15.002 5.58-3.174 11.417-11.93 5.017-17.203-9.216-7.527-22.528-9.011-33.69-5.99m-66.356 11.623c23.604-15.463 51.2-27.495 79.821-25.856a34.82 34.82 0 0 1 32.051 25.958c13.005 52.327 16.999 110.49-7.884 160-8.55 19.149-15.872 38.861-21.812 58.983-41.37.41-76.544-34.919-83.916-74.752-5.018-22.528 1.536-45.159 2.304-67.738 1.74-25.498-.052-51.098-.512-76.595zm372.941 251.29c6.144-4.609 14.848-8.756 21.965-3.79 30.106 16.026 65.126 8.193 97.178 4.301-19.61 19.252-46.695 28.263-73.37 31.181-17.664 2.1-35.994 2.765-53.043-3.174.102-9.728-.41-21.3 7.27-28.519m-303.36 37.324c17.306-9.42 24.167-30.157 40.346-40.755 17.561-2.56 30.464 23.91 17.152 36.403-26.01 35.584-77.978 42.394-115.559 23.04 18.535-8.704 40.192-8.038 58.061-18.688\"/></svg>", "mysql": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#0a5af6\" d=\"M805.274 704c-38.196-1.024-67.84 2.918-92.672 13.62-7.168 2.918-18.586 2.918-19.559 12.185 3.84 3.84 4.301 10.189 7.68 15.565 5.683 9.728 15.719 22.835 24.781 29.696 10.035 7.73 20.07 15.513 30.618 22.323 18.585 11.725 39.628 18.483 57.753 30.208 10.547 6.758 20.992 15.513 31.54 22.835 5.222 3.891 8.55 10.24 15.257 12.646v-1.484c-3.38-4.352-4.3-10.701-7.629-15.565-4.761-4.864-9.574-9.216-14.336-14.08a229.6 229.6 0 0 0-49.664-49.152c-15.309-10.752-48.742-25.293-54.937-43.264l-.973-1.024c10.547-.922 22.989-4.864 32.973-7.783 16.23-4.403 31.027-3.379 47.77-7.782 7.68-1.946 15.257-4.403 22.937-6.758v-4.506c-8.653-8.704-14.848-20.429-23.86-28.672a641.5 641.5 0 0 0-78.847-59.853c-14.848-9.728-33.895-16.025-49.664-24.32-5.735-2.918-15.258-4.352-18.637-9.216-8.55-10.752-13.363-24.832-19.559-37.478a1217 1217 0 0 1-39.168-84.685c-8.601-18.944-13.824-37.888-24.32-55.45-49.254-82.688-102.707-132.761-184.832-181.913-17.715-10.24-38.707-14.643-61.132-19.968-11.93-.512-23.86-1.485-35.84-1.946-7.68-3.43-15.31-12.646-21.965-17.05-27.239-17.51-97.383-55.449-117.453-5.324-12.902 31.641 19.098 62.771 30.054 78.848 8.141 11.161 18.637 23.808 24.372 36.454 3.328 8.243 4.3 17.05 7.68 25.805 7.577 21.402 14.745 45.21 24.78 65.178 5.274 10.24 10.957 20.94 17.664 30.156 3.84 5.376 10.496 7.783 11.981 16.538-6.656 9.728-7.168 24.32-11.008 36.506-17.203 54.988-10.547 123.084 13.824 163.43 7.68 12.186 25.805 38.912 50.176 28.672 21.504-8.704 16.691-36.454 22.887-60.774 1.433-5.837.512-9.728 3.328-13.62v1.024c6.707 13.568 13.414 26.676 19.61 40.346 14.847 23.808 40.6 48.64 62.105 65.178 11.417 8.755 20.48 23.859 34.816 29.184v-1.434h-.922c-2.867-4.403-7.168-6.349-11.008-9.728a238.3 238.3 0 0 1-24.832-29.184 625 625 0 0 1-53.453-88.576c-7.68-15.104-14.336-31.642-20.53-46.694-2.868-5.837-2.868-14.592-7.68-17.51-7.169 10.7-17.665 19.967-22.887 33.023-9.063 20.992-10.035 46.746-13.415 73.523-1.894.512-.921 0-1.894.973-15.258-3.891-20.48-19.968-26.266-33.536-14.336-34.611-16.742-90.06-4.3-129.945 3.328-10.24 17.715-42.292 11.98-52.02-2.918-9.318-12.441-14.592-17.715-21.913a193.6 193.6 0 0 1-17.152-31.13c-11.469-27.238-17.254-57.446-29.593-84.685-5.735-12.646-15.821-25.804-23.91-37.427-9.063-13.158-19.098-22.374-26.266-37.939-2.356-5.376-5.735-14.131-1.895-19.968.922-3.891 2.867-5.376 6.656-6.349 6.195-5.325 23.91 1.485 30.106 4.403 17.664 7.27 32.46 14.132 47.257 24.32 6.656 4.864 13.824 14.08 22.426 16.538h10.086c15.258 3.38 32.461.973 46.797 5.376a303 303 0 0 1 68.762 33.536 428.85 428.85 0 0 1 148.992 166.4c5.734 11.162 8.14 21.402 13.363 33.075 10.035 23.86 22.477 48.18 32.46 71.527 10.036 22.886 19.61 46.182 33.946 65.177 7.168 10.24 35.84 15.565 48.692 20.941 9.574 4.352 24.37 8.243 32.972 13.62 16.23 10.188 32.461 21.862 47.77 33.074 7.578 5.837 31.488 18.023 32.922 27.75z\"/><path fill=\"#0a5af6\" d=\"M321.74 277.606a5.12 5.12 0 0 0-3.583-1.536 80.3 80.3 0 0 0-20.992 2.612 5.12 5.12 0 0 0-3.789 4.966v.973a5.12 5.12 0 0 0 2.662 4.505c2.048 3.482 4.506 6.503 6.81 9.216l1.946 2.15c2.048 2.305 3.89 4.404 5.478 6.708 1.843 3.686 3.584 7.424 5.325 11.213l.205.46 5.324 11.265a5.12 5.12 0 0 0 8.244 1.382 35 35 0 0 0 .716-.768c8.192-6.144 11.776-15.667 11.776-28.16a5.12 5.12 0 0 0-1.228-3.277 16 16 0 0 1-2.56-4.454 25.75 25.75 0 0 0-10.24-12.595l-1.741-1.23c-1.843-1.28-3.226-2.252-4.352-3.43\"/></svg>", "dm": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#ea4646\" d=\"M295.526 392.14c19.456-16.486 40.704-33.177 62.67-47.615-16.692 55.04-19.866 173.568 106.905 193.536 95.232 15.001 119.296 45.21 108.083 195.942-19.558 9.216-39.014 16.896-58.88 24.064 12.544-62.464 26.47-174.592-64.307-192.819-110.541-22.272-167.936-36.864-154.47-173.107\"/><path fill=\"#ea4646\" d=\"M373.248 334.643a889 889 0 0 1 58.368-33.536c-21.504 100.864-14.336 188.416 103.782 206.848 69.99 10.957 124.263 36.25 110.234 186.368a714 714 0 0 1-54.374 31.027c10.393-59.904 10.65-180.838-72.192-193.587-124.57-19.2-162.253-53.248-145.818-197.12\"/><path fill=\"#ea4646\" d=\"M449.075 292.71c19.61-8.755 47.053-20.48 57.856-23.552-21.35 75.93-10.496 195.994 86.835 211.968 90.983 14.9 132.813 65.69 123.188 162.356-18.484 14.694-35.482 27.238-54.426 39.936 16.128-93.082-18.432-172.237-82.79-181.556-138.138-20.07-153.6-77.875-130.663-209.152\"/><path fill=\"#1a2781\" d=\"M267.008 418.918c-89.702 84.685-137.78 197.786-100.915 280.064 41.984 93.799 195.891 111.002 315.494 68.71 25.395-110.796 38.298-172.338-63.488-191.897-148.173-28.57-149.913-87.193-151.091-156.877m484.3 193.536c87.758-85.81 148.583-202.547 104.346-289.075-50.022-97.792-207.974-100.454-316.006-64.46-31.744 86.527-23.04 194.355 65.946 207.308 129.228 18.74 134.348 72.858 145.715 146.227\"/><path fill=\"#de1a1b\" d=\"M295.526 392.09c19.456-16.538 40.704-33.178 62.67-47.668-16.692 55.092-19.866 173.62 106.905 193.536 95.232 15.053 119.296 45.261 108.083 195.994-19.558 9.216-39.014 16.896-58.88 24.064 12.544-62.515 26.47-174.592-64.307-192.87-110.541-22.221-167.936-36.864-154.47-173.056\"/><path fill=\"#de1a1b\" d=\"M373.248 334.643c18.842-11.98 37.427-22.323 58.368-33.536-21.504 100.864-14.336 188.416 103.782 206.848 69.99 10.957 124.263 36.25 110.234 186.368-18.534 11.879-35.533 21.095-54.374 31.027 10.393-59.904 10.65-180.838-72.192-193.587-124.57-19.2-162.253-53.248-145.818-197.12\"/><path fill=\"#de1a1b\" d=\"M449.075 292.71c19.61-8.755 47.053-20.48 57.856-23.552-21.35 75.93-10.496 195.994 86.835 211.968 90.983 14.9 132.813 65.69 123.188 162.407-18.484 14.592-35.482 27.136-54.426 39.885 16.128-93.03-18.432-172.237-82.79-181.556-138.138-20.07-153.6-77.875-130.663-209.152\"/></svg>", "oracle": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#c74634\" d=\"M363.827 761.805A251.853 251.853 0 0 1 110.95 508.877 251.853 251.853 0 0 1 363.878 256h296.295A251.853 251.853 0 0 1 913.1 508.928a251.853 251.853 0 0 1-252.928 252.877zm288.717-89.395a162.97 162.97 0 0 0 163.482-163.533 162.97 162.97 0 0 0-163.533-163.482H371.507a162.97 162.97 0 0 0-163.481 163.533c0 89.446 74.086 163.533 163.481 163.533h281.037z\"/></svg>", "sqlite": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#0f80cc\" d=\"M691.61 187.597H211.917a58.52 58.52 0 0 0-58.317 58.368v528.793c0 32.308 26.522 58.368 58.368 58.368h315.75c-3.379-156.672 50.637-461.824 163.892-645.53\"/><path fill=\"#003b57\" d=\"M803.482 170.189c-32.768-29.389-72.807-17.306-111.872 17.408-5.786 5.273-11.52 11.059-17.306 16.896-67.072 71.321-129.74 203.417-148.992 304.128 7.68 15.462 13.466 34.713 17.306 49.664 1.024 3.891 1.945 7.27 2.457 10.598 1.895 7.27 2.407 12.083 2.407 12.083s-.512-2.406-2.868-9.625c-.512-1.485-1.024-2.867-1.484-4.813-.512-.973-.512-1.485-.973-2.458-4.301-10.086-16.384-31.744-21.658-40.96-4.352 13.466-8.704 26.01-12.083 37.581 15.462 27.955 24.576 76.698 24.576 76.698l-4.813-14.029c-3.379-9.626-20.736-39.526-24.576-46.746-6.758 25.6-9.625 42.906-7.168 47.258 4.762 8.192 9.575 22.17 13.415 37.58 9.216 35.226 15.462 77.671 15.462 77.671s0 2.867.512 7.168a662 662 0 0 0 1.894 87.757c2.868 36.66 8.653 67.994 15.872 84.838l4.864-2.867c-10.598-33.28-14.95-76.185-13.004-126.31 2.867-76.186 20.224-168.704 52.992-264.704 54.988-145.101 131.174-261.274 200.55-316.672-63.59 57.344-149.402 242.944-175.002 311.91-28.928 77.107-49.152 149.402-61.696 218.368 21.197-65.075 89.703-92.57 89.703-92.57s33.69-41.471 72.755-100.761c-23.603 5.325-62.208 14.438-75.162 20.275-19.302 8.192-24.166 10.547-24.166 10.547s61.747-37.58 115.251-54.937c73.728-115.712 153.344-279.143 72.807-350.976\"/></svg>"};
+const DB_LOGOS = {"postgres": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#326690\" d=\"M637.03 195.02c46.746-10.137 96.82-8.857 141.824 8.244a188.6 188.6 0 0 1 79.719 59.085c9.881 12.595 11.161 29.44 11.776 44.902.512 36.813-6.861 73.216-16.23 108.544-17.92 65.536-45.057 128.359-79.156 186.829a170 170 0 0 1-11.11 16.589l-1.28-6.503c4.25-11.264 10.445-21.862 12.851-33.792 8.55-33.792 1.331-68.454-1.74-102.4-3.226-32.05 7.577-63.232 7.32-95.232 1.23-15.616-4.863-30.412-10.854-44.492-21.504-48.64-55.808-91.956-99.737-121.703-10.701-7.424-22.682-12.646-33.383-20.07\"/><path fill=\"#326690\" d=\"M507.29 199.475a220.16 220.16 0 0 1 163.532 44.954 261.9 261.9 0 0 1 83.61 116.94c-26.675-.972-56.986-2.047-78.592 16.692-19.558 16.691-22.118 45.21-17.715 69.12 10.24 56.985 43.469 105.318 67.993 156.518 6.503 12.032 15.258 22.528 23.552 33.28-9.932 5.069-20.992 9.882-26.624 20.173-9.83 16.077-6.348 35.686-8.806 53.555-5.632 50.023-11.264 100.096-19.302 149.76-3.79 23.808-13.824 49.152-36.096 60.98-22.733 11.775-49.255 19.097-74.906 15.103-24.32-4.3-39.629-27.238-46.592-49.612-5.018-18.74-5.53-38.298-6.963-57.55a1793 1793 0 0 1-1.331-139.775c1.024-18.227-8.192-37.171-24.27-46.08-7.782-4.352-16.895-4.967-25.6-5.632 6.862-34.304 27.495-63.847 34.56-98.048 9.217-42.291 4.097-86.323-5.273-128.103-4.608-20.838-20.275-39.27-41.165-44.339-32.153-8.192-64.512 4.557-93.286 18.074 3.584-47.207 16.128-95.54 44.698-133.888a132.56 132.56 0 0 1 88.576-52.122\"/><path fill=\"#326690\" d=\"M262.246 203.264c51.2-9.933 103.68.614 152.781 15.77a228.7 228.7 0 0 0-48.384 83.456 340.9 340.9 0 0 0-16.384 129.126c2.048 30.72.973 61.491-3.123 92.006a125.65 125.65 0 0 0 39.68 107.47c-19.866 23.5-40.96 45.926-60.211 69.99-8.55 10.137-19.968 22.17-34.509 19.148-16.947-4.966-27.75-20.582-37.171-34.662-25.549-41.267-40.96-87.86-55.04-134.144-15.77-54.784-29.082-110.438-36.762-167.014-3.789-43.008-1.433-89.19 20.378-127.488 16.333-29.082 46.745-47.565 78.745-53.607zm437.095 198.605c-6.298 5.222.512 12.953 5.837 15.462 13.107 7.731 30.976-3.072 31.436-18.227a37.53 37.53 0 0 0-37.273 2.765m-6.963-7.168c18.841-13.466 43.468-10.445 65.228-9.114-.921 30.413-10.24 60.263-7.168 90.931 2.714 37.888 13.568 78.592-4.096 114.535-23.705-47.667-54.374-93.184-65.024-146.279-3.072-16.896-3.788-38.297 11.06-50.022z\"/><path fill=\"#326690\" d=\"M439.45 402.79c-3.584 1.332-7.424 3.79-6.656 8.192 2.56 15.207 22.681 24.423 35.328 15.002 5.58-3.174 11.417-11.93 5.017-17.203-9.216-7.527-22.528-9.011-33.69-5.99m-66.356 11.623c23.604-15.463 51.2-27.495 79.821-25.856a34.82 34.82 0 0 1 32.051 25.958c13.005 52.327 16.999 110.49-7.884 160-8.55 19.149-15.872 38.861-21.812 58.983-41.37.41-76.544-34.919-83.916-74.752-5.018-22.528 1.536-45.159 2.304-67.738 1.74-25.498-.052-51.098-.512-76.595zm372.941 251.29c6.144-4.609 14.848-8.756 21.965-3.79 30.106 16.026 65.126 8.193 97.178 4.301-19.61 19.252-46.695 28.263-73.37 31.181-17.664 2.1-35.994 2.765-53.043-3.174.102-9.728-.41-21.3 7.27-28.519m-303.36 37.324c17.306-9.42 24.167-30.157 40.346-40.755 17.561-2.56 30.464 23.91 17.152 36.403-26.01 35.584-77.978 42.394-115.559 23.04 18.535-8.704 40.192-8.038 58.061-18.688\"/></svg>", "mysql": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#0a5af6\" d=\"M805.274 704c-38.196-1.024-67.84 2.918-92.672 13.62-7.168 2.918-18.586 2.918-19.559 12.185 3.84 3.84 4.301 10.189 7.68 15.565 5.683 9.728 15.719 22.835 24.781 29.696 10.035 7.73 20.07 15.513 30.618 22.323 18.585 11.725 39.628 18.483 57.753 30.208 10.547 6.758 20.992 15.513 31.54 22.835 5.222 3.891 8.55 10.24 15.257 12.646v-1.484c-3.38-4.352-4.3-10.701-7.629-15.565-4.761-4.864-9.574-9.216-14.336-14.08a229.6 229.6 0 0 0-49.664-49.152c-15.309-10.752-48.742-25.293-54.937-43.264l-.973-1.024c10.547-.922 22.989-4.864 32.973-7.783 16.23-4.403 31.027-3.379 47.77-7.782 7.68-1.946 15.257-4.403 22.937-6.758v-4.506c-8.653-8.704-14.848-20.429-23.86-28.672a641.5 641.5 0 0 0-78.847-59.853c-14.848-9.728-33.895-16.025-49.664-24.32-5.735-2.918-15.258-4.352-18.637-9.216-8.55-10.752-13.363-24.832-19.559-37.478a1217 1217 0 0 1-39.168-84.685c-8.601-18.944-13.824-37.888-24.32-55.45-49.254-82.688-102.707-132.761-184.832-181.913-17.715-10.24-38.707-14.643-61.132-19.968-11.93-.512-23.86-1.485-35.84-1.946-7.68-3.43-15.31-12.646-21.965-17.05-27.239-17.51-97.383-55.449-117.453-5.324-12.902 31.641 19.098 62.771 30.054 78.848 8.141 11.161 18.637 23.808 24.372 36.454 3.328 8.243 4.3 17.05 7.68 25.805 7.577 21.402 14.745 45.21 24.78 65.178 5.274 10.24 10.957 20.94 17.664 30.156 3.84 5.376 10.496 7.783 11.981 16.538-6.656 9.728-7.168 24.32-11.008 36.506-17.203 54.988-10.547 123.084 13.824 163.43 7.68 12.186 25.805 38.912 50.176 28.672 21.504-8.704 16.691-36.454 22.887-60.774 1.433-5.837.512-9.728 3.328-13.62v1.024c6.707 13.568 13.414 26.676 19.61 40.346 14.847 23.808 40.6 48.64 62.105 65.178 11.417 8.755 20.48 23.859 34.816 29.184v-1.434h-.922c-2.867-4.403-7.168-6.349-11.008-9.728a238.3 238.3 0 0 1-24.832-29.184 625 625 0 0 1-53.453-88.576c-7.68-15.104-14.336-31.642-20.53-46.694-2.868-5.837-2.868-14.592-7.68-17.51-7.169 10.7-17.665 19.967-22.887 33.023-9.063 20.992-10.035 46.746-13.415 73.523-1.894.512-.921 0-1.894.973-15.258-3.891-20.48-19.968-26.266-33.536-14.336-34.611-16.742-90.06-4.3-129.945 3.328-10.24 17.715-42.292 11.98-52.02-2.918-9.318-12.441-14.592-17.715-21.913a193.6 193.6 0 0 1-17.152-31.13c-11.469-27.238-17.254-57.446-29.593-84.685-5.735-12.646-15.821-25.804-23.91-37.427-9.063-13.158-19.098-22.374-26.266-37.939-2.356-5.376-5.735-14.131-1.895-19.968.922-3.891 2.867-5.376 6.656-6.349 6.195-5.325 23.91 1.485 30.106 4.403 17.664 7.27 32.46 14.132 47.257 24.32 6.656 4.864 13.824 14.08 22.426 16.538h10.086c15.258 3.38 32.461.973 46.797 5.376a303 303 0 0 1 68.762 33.536 428.85 428.85 0 0 1 148.992 166.4c5.734 11.162 8.14 21.402 13.363 33.075 10.035 23.86 22.477 48.18 32.46 71.527 10.036 22.886 19.61 46.182 33.946 65.177 7.168 10.24 35.84 15.565 48.692 20.941 9.574 4.352 24.37 8.243 32.972 13.62 16.23 10.188 32.461 21.862 47.77 33.074 7.578 5.837 31.488 18.023 32.922 27.75z\"/><path fill=\"#0a5af6\" d=\"M321.74 277.606a5.12 5.12 0 0 0-3.583-1.536 80.3 80.3 0 0 0-20.992 2.612 5.12 5.12 0 0 0-3.789 4.966v.973a5.12 5.12 0 0 0 2.662 4.505c2.048 3.482 4.506 6.503 6.81 9.216l1.946 2.15c2.048 2.305 3.89 4.404 5.478 6.708 1.843 3.686 3.584 7.424 5.325 11.213l.205.46 5.324 11.265a5.12 5.12 0 0 0 8.244 1.382 35 35 0 0 0 .716-.768c8.192-6.144 11.776-15.667 11.776-28.16a5.12 5.12 0 0 0-1.228-3.277 16 16 0 0 1-2.56-4.454 25.75 25.75 0 0 0-10.24-12.595l-1.741-1.23c-1.843-1.28-3.226-2.252-4.352-3.43\"/></svg>", "mariadb": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#157997\" d=\"M946.761 240.884a12.34 12.34 0 0 0-8.484-2.926c-8.485 0-19.456 5.852-25.357 9.021l-2.291 1.22a78.9 78.9 0 0 1-31.696 8.191c-11.215.341-20.919 1.024-33.548 2.39-74.8 7.85-108.154 66.608-140.288 123.367-17.554 30.964-35.596 63.05-60.367 87.576a164 164 0 0 1-16.335 14.141c-25.6 19.554-57.832 33.5-82.896 43.398-24.088 9.412-50.42 17.896-75.873 26.137-23.308 7.51-45.3 14.628-65.536 22.333-9.119 3.413-16.872 6.095-23.698 8.436-18.432 6.144-31.696 10.825-51.2 24.527a331 331 0 0 0-20.285 15.311c-15.41 12.63-29.062 27.307-40.521 43.788-9.9 15.116-21.31 29.16-34.085 41.838-4.096 4.145-11.362 6.144-22.235 6.144-12.776 0-28.234-2.682-44.618-5.559-16.871-3.072-34.328-5.949-49.25-5.949-12.19 0-21.454 2-28.427 6.095 0 0-11.703 7.022-16.628 16.092l4.876 2.194a100.5 100.5 0 0 1 20.675 15.311 101.2 101.2 0 0 0 21.553 15.702 19.3 19.3 0 0 1 6.631 4.34c-2.048 3.072-5.022 7.021-8.143 11.215-17.261 23.162-27.355 37.79-21.601 45.787 2.78 1.463 5.851 2.194 8.972 2.048 37.644 0 57.88-9.996 83.48-22.674 7.412-3.706 14.97-7.46 23.894-11.362 15.018-6.68 31.11-17.261 48.176-28.477 22.382-14.92 45.739-30.232 68.413-37.644a181.3 181.3 0 0 1 57.54-8.29c23.941 0 49.151 3.268 73.435 6.486 18.09 2.39 36.864 4.876 55.296 5.949 7.119.488 13.75.683 20.187.683 8.582 0 17.213-.488 25.747-1.414l2.096-.732c12.873-8.094 18.92-25.551 24.771-42.423 3.804-10.825 6.973-20.577 11.996-26.819a8 8 0 0 1 .975-.78 1.17 1.17 0 0 1 1.463.244v.487c-3.023 65.927-28.916 107.764-55.101 145.018l-17.554 19.213s24.527 0 38.473-5.51c50.858-15.604 89.234-49.884 117.223-104.644a452 452 0 0 0 18.432-43.203c.488-1.219 4.877-3.51 4.486 2.829-.195 1.901-.292 3.998-.438 6.144 0 1.316 0 2.633-.244 3.9-.732 9.265-2.828 28.673-2.828 28.673l15.701-8.631c37.888-24.528 67.096-73.972 89.234-150.967 9.216-32.086 15.994-63.878 21.943-91.965 7.12-33.743 13.263-62.61 20.285-73.874 11.02-17.555 27.892-29.453 44.178-41.01 2.243-1.56 4.486-3.071 6.68-4.73 20.48-14.774 40.863-31.743 45.35-63.487v-.732c3.266-23.649.487-29.696-2.634-32.426\"/></svg>", "sqlserver": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#8a8a8a\" d=\"M703.5 221.2c58 19.5 104.2 40 138.6 61.6 34.9 21 63.6 42.1 86.7 62.1 23.1 19.5 38.5 36.4 46.2 49.8 7.7 13.3 9.2 20.5 3.6 21-118 18-245.3 49.8-382.4 93.9 2.1 5.6 4.6 13.3 7.7 24.6s6.2 34.4 9.8 69.8c3.1 35.4 3.1 72.4-.5 109.8-4.1 37.5-14.9 84.7-32.8 140.6-18.5 55.9-44.1 111.4-76.5 166.8-3.1 4.6-32.8 3.1-89.8-4.1-128.8-16.9-227.4-46.2-297.2-86.7C9 865.3 17.8 785.8 143 691.4c61.6-47.7 109.3-97 144.2-148.8s54.9-101.6 60.1-148.8c5.1-47.2-2.1-91.4-21.6-132.9-19.5-42.1-50.8-77-92.9-105.7-20.5-13.3-27.7-28.2-21-44.1C226.1 74.9 298.5 38 426.8 0c-1 0 3.6 14.4 12.8 43.1 9.2 28.2 21 58 35.9 87.8s28.7 45.2 42.6 46.7c65.8 8.7 128.4 23.6 185.4 43.6M73.7 810.9c-.5.5-.5 5.6.5 14.9 1 9.2 6.2 22.1 15.4 38.5 9.8 15.9 24.1 30.8 43.1 44.7l21-28.2c13.3-18 27.7-37.5 42.1-59 14.4-21.6 23.1-34.9 25.1-41.1.5 0-8.7 2.6-28.2 7.7s-41.1 9.8-65.2 14.9c-24 5.6-42 7.6-53.8 7.6m71.9-112.4c-16.4 13.3-28.7 26.2-38 36.4-8.7 10.9-15.4 22.1-21.6 33.4-5.6 11.8-9.2 19.5-9.8 23.6s-1.5 7.2-2.6 9.2c13.9 0 65.2-13.3 152.9-41.1-17.5-40-25.7-72.4-24.1-97-20.9 9.9-39.9 22.2-56.8 35.5m2 223.3 183.2-67.2C299 837.1 269.3 815 241 787.3l-99 126.8zm11.3 2.1c12.8 11.8 29.3 22.1 50.8 30.8 21.6 8.7 36.4 13.3 46.2 15.4 9.8 1.5 16.4 3.1 22.1 4.6l67.2-101.1zm73.9-274.1c1.5 46.2 7.2 75.4 16.9 87.8 22.6-22.6 45.7-66.7 67.7-130.9-9.1 3.6-37.4 17.9-84.6 43.1m25.7-555.4c-6.7 4.6-12.8 9.8-19 15.9s-8.2 9.8-6.2 11.8c4.1 4.6 32.8 12.8 86.7 25.1l-51.3-60.1zm-18 524.6 141.1-123.2c-33.9 14.9-65.7 35.4-93.9 62.1zm14.4 0c14.4-9.8 71.3-37 169.9-82.1.5-10.8-1-20-4.6-28.7-4.1-8.2-6.7-13.3-9.2-15.9-2.6-2.1-4.6-3.6-6.7-4.6-5.2 9.6-55 53.3-149.4 131.3m75.9-384.4-19-62.1-50.8-17c13.9 9.8 37.5 35.9 69.8 79.1m-64.1 533.2c11.8 15.9 26.7 30.8 44.1 44.1 17.5 13.3 29.8 21.6 36.4 25.1 7.2 3.6 12.8 6.2 16.4 8.2 26.2-38.5 44.7-83.1 54.9-132.9-9.6 6.3-60.5 25.2-151.8 55.5m158.1-82.6c-17.5-15.9-31.8-31.8-43.6-48.2-11.8-15.9-18.5-26.7-21-31.8s-4.1-9.2-4.6-12.8c.5 2.1 0 5.6-1.5 9.8-1.5 4.6-4.1 9.8-6.7 15.9-2.6 6.2-6.2 12.8-10.8 21s-8.7 15.4-12.8 23.1c-4.1 7.2-8.7 15.4-12.8 24.1-4.6 8.2-8.7 15.9-11.8 22.1l-11.8 20c-3.6 6.2-5.6 9.8-7.2 11.8-1.5 2.1-2.6 3.6-3.1 5.1 69.1-21.1 118.4-41.1 147.7-60.1m-3.6-577.9c-12.8-2.6-26.7-5.1-40-7.7s-28.7-6.2-46.7-9.8c-17.5-3.6-29.8-6.2-35.9-7.7-6.2-1.5-11.8-2.6-15.9-4.1 1.5 4.6 24.6 30.8 69.8 77h19l73.9-46.2c-3.2 1-11.4.5-24.2-1.5M287.7 983.9c35.9-2.1 116.5-27.2 241.7-74.9-53.4-1-106.2-12.8-158.1-34.9zM400.6 89.3c24.6 3.6 39 5.1 43.1 5.1 1-2.1 2.1-4.1 2.1-6.7s-1.5-7.7-3.6-14.9c-2.6-7.7-4.6-14.4-6.2-20-2.1-5.6-4.1-12.8-7.2-20s-5.1-12.8-6.2-14.9-1.5-4.1-1.5-5.6c-1 0-10.8 4.6-29.8 12.8-19.5 8.2-39.5 17.5-60.1 27.2-20.5 9.8-31.8 14.9-33.9 16.9-2.1 2.1 8.7 5.1 31.8 9.2 22.8 3.7 47.4 7.8 71.5 10.9m-68.7 100.1c4.6 10.8 9.8 23.6 13.9 37 4.6 12.8 7.2 22.1 7.2 26.2l84.7-63.1-112.9-16.9zm-7.2 320.8c18.5-11.8 39.5-28.2 62.1-48.2-6.2-8.2-15.4-13.9-28.7-18-1.1 7.1-11.9 29.2-33.4 66.2m208.9 411.6c-63.1 26.7-132.4 47.2-208.9 62.1 26.2 14.4 82.6 25.7 168.9 32.8 8.2-9.2 21-41 40-94.9M363.7 291.5c4.6 2.1 7.7 35.4 8.2 100.6 18.5-16.9 43.6-40.5 73.9-70.8-16.9-10.8-44.1-21-82.1-29.8m102.1 3.1c1-23.1.5-42.6-2.6-59.5s-5.6-27.7-7.7-31.8-4.1-7.2-5.1-8.2l-79 68.3c14.9 2.5 46.2 13.2 94.4 31.2m-93.9 116.5c8.7 6.2 22.6 16.9 41.1 32.8 20.5-25.1 34.9-59.5 44.1-102.7-6.7 4.7-34.9 27.8-85.2 69.9m28.2 223.3c11.8 14.4 20 23.6 25.1 27.2s9.2 6.7 12.8 8.7c7.2-18.5 11.8-38 14.4-58.5 2.1-20 2.6-33.4 1.5-40.5l-2.1-18-80.1 32.8c7.4 18 17.1 33.9 28.4 48.3m170.4 133.4c-4.1 8.7-67.2 37.5-188.9 86.7 13.9 15.9 64.7 31.8 151.9 48.2 15-18.9 27.3-63.5 37-134.9m-178.1 62.1c8.7.5 28.7-5.6 62.1-19 32.8-13.3 57-24.1 73.9-31.8 16.4-8.2 30.8-14.4 42.1-20-21.6-4.6-61.1-22.6-119.1-52.9zm65.2-707.2-61.1 37 82.1 12.8zm95 270.5c-50.8 29.8-93.4 52.4-127.8 68.8 8.2 6.2 14.9 28.7 21 68.8 6.7-9.8 42.1-56 106.8-137.6m0-24.2-73.9-39.5c.5 5.1-2.1 16.4-7.2 33.4-5.6 17.5-9.8 30.8-12.8 39.5-3.1 9.2-5.6 16.4-7.7 21.6zm-85.7-173.5 7.2 11.8c4.6 8.7 7.7 20 9.8 34.4 1.5 13.9 0 30.8-4.6 49.8l123.2-67.7zm0 474.3L492 657c16.9-8.2 35.4-16.9 54.4-27.7s30.8-18 35.4-22.6l-104.2-62.1c0 65.7-4.1 107.2-10.7 125.2m114.9 59c3.1-10.8 6.2-26.2 8.7-46.7 2.1-20.5 2.6-40 .5-58.5l-26.2 14.9c-16.9 9.8-35.4 20.5-55.9 30.8-21 10.8-34.9 16.9-42.1 19l14.9 11.8c10.8 7.7 25.1 15.4 43.6 25.1 18 9.8 34.9 15.9 50.8 20zm86.3-272c-14.4-22.6-43.6-44.1-86.7-65.2-4.1 9.8-40.5 52.4-108.8 128.8 17.9-6.6 83.1-28.2 195.5-63.6m-155.6 94.4c11.8 7.7 26.2 15.4 42.1 24.6s27.7 14.9 34.9 17.5l1-13.9q0-13.05-1.5-33.9c-1-13.9-2.6-25.7-4.6-34.9l-90.8 30.8zm114-323.8-123.7 80.1c13.9 4.1 40 16.9 79 40 29.8-50.8 44.7-90.9 44.7-120.1m15.4 0c.5 5.1-2.1 19-8.2 41.1-6.2 22.1-10.8 38.5-14.4 50.8-4.1 11.8-7.2 21-9.8 28.7 39-20 101.1-42.1 185.8-66.2-17.9-12.3-69.2-30.3-153.4-54.4m46.2 222.7c22.1-21 43.6-45.7 64.2-73.4 21-27.7 33.9-46.7 40-56.5 6.2-10.8 10.8-19 13.9-25.7-10.8.5-77 23.6-196.6 68.8 26.1 15 52.3 44.2 78.5 86.8m274-41c-4.6-10.8-19.5-26.2-44.7-47.2-25.1-20.5-44.1-35.4-57.5-44.7-12.8-9.8-24.6-16.9-33.9-23.1-10.8 30.8-46.7 81.1-106.2 149.4 30.4-11.3 111.5-23.1 242.3-34.4\"/></svg>", "sqlite": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#0f80cc\" d=\"M691.61 187.597H211.917a58.52 58.52 0 0 0-58.317 58.368v528.793c0 32.308 26.522 58.368 58.368 58.368h315.75c-3.379-156.672 50.637-461.824 163.892-645.53\"/><path fill=\"#003b57\" d=\"M803.482 170.189c-32.768-29.389-72.807-17.306-111.872 17.408-5.786 5.273-11.52 11.059-17.306 16.896-67.072 71.321-129.74 203.417-148.992 304.128 7.68 15.462 13.466 34.713 17.306 49.664 1.024 3.891 1.945 7.27 2.457 10.598 1.895 7.27 2.407 12.083 2.407 12.083s-.512-2.406-2.868-9.625c-.512-1.485-1.024-2.867-1.484-4.813-.512-.973-.512-1.485-.973-2.458-4.301-10.086-16.384-31.744-21.658-40.96-4.352 13.466-8.704 26.01-12.083 37.581 15.462 27.955 24.576 76.698 24.576 76.698l-4.813-14.029c-3.379-9.626-20.736-39.526-24.576-46.746-6.758 25.6-9.625 42.906-7.168 47.258 4.762 8.192 9.575 22.17 13.415 37.58 9.216 35.226 15.462 77.671 15.462 77.671s0 2.867.512 7.168a662 662 0 0 0 1.894 87.757c2.868 36.66 8.653 67.994 15.872 84.838l4.864-2.867c-10.598-33.28-14.95-76.185-13.004-126.31 2.867-76.186 20.224-168.704 52.992-264.704 54.988-145.101 131.174-261.274 200.55-316.672-63.59 57.344-149.402 242.944-175.002 311.91-28.928 77.107-49.152 149.402-61.696 218.368 21.197-65.075 89.703-92.57 89.703-92.57s33.69-41.471 72.755-100.761c-23.603 5.325-62.208 14.438-75.162 20.275-19.302 8.192-24.166 10.547-24.166 10.547s61.747-37.58 115.251-54.937c73.728-115.712 153.344-279.143 72.807-350.976\"/></svg>", "duckdb": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path d=\"M512 921.6A409.09 409.09 0 0 1 102.4 512c0-226.611 182.989-409.6 409.6-409.6S921.6 285.389 921.6 512c0 226.355-182.989 409.6-409.6 409.6\"/><path fill=\"#fff100\" d=\"M731.034 450.765H650.65v121.241h80.384c33.536 0 60.979-27.648 60.979-60.979 0-33.28-27.443-60.262-60.98-60.262m-474.061 60.979a169.984 169.984 0 0 0 169.779 169.78 169.984 169.984 0 0 0 169.78-169.78 169.984 169.984 0 0 0-169.78-169.728 169.984 169.984 0 0 0-169.78 169.78z\"/></svg>", "cockroachdb": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1075 1024\"><path fill=\"#6646fe\" d=\"M675.123 629.658A368.44 368.44 0 0 0 548.301 253.44a328.96 328.96 0 0 1 164.659-43.776c21.914 0 43.725 2.1 65.229 6.4l9.062-36.352a370.7 370.7 0 0 0-74.342-7.475 366.1 366.1 0 0 0-197.632 57.446 366.2 366.2 0 0 0-197.632-57.446 370 370 0 0 0-74.291 7.526l9.01 36.301c21.505-4.3 43.367-6.4 65.332-6.4a329.6 329.6 0 0 1 164.71 43.725 368.384 368.384 0 0 0 22.426 591.104l10.598 7.27 10.548-7.27a368.9 368.9 0 0 0 149.248-214.835zM496.59 791.04a330.91 330.91 0 0 1-99.533-349.286 370.4 370.4 0 0 0 69.632 84.275 90.62 90.62 0 0 1 29.9 67.481zm18.739-273.408a331.9 331.9 0 0 1-66.355-65.536 91.44 91.44 0 0 1 0-110.797c18.944-25.088 41.267-47.309 66.457-66.048 25.498 18.944 48.026 41.523 67.072 66.97a90.52 90.52 0 0 1 0 108.544 334.5 334.5 0 0 1-67.174 66.867m18.637 273.408V593.51a90.62 90.62 0 0 1 30.003-67.481 369 369 0 0 0 69.53-84.275 331.16 331.16 0 0 1-99.533 349.286\"/></svg>", "tidb": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#e80230\" d=\"M855.654 512.154c0 56.422-.153 112.896.256 169.267 0 9.062-2.713 13.773-10.854 17.92a74510 74510 0 0 0-321.024 169.984c-7.68 3.993-13.824 4.813-22.22.358a62695 62695 0 0 0-323.84-170.7c-7.527-3.943-9.882-8.602-9.882-17.05.256-113.255.256-226.56 0-339.866 0-8.448 2.713-13.107 10.035-16.998A92518 92518 0 0 0 501.914 154.47c7.526-3.993 13.21-4.352 20.992-.256A65522 65522 0 0 0 847.462 326.4c7.783 4.096 8.295 9.267 8.295 16.538a25193 25193 0 0 0-.103 169.216M489.472 727.552V709.12c0-101.888.154-203.776-.358-305.664 0-11.622 2.713-17.971 13.363-23.194 28.774-14.182 56.832-29.696 85.248-44.697 3.174-1.946 6.246-4.096 9.216-6.349-27.648-14.643-53.402-28.672-79.616-41.83-3.482-1.741-9.728-.666-13.568 1.33a21905 21905 0 0 0-166.81 87.604c-13.517 7.168-32 11.878-38.502 23.398-6.912 12.186-2.355 31.13-2.714 47.104-.153 13.517 0 26.983 0 42.701l107.879-56.73v16.897c0 73.37 0 146.79.153 220.262 0 4.915 1.331 12.493 4.455 14.285 25.958 14.54 52.377 28.057 81.254 43.213zm85.248-22.528c4.915-2.15 8.397-3.43 11.674-5.12 20.787-11.008 41.37-22.323 62.464-32.666 8.857-4.352 12.185-9.523 12.134-19.814-.41-81.664-.205-163.328-.205-245.094 0-4.352-.46-8.704-.717-14.95-25.753 13.567-49.766 26.93-74.393 38.911-8.96 4.352-11.11 9.882-11.06 19.098.257 64.717 0 129.433 0 194.048.103 21.197.103 42.291.103 65.536v.102z\"/></svg>", "oceanbase": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#0181fd\" d=\"M906.598 322.509v265.113a791.9 791.9 0 0 0-333.516 39.783 1051.55 1051.55 0 0 1-418.919 54.886V416.768c96.205 9.216 195.687.82 293.53-27.034 13.21-3.788 26.726-8.09 39.936-12.39a1055 1055 0 0 1 419.225-54.886h-.256z\"/><path fill=\"#ffa005\" d=\"M496.589 256a591 591 0 0 1-44.851 17.05c-7.066 2.406-14.08 4.608-21.35 7.014-5.684 1.638-11.367 3.533-17.306 5.12-86.784 24.064-174.592 30.566-259.482 21.094v88.628a770.3 770.3 0 0 0 303.77-31.079l22.732-7.27a762 762 0 0 0 43.52-16.487L496.332 256z\"/><path fill=\"#07c846\" d=\"M563.866 748.39a616 616 0 0 1 44.902-17.05c7.014-2.406 14.029-4.607 21.35-7.014 5.632-1.587 11.316-3.481 17.255-5.12a685.6 685.6 0 0 1 259.481-21.094v-88.627a770.3 770.3 0 0 0-286.72 25.958c-5.734 1.587-11.417 3.226-17.05 5.12l-22.732 7.27a762 762 0 0 0-43.52 16.487l27.34 84.07z\"/></svg>", "clickhouse": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"red\" d=\"M102.4 808.192h105.318v98.765H102.4z\"/><path fill=\"#fc0\" d=\"M192.614 204.8h79.616v537.6h-79.616zm159.232 0h79.668v614.4h-79.616V204.8zm159.335 0h79.667v614.4H511.13V204.8zm159.283 0h79.667v614.4h-79.667zm159.283 249.6h79.667v115.2h-79.667z\"/></svg>", "doris": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1075 1024\"><path fill=\"#52c9a3\" d=\"M398.848 872.858c-36.813-8.704-69.99-47.616-76.698-89.856-3.84-24.372.41-44.442 14.08-66.458 4.096-6.554 69.018-74.086 151.757-157.798 84.48-85.504 147.61-151.143 151.86-158.004 8.601-13.824 17.51-35.174 19.763-47.36.921-4.812 2.816-9.216 4.25-9.728 3.122-1.228 85.094 81.05 100.351 100.762 28.365 36.096 32.103 51.814 32.256 69.786-.102 27.392-11.776 39.372-25.241 59.801-9.216 13.875-274.944 277.709-290.1 287.898-5.376 3.635-14.95 8.192-21.196 10.035-12.493 3.738-47.104 4.25-61.133.922z\"/><path fill=\"#14a8c9\" d=\"M419.328 389.018c-70.4-71.066-79.462-81.05-85.606-94.31-19.047-40.96-11.264-87.348 19.712-117.044 7.27-7.014 18.33-15.36 24.576-18.483 31.334-16.026 74.65-13.005 103.782 7.168 5.58 3.84 32.256 29.389 59.392 56.78 42.7 43.111 50.38 51.917 57.19 65.793 14.285 29.184 12.698 56.473-5.222 91.238-6.707 12.954-15.565 23.552-43.725 52.275-32.358 33.024-35.993 36.045-43.315 35.994-7.526 0-13.005-5.018-86.784-79.411\"/><path fill=\"#5369a9\" d=\"m256.666 698.624-4.967-5.325V327.526c0-7.372 11.776-9.881 18.33-9.932 7.27 0 14.336 6.553 100.352 93.184 80.793 81.254 92.672 88.012 92.62 99.993 0 11.981-11.775 18.688-92.62 99.994-87.347 87.859-93.03 93.133-100.71 93.133a16.64 16.64 0 0 1-13.057-5.274z\"/></svg>", "starrocks": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1075 1024\"><path fill=\"#01808f\" d=\"M224 303.667c-.922 19.456 7.936 30.003 20.275 39.731l238.387 195.994c22.016 18.534 23.808 30.874 8.807 54.733L374.938 771.533c-15.002 22.067-28.263 25.6-52.07 12.39l-74.19-42.393c-28.21-15.872-42.342-40.602-42.342-73.268V354.918c0-17.715 4.403-33.587 17.664-51.25m671.795 418.458c5.325-20.327-4.403-30.925-16.742-40.653-79.463-65.331-158.055-129.74-236.595-195.072-25.6-21.197-27.392-31.744-9.728-59.136 37.939-58.266 76.8-116.531 114.739-174.797 15.001-22.989 29.184-25.6 52.992-12.39 24.73 14.131 49.408 28.262 73.267 42.393 28.262 15.872 41.472 39.732 41.472 72.397v314.266c.922 18.534-4.403 36.198-19.405 52.94zM712.192 572.006c5.274 3.584 152.678 124.468 154.47 126.26 21.197 19.456 19.456 36.198-5.324 51.2-63.488 36.198-235.674 134.144-257.741 147.456-28.263 16.742-56.525 16.742-84.736 0-40.653-23.86-81.255-46.797-121.856-70.656-19.456-11.47-19.456-23.86 0-34.407 96.256-54.784 191.59-110.387 287.795-165.12 22.067-12.339 37.069-25.6 27.392-54.733\"/><path fill=\"#febd02\" d=\"M410.266 451.994a15286 15286 0 0 1-154.522-126.26c-21.146-19.456-19.405-36.198 5.325-51.2 63.539-36.198 235.725-134.144 257.792-147.456 28.211-16.742 56.473-16.742 84.736 0 40.601 23.86 81.203 46.797 121.856 70.656 19.405 11.47 19.405 23.808 0 34.407-96.256 54.784-191.59 110.387-287.847 165.12-22.016 12.339-37.068 25.6-27.34 54.733\"/></svg>", "opengauss": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#1f80c4\" d=\"M158.208 333.005a20.5 20.5 0 0 0-3.942 8.601h-.154v84.122a19.87 19.87 0 0 0 11.366 16.691l269.364 158.26a136.45 136.45 0 0 0 125.49 0l269.569-157.697a19.92 19.92 0 0 0 11.366-16.742l1.024-83.968-217.293-116.838-160.41 92.979a19.35 19.35 0 0 0-11.366 16.691v83.814c2.1 5.888 6.144 10.957 11.367 14.336 2.56-35.84 42.496-58.265 42.496-58.265l116.94-66.765 152.577 82.893-216.27 128.307a137.47 137.47 0 0 1-125.44 0l-226.508-133.58 226.406-133.53a126.4 126.4 0 0 1 62.823-15.207V153.6a126.8 126.8 0 0 0-62.823 15.155l-269.312 158.31a20.5 20.5 0 0 0-7.321 5.94zm679.117 236.851a19.87 19.87 0 0 0 3.43-9.882l-.358-83.302a19.87 19.87 0 0 1-11.367 16.691L560.026 651.571a136.45 136.45 0 0 1-125.543 0L164.966 492.75a19.87 19.87 0 0 1-11.366-16.743v83.456a19.87 19.87 0 0 0 11.366 16.692l269.517 158.412a137.42 137.42 0 0 0 125.543 0l269.312-157.9a19.87 19.87 0 0 0 7.987-6.81m3.43 119.654a19.87 19.87 0 0 1-11.366 16.692L560.026 863.949a136.45 136.45 0 0 1-125.543 0L164.966 705.74a19.87 19.87 0 0 1-11.366-16.794v-83.456a19.71 19.71 0 0 0 11.366 16.691l269.517 158.413a137.47 137.47 0 0 0 125.543 0l269.004-157.9a19.56 19.56 0 0 0 11.367-16.692l.358 83.456z\"/></svg>", "kingbase": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#c9151e\" d=\"M339.2 204.8v236.083l-148.531 73.421 148.48 69.99v239.104h130.457V650.342L833.28 823.398V687.872L469.606 514.304 833.28 338.381V209.05L469.606 377.702V204.8z\"/></svg>", "mongodb": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#10aa50\" d=\"M707.072 419.789C658.944 204.544 558.797 147.2 533.197 106.7A463 463 0 0 1 505.344 51.2c-1.382 19.098-3.84 31.18-19.866 45.67-32.153 29.082-168.704 142.03-180.224 386.612-10.7 228.044 165.172 368.64 188.416 383.18 17.92 8.91 39.63.154 50.228-8.038C628.685 799.59 744.55 642.15 707.226 419.789\"/><path fill=\"#b8c4c2\" d=\"M528.486 716.8c-4.454 62.26-7.628 98.406-18.944 133.99 0 0 7.424 59.239 12.647 122.01h18.432a1260 1260 0 0 1 20.121-131.43c-23.859-13.056-31.334-69.94-32.256-124.57\"/><path fill=\"#12924f\" d=\"M546.304 870.4c-23.706-11.469-30.618-65.28-31.642-115.405 5.837-82.688 7.578-165.632 5.12-248.473-1.228-43.52.564-402.74-10.24-455.322 7.424 17.818 15.924 35.072 25.55 51.712 25.292 41.42 124.518 99.942 172.031 319.744C744.192 649.37 630.17 809.728 546.355 870.4z\"/></svg>", "redis": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#a32422\" d=\"M844.8 724.855c-38.451 20.173-238.234 102.298-281.242 124.877-43.008 22.528-66.048 21.914-99.737 5.837-33.639-16.128-245.504-102.246-283.904-120.627-19.354-9.063-29.184-16.845-29.184-24.064v-73.114s276.685-60.057 321.382-76.237c44.647-16.179 60.109-16.588 98.048-2.662s265.421 54.989 303.002 68.608v72.038c0 7.476-8.653 14.848-28.314 25.293v.051z\"/><path fill=\"#dc382c\" d=\"M844.8 652.1c-38.451 20.02-238.234 102.195-281.242 124.365s-66.048 21.965-99.737 5.94c-33.69-16.078-245.504-102.196-283.904-120.423s-39.117-30.925-1.485-45.67c37.632-14.695 248.986-97.434 293.683-113.716 44.647-16.281 60.109-16.64 98.048-2.662 37.94 13.926 236.851 92.98 274.227 106.752 37.376 13.721 39.066 25.088.41 45.056z\"/><path fill=\"#a32422\" d=\"M844.8 605.815c-38.451 20.07-238.234 102.196-281.242 124.365-43.008 22.17-65.894 21.965-99.532 5.837-33.69-16.18-245.76-101.837-284.16-120.115-19.303-9.216-29.184-16.896-29.184-24.218v-72.806s276.736-60.263 321.433-76.442c44.647-16.179 60.109-16.64 98.048-2.56 37.94 14.131 265.421 54.784 303.002 68.506v72.09c0 7.475-8.653 15.001-28.314 25.343z\"/><path fill=\"#dc382c\" d=\"M844.8 532.753C806.298 552.875 606.566 635 563.507 657.17c-43.008 22.118-66.048 22.016-99.737 5.888C430.13 646.98 218.266 561.17 179.917 542.788c-38.4-18.33-39.117-30.822-1.536-45.568 37.632-14.694 249.037-97.638 293.683-113.459 44.698-15.872 60.109-16.845 98.048-3.072 37.99 13.773 236.902 93.491 274.227 106.854 37.376 13.312 39.117 25.088.512 45.056v.154z\"/><path fill=\"#a32422\" d=\"M844.8 482.27c-38.451 20.121-238.234 102.297-281.242 124.416-43.008 22.118-65.894 21.965-99.532 5.94-33.69-16.078-245.76-101.991-284.16-120.32-19.303-9.063-29.184-16.795-29.184-24.065v-73.114s276.736-60.057 321.433-76.185c44.647-16.128 60.109-16.64 98.048-2.714s265.319 54.99 302.9 68.71v72.04c.102 7.577-8.551 15-28.263 25.292\"/><path fill=\"#dc382c\" d=\"M844.8 409.31c-38.451 19.763-238.234 102.4-281.242 124.416-43.008 21.913-66.048 21.862-99.737 5.888-33.69-16.026-245.504-102.042-283.904-120.32-38.4-18.227-39.117-30.874-1.485-45.568 37.632-14.746 248.986-97.639 293.683-113.715 44.647-16.128 60.109-16.59 98.048-2.663 37.94 13.875 236.851 92.98 274.227 106.701 37.376 13.722 39.066 25.14.41 45.107z\"/><path fill=\"#fff\" d=\"m523.264 305.63 47.616-15.667-12.902 30.873 48.486 18.176L544 345.515l-14.08 33.792-22.63-37.684-72.295-6.502 54.016-19.456-16.281-29.9 50.483 19.865zm2.97 196.966L409.395 454.06l167.424-25.703zM364.288 357.751c49.306 0 89.446 15.565 89.446 34.56s-40.243 34.56-89.446 34.56c-49.254 0-89.549-15.564-89.549-34.56 0-18.995 40.141-34.56 89.549-34.56\"/><path fill=\"#741113\" d=\"m680.602 348.177 99.02 39.117-98.918 39.168-.102-78.336z\"/><path fill=\"#ac2724\" d=\"m680.602 348.177.102 78.285-10.752 4.147-99.02-39.117z\"/></svg>", "elasticsearch": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#343741\" d=\"M177.152 512c0 33.69 4.762 66.202 12.8 97.382h474.01a97.382 97.382 0 0 0 0-194.764h-474.01a388 388 0 0 0-12.8 97.382\"/><path fill=\"#fec514\" d=\"M832.512 309.043c13.62-12.544 26.317-26.06 37.888-40.448a388.6 388.6 0 0 0-303.77-146.022c-153.856 0-286.208 89.497-349.44 219.033h532.224a122.3 122.3 0 0 0 83.098-32.563\"/><path fill=\"#00bfb3\" d=\"M749.466 682.394H217.242c63.18 129.536 195.584 219.033 349.388 219.033A388.6 388.6 0 0 0 870.4 755.405a372 372 0 0 0-37.888-40.448 122.52 122.52 0 0 0-83.046-32.563\"/></svg>", "oracle": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#c74634\" d=\"M363.827 761.805A251.853 251.853 0 0 1 110.95 508.877 251.853 251.853 0 0 1 363.878 256h296.295A251.853 251.853 0 0 1 913.1 508.928a251.853 251.853 0 0 1-252.928 252.877zm288.717-89.395a162.97 162.97 0 0 0 163.482-163.533 162.97 162.97 0 0 0-163.533-163.482H371.507a162.97 162.97 0 0 0-163.481 163.533c0 89.446 74.086 163.533 163.481 163.533h281.037z\"/></svg>", "dm": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#ea4646\" d=\"M295.526 392.14c19.456-16.486 40.704-33.177 62.67-47.615-16.692 55.04-19.866 173.568 106.905 193.536 95.232 15.001 119.296 45.21 108.083 195.942-19.558 9.216-39.014 16.896-58.88 24.064 12.544-62.464 26.47-174.592-64.307-192.819-110.541-22.272-167.936-36.864-154.47-173.107\"/><path fill=\"#ea4646\" d=\"M373.248 334.643a889 889 0 0 1 58.368-33.536c-21.504 100.864-14.336 188.416 103.782 206.848 69.99 10.957 124.263 36.25 110.234 186.368a714 714 0 0 1-54.374 31.027c10.393-59.904 10.65-180.838-72.192-193.587-124.57-19.2-162.253-53.248-145.818-197.12\"/><path fill=\"#ea4646\" d=\"M449.075 292.71c19.61-8.755 47.053-20.48 57.856-23.552-21.35 75.93-10.496 195.994 86.835 211.968 90.983 14.9 132.813 65.69 123.188 162.356-18.484 14.694-35.482 27.238-54.426 39.936 16.128-93.082-18.432-172.237-82.79-181.556-138.138-20.07-153.6-77.875-130.663-209.152\"/><path fill=\"#1a2781\" d=\"M267.008 418.918c-89.702 84.685-137.78 197.786-100.915 280.064 41.984 93.799 195.891 111.002 315.494 68.71 25.395-110.796 38.298-172.338-63.488-191.897-148.173-28.57-149.913-87.193-151.091-156.877m484.3 193.536c87.758-85.81 148.583-202.547 104.346-289.075-50.022-97.792-207.974-100.454-316.006-64.46-31.744 86.527-23.04 194.355 65.946 207.308 129.228 18.74 134.348 72.858 145.715 146.227\"/><path fill=\"#de1a1b\" d=\"M295.526 392.09c19.456-16.538 40.704-33.178 62.67-47.668-16.692 55.092-19.866 173.62 106.905 193.536 95.232 15.053 119.296 45.261 108.083 195.994-19.558 9.216-39.014 16.896-58.88 24.064 12.544-62.515 26.47-174.592-64.307-192.87-110.541-22.221-167.936-36.864-154.47-173.056\"/><path fill=\"#de1a1b\" d=\"M373.248 334.643c18.842-11.98 37.427-22.323 58.368-33.536-21.504 100.864-14.336 188.416 103.782 206.848 69.99 10.957 124.263 36.25 110.234 186.368-18.534 11.879-35.533 21.095-54.374 31.027 10.393-59.904 10.65-180.838-72.192-193.587-124.57-19.2-162.253-53.248-145.818-197.12\"/><path fill=\"#de1a1b\" d=\"M449.075 292.71c19.61-8.755 47.053-20.48 57.856-23.552-21.35 75.93-10.496 195.994 86.835 211.968 90.983 14.9 132.813 65.69 123.188 162.407-18.484 14.592-35.482 27.136-54.426 39.885 16.128-93.03-18.432-172.237-82.79-181.556-138.138-20.07-153.6-77.875-130.663-209.152\"/></svg>", "h2": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#1021ff\" d=\"M887.091 296.329H107.622v427.468h779.47v-427.52z\"/><path fill=\"#0c08d5\" d=\"M887.091 360.43c-365.568 45.21-688.23 165.787-770.56 363.367h770.56z\"/><path fill=\"#fff\" d=\"M531.354 477.32h44.441v72.602h39.424v-72.601h44.34v195.686h-44.442v-81.254h-39.424v81.254H531.2V477.32zm210.176 72.602h-42.957c0-14.643.563-26.112 1.74-34.457s3.84-15.719 7.68-22.016a40 40 0 0 1 17.716-15.36c7.936-3.84 17.459-5.735 28.313-5.735 18.023 0 32 4.66 41.677 14.234 9.677 9.523 14.49 23.142 14.49 41.062 0 9.216-1.895 19.047-5.581 29.645-3.635 10.547-9.216 22.272-16.691 34.867l-24.064 41.114h39.424v39.885H691.814l64-109.159c7.732-13.056 11.725-24.934 11.725-35.789a22.53 22.53 0 0 0-3.584-13.21c-2.304-3.378-5.222-5.12-8.755-5.12-5.58 0-9.216 2.202-10.854 6.606-1.741 4.403-2.51 13.21-2.51 26.265v7.168z\"/></svg>", "dameng": "<svg width=\"100%\" height=\"100%\" style=\"display:block;\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#ea4646\" d=\"M295.526 392.14c19.456-16.486 40.704-33.177 62.67-47.615-16.692 55.04-19.866 173.568 106.905 193.536 95.232 15.001 119.296 45.21 108.083 195.942-19.558 9.216-39.014 16.896-58.88 24.064 12.544-62.464 26.47-174.592-64.307-192.819-110.541-22.272-167.936-36.864-154.47-173.107\"/><path fill=\"#ea4646\" d=\"M373.248 334.643a889 889 0 0 1 58.368-33.536c-21.504 100.864-14.336 188.416 103.782 206.848 69.99 10.957 124.263 36.25 110.234 186.368a714 714 0 0 1-54.374 31.027c10.393-59.904 10.65-180.838-72.192-193.587-124.57-19.2-162.253-53.248-145.818-197.12\"/><path fill=\"#ea4646\" d=\"M449.075 292.71c19.61-8.755 47.053-20.48 57.856-23.552-21.35 75.93-10.496 195.994 86.835 211.968 90.983 14.9 132.813 65.69 123.188 162.356-18.484 14.694-35.482 27.238-54.426 39.936 16.128-93.082-18.432-172.237-82.79-181.556-138.138-20.07-153.6-77.875-130.663-209.152\"/><path fill=\"#1a2781\" d=\"M267.008 418.918c-89.702 84.685-137.78 197.786-100.915 280.064 41.984 93.799 195.891 111.002 315.494 68.71 25.395-110.796 38.298-172.338-63.488-191.897-148.173-28.57-149.913-87.193-151.091-156.877m484.3 193.536c87.758-85.81 148.583-202.547 104.346-289.075-50.022-97.792-207.974-100.454-316.006-64.46-31.744 86.527-23.04 194.355 65.946 207.308 129.228 18.74 134.348 72.858 145.715 146.227\"/><path fill=\"#de1a1b\" d=\"M295.526 392.09c19.456-16.538 40.704-33.178 62.67-47.668-16.692 55.092-19.866 173.62 106.905 193.536 95.232 15.053 119.296 45.261 108.083 195.994-19.558 9.216-39.014 16.896-58.88 24.064 12.544-62.515 26.47-174.592-64.307-192.87-110.541-22.221-167.936-36.864-154.47-173.056\"/><path fill=\"#de1a1b\" d=\"M373.248 334.643c18.842-11.98 37.427-22.323 58.368-33.536-21.504 100.864-14.336 188.416 103.782 206.848 69.99 10.957 124.263 36.25 110.234 186.368-18.534 11.879-35.533 21.095-54.374 31.027 10.393-59.904 10.65-180.838-72.192-193.587-124.57-19.2-162.253-53.248-145.818-197.12\"/><path fill=\"#de1a1b\" d=\"M449.075 292.71c19.61-8.755 47.053-20.48 57.856-23.552-21.35 75.93-10.496 195.994 86.835 211.968 90.983 14.9 132.813 65.69 123.188 162.407-18.484 14.592-35.482 27.136-54.426 39.885 16.128-93.03-18.432-172.237-82.79-181.556-138.138-20.07-153.6-77.875-130.663-209.152\"/></svg>"};
 
 function iconSvg(name, size = 15, fill = 'none') {
   const stroke = size <= 13 ? 2 : 1.85;
@@ -2079,7 +2182,7 @@ function renderVaultList() {
         const tile = c.kind === 'db'
           ? `<div class="conn-tile db-logo">${DB_LOGOS[c.engine] || iconSvg('database', 15)}</div>`
           : `<div class="conn-tile">${iconSvg('terminal', 15)}</div>`;
-        return `<div class="conn-row ${isActive ? 'active' : ''}" onclick="handleVaultClick('${c.id}')">
+        return `<div class="conn-row ${isActive ? 'active' : ''}" onclick="handleVaultClick('${c.id}')" oncontextmenu="openVaultItemMenu(event,'${c.id}')">
           ${state.batchMode ? `<input type="checkbox" ${isSel ? 'checked' : ''} onclick="event.stopPropagation();toggleBatchItem('${c.id}')" />` : ''}
           ${tile}
           <div class="col grow">
@@ -2098,6 +2201,20 @@ function renderVaultList() {
     </div>`;
   }).join('');
   document.getElementById('batch-count-label').textContent = `已选 ${state.batchSelected.size} 项`;
+  const cntBadge = document.getElementById('vault-count-badge');
+  if (cntBadge) cntBadge.textContent = String(vaultConnections.length);
+}
+function openVaultItemMenu(ev, id) {
+  ev.preventDefault(); ev.stopPropagation();
+  const c = vaultConnections.find(x => x.id === id);
+  if (!c) return;
+  openContextMenu(ev.currentTarget, [
+    { label: c.kind === 'db' ? '打开数据库' : '连接终端', icon: c.kind === 'db' ? 'database' : 'terminal', run: () => handleVaultClick(id) },
+    { label: '编辑连接', icon: 'pencil', run: () => openEditConnModal(id, 'basic') },
+    { label: c.fav ? '取消收藏' : '收藏', icon: 'star', run: () => toggleFav(id) },
+    { sep: true },
+    { label: '新建连接', icon: 'plus', run: () => openNewConnModal(c.kind) },
+  ], ev.clientX, ev.clientY);
 }
 function toggleBatchItem(id) {
   if (state.batchSelected.has(id)) state.batchSelected.delete(id); else state.batchSelected.add(id);
@@ -3527,116 +3644,815 @@ function cancelTransferDemo() {
   if (j) { j.status = 'cancelled'; renderJobs(); }
 }
 
-/* ---- Connection Modal (with Custom JDBC dynamic fields, no-save-password, watermark) ---- */
-let connTunnelMode = 'reuse';
-let connEngineChoice = 'PostgreSQL';
-function openConnModal(tab = 'basic') { openModal('modal-conn'); setConnTab(tab); }
+/* ---- Connection Modal (1:1 Real NewConnectionModal.tsx: New + Edit, Host + DB, Searchable Grouped Engine Picker, JDBC Driver Row, SSH Tunnel / Proxy, SSL / mTLS, Safety) ---- */
+const ENGINE_GROUPS = [
+  { id: 'relational', label: '关系型' },
+  { id: 'distributed', label: '分布式 / NewSQL' },
+  { id: 'analytics', label: '分析型 / OLAP' },
+  { id: 'domestic', label: '国产数据库' },
+  { id: 'document', label: '文档 / KV / 搜索' },
+  { id: 'jdbc', label: 'JDBC（需驱动 JAR）' },
+];
+const ENGINE_CATALOG = [
+  { id: 'postgres', label: 'PostgreSQL', short: 'PG', port: '5432', group: 'relational', logo: 'postgres', version: 'PostgreSQL 16.4' },
+  { id: 'mysql', label: 'MySQL', short: 'SQL', port: '3306', group: 'relational', logo: 'mysql', version: 'MySQL 8.0.36' },
+  { id: 'mariadb', label: 'MariaDB', short: 'MAR', port: '3306', group: 'relational', logo: 'mariadb', version: 'MariaDB 11.4' },
+  { id: 'sqlserver', label: 'SQL Server', short: 'MSSQL', port: '1433', group: 'relational', logo: 'sqlserver', version: 'SQL Server 2022' },
+  { id: 'sqlite', label: 'SQLite', short: 'LITE', port: '', group: 'relational', logo: 'sqlite', fileDb: true, version: 'SQLite 3.46' },
+  { id: 'duckdb', label: 'DuckDB', short: 'DUCK', port: '', group: 'relational', logo: 'duckdb', fileDb: true, version: 'DuckDB 1.1' },
+  { id: 'cockroachdb', label: 'CockroachDB', short: 'CRDB', port: '26257', group: 'distributed', logo: 'cockroachdb', version: 'CockroachDB 24.1' },
+  { id: 'tidb', label: 'TiDB', short: 'TIDB', port: '4000', group: 'distributed', logo: 'tidb', version: 'TiDB 8.1' },
+  { id: 'oceanbase', label: 'OceanBase (MySQL)', short: 'OB', port: '2881', group: 'distributed', logo: 'oceanbase', version: 'OceanBase 4.3' },
+  { id: 'clickhouse', label: 'ClickHouse', short: 'CH', port: '8123', group: 'analytics', logo: 'clickhouse', version: 'ClickHouse 24.8' },
+  { id: 'doris', label: 'Apache Doris', short: 'DOR', port: '9030', group: 'analytics', logo: 'doris', version: 'Doris 2.1' },
+  { id: 'starrocks', label: 'StarRocks', short: 'SR', port: '9030', group: 'analytics', logo: 'starrocks', version: 'StarRocks 3.3' },
+  { id: 'opengauss', label: 'openGauss', short: 'OG', port: '5432', group: 'domestic', logo: 'opengauss', version: 'openGauss 6.0' },
+  { id: 'kingbase', label: 'KingbaseES', short: 'KB', port: '54321', group: 'domestic', logo: 'kingbase', version: 'KingbaseES V9' },
+  { id: 'mongodb', label: 'MongoDB', short: 'MGO', port: '27017', group: 'document', logo: 'mongodb', version: 'MongoDB 7.0' },
+  { id: 'redis', label: 'Redis', short: 'RDS', port: '6379', group: 'document', logo: 'redis', version: 'Redis 7.4' },
+  { id: 'elasticsearch', label: 'Elasticsearch', short: 'ES', port: '9200', group: 'document', logo: 'elasticsearch', version: 'Elasticsearch 8.15' },
+  { id: 'oracle', label: 'Oracle', short: 'ORA', port: '1521', group: 'jdbc', logo: 'oracle', jdbc: true, downloadable: true, driverClass: 'oracle.jdbc.OracleDriver', jarName: 'ojdbc11-23.4.0.jar', version: 'Oracle 19c' },
+  { id: 'dm', label: '达梦 DM', short: 'DM', port: '5236', group: 'jdbc', logo: 'dm', jdbc: true, downloadable: true, driverClass: 'dm.jdbc.driver.DmDriver', jarName: 'DmJdbcDriver18-8.1.3.jar', version: 'DM8' },
+  { id: 'h2', label: 'H2 Database', short: 'H2', port: '', group: 'jdbc', logo: 'h2', jdbc: true, downloadable: false, driverClass: 'org.h2.Driver', jarName: 'h2-2.2.224.jar (内置)', version: 'H2 2.2' },
+  { id: 'custom_jdbc', label: '自定义 JDBC', short: 'JDBC', port: '', group: 'jdbc', logo: null, jdbc: true, customJdbc: true, downloadable: false, driverClass: 'com.example.CustomDriver', jarName: 'custom-driver.jar', version: 'JDBC 4.3' },
+];
+const HOST_PROTOS = [
+  { id: 'ssh', label: 'SSH', port: '22' },
+  { id: 'mosh', label: 'Mosh', port: '22' },
+  { id: 'telnet', label: 'Telnet', port: '23' },
+  { id: 'serial', label: 'Serial', port: '' },
+  { id: 'vnc', label: 'VNC', port: '5900' },
+  { id: 'rdp', label: 'RDP', port: '3389' },
+  { id: 'local', label: '本地', port: '' },
+];
+
+const connForm = {
+  mode: 'new', // 'new' | 'edit'
+  editId: null,
+  kind: 'db', // 'db' | 'host'
+  tab: 'basic', // 'basic' | 'transport' | 'ssl' | 'safety'
+  engine: 'postgres',
+  engineOpen: false,
+  engineSearch: '',
+  jdbcInstalled: { h2: true, oracle: false, dm: false, custom_jdbc: true },
+  name: '',
+  group: '未分组',
+  host: '127.0.0.1',
+  port: '5432',
+  user: 'postgres',
+  password: '',
+  database: '',
+  options: '',
+  askPassword: false,
+  initSql: '',
+  notes: '',
+  jdbcUrl: 'jdbc:h2:mem:demo;DB_CLOSE_DELAY=-1',
+  jdbcClass: 'org.h2.Driver',
+  jdbcJar: '~/.catio/jdbc-drivers/h2-2.2.224.jar',
+  tunnelOn: false,
+  tunnelMode: 'reuse',
+  tunnelHostId: 'bastion-prod-01',
+  inlineJumpHost: '121.40.88.14',
+  inlineJumpPort: '22',
+  inlineJumpAuth: '私钥文件',
+  proxyCmd: '',
+  proxyProto: 'SOCKS5',
+  proxyHost: '127.0.0.1',
+  proxyPort: '1080',
+  sslOn: false,
+  sslMode: 'verify-full',
+  caCert: '',
+  clientCert: '',
+  clientKey: '',
+  sslNoVerify: false,
+  prod: false,
+  readOnly: false,
+  queryTimeout: '30',
+  writeTimeout: '10',
+  txTimeout: '300',
+  dbWhitelist: '',
+  // Host fields
+  proto: 'ssh',
+  hostName: '',
+  hostGroup: '生产服务器',
+  hostAddr: '',
+  hostPort: '22',
+  hostUser: 'root',
+  hostSecret: '',
+  hostAuth: 'password',
+  hostKeyPath: '~/.ssh/id_ed25519',
+  host2fa: '',
+  serialPort: '/dev/tty.usbserial-0001',
+  serialBaud: '115200',
+  hostNotes: '',
+  jumpOn: false,
+  jumpHost: '',
+  jumpPort: '22',
+  jumpUser: 'ops',
+  jumpSecret: '',
+  jumpAuth: 'password',
+  testState: 'idle',
+  testMsg: '',
+};
+
+function getEngineMeta(id) {
+  return ENGINE_CATALOG.find(e => e.id === id) || ENGINE_CATALOG[0];
+}
+function engineGlyphHtml(e) {
+  if (e.logo && DB_LOGOS[e.logo]) {
+    return `<span class="engine-glyph">${DB_LOGOS[e.logo]}</span>`;
+  }
+  return `<span class="engine-glyph mono" style="font-size:9px;font-weight:700;color:var(--text-secondary);">${escapeHtml(e.short)}</span>`;
+}
+function getAllGroupOptions() {
+  const base = ['未分组', '生产服务器', ...customGroups];
+  return [...new Set(base)];
+}
+
+function openNewConnModal(initialKind = 'db') {
+  Object.assign(connForm, {
+    mode: 'new',
+    editId: null,
+    kind: initialKind === 'host' ? 'host' : 'db',
+    tab: 'basic',
+    engine: 'postgres',
+    engineOpen: false,
+    engineSearch: '',
+    name: '',
+    group: '未分组',
+    host: '127.0.0.1',
+    port: '5432',
+    user: 'postgres',
+    password: '',
+    database: '',
+    options: '',
+    askPassword: false,
+    initSql: '',
+    notes: '',
+    tunnelOn: false,
+    tunnelMode: 'reuse',
+    tunnelHostId: 'bastion-prod-01',
+    sslOn: false,
+    sslMode: 'verify-full',
+    caCert: '',
+    clientCert: '',
+    clientKey: '',
+    sslNoVerify: false,
+    prod: false,
+    readOnly: false,
+    queryTimeout: '30',
+    writeTimeout: '10',
+    txTimeout: '300',
+    dbWhitelist: '',
+    proto: 'ssh',
+    hostName: '',
+    hostGroup: '生产服务器',
+    hostAddr: '',
+    hostPort: '22',
+    hostUser: 'root',
+    hostSecret: '',
+    hostAuth: 'password',
+    hostKeyPath: '~/.ssh/id_ed25519',
+    host2fa: '',
+    hostNotes: '',
+    jumpOn: false,
+    jumpHost: '',
+    jumpPort: '22',
+    jumpUser: 'ops',
+    jumpSecret: '',
+    jumpAuth: 'password',
+    testState: 'idle',
+    testMsg: '',
+  });
+  openModal('modal-conn');
+  renderConnModal();
+}
+
+function openEditConnModal(connId, tab = 'basic') {
+  const c = vaultConnections.find(x => x.id === connId) || vaultConnections[0];
+  const normTab = (tab === 'ssh' || tab === 'tunnel') ? 'transport' : tab;
+  const subParts = (c.sub || '').split('·').map(s => s.trim());
+  const addrPart = subParts[1] || '10.0.4.2:5432';
+  const isFile = c.engine === 'sqlite' || c.engine === 'duckdb';
+  const [parsedHost, parsedPort] = isFile ? [addrPart, ''] : addrPart.split(':');
+  Object.assign(connForm, {
+    mode: 'edit',
+    editId: c.id,
+    kind: c.kind,
+    tab: normTab,
+    engine: c.kind === 'db' ? (getEngineMeta(c.engine).id) : 'postgres',
+    engineOpen: false,
+    engineSearch: '',
+    name: c.name,
+    group: c.group || '未分组',
+    host: parsedHost || '10.0.4.2',
+    port: parsedPort || getEngineMeta(c.engine).port,
+    user: c.id === 'prod-orders-pg' ? 'order_ro' : 'admin',
+    password: '••••••••••••',
+    database: c.id === 'prod-orders-pg' ? 'commerce' : c.id === 'prod-report-mysql' ? 'bi_dw' : '',
+    options: '',
+    askPassword: false,
+    initSql: c.id === 'prod-orders-pg' ? "SET statement_timeout = '30s';" : '',
+    notes: c.prod ? '核心生产交易库，经堡垒机隧道访问' : '',
+    tunnelOn: c.id === 'prod-orders-pg' || c.id === 'prod-report-mysql',
+    tunnelMode: 'reuse',
+    tunnelHostId: 'bastion-prod-01',
+    sslOn: !!c.prod,
+    sslMode: 'verify-full',
+    caCert: c.prod ? '~/.catio/certs/prod-ca.pem' : '',
+    clientCert: c.prod ? '~/.catio/certs/client.crt' : '',
+    clientKey: c.prod ? '~/.catio/certs/client.key' : '',
+    sslNoVerify: false,
+    prod: !!c.prod,
+    readOnly: !!c.prod,
+    queryTimeout: '30',
+    writeTimeout: '10',
+    txTimeout: '300',
+    dbWhitelist: c.prod ? '^(commerce|reporting)$' : '',
+    proto: 'ssh',
+    hostName: c.name,
+    hostGroup: c.group || '生产服务器',
+    hostAddr: parsedHost || '121.40.88.14',
+    hostPort: parsedPort || '22',
+    hostUser: c.id === 'bastion-prod-01' ? 'ops' : 'root',
+    hostSecret: '',
+    hostAuth: 'keyFile',
+    hostKeyPath: '~/.ssh/id_ed25519',
+    host2fa: '',
+    hostNotes: '',
+    jumpOn: c.id === 'db-node-01',
+    jumpHost: c.id === 'db-node-01' ? '121.40.88.14' : '',
+    jumpPort: '22',
+    jumpUser: 'ops',
+    jumpSecret: '',
+    jumpAuth: 'keyFile',
+    testState: 'idle',
+    testMsg: '',
+  });
+  openModal('modal-conn');
+  renderConnModal();
+}
+
+function openConnModal(tab = 'basic') {
+  openEditConnModal(state.activeConn, tab);
+}
+
+function setConnKind(k) {
+  if (connForm.mode === 'edit') return;
+  connForm.kind = k;
+  if (k === 'db') connForm.tab = 'basic';
+  connForm.engineOpen = false;
+  connForm.testState = 'idle';
+  renderConnModal();
+}
 function setConnTab(tab) {
-  const t = (tab === 'ssh' || tab === 'tunnel') ? 'transport' : tab;
-  document.querySelectorAll('#conn-modal-tabs button').forEach(b => b.classList.toggle('on', b.dataset.ctab === t));
-  const body = document.getElementById('conn-modal-body');
-  if (t === 'basic') {
-    body.innerHTML = `<div class="col gap12">
-      <div class="row" style="justify-content:flex-end;gap:10px;margin-bottom:-4px;">
-        <button class="btn sm btn-ghost" onclick="toast('已解析连接 URI')">粘贴 URI</button>
-        <button class="btn sm btn-ghost" onclick="openImportToolsModal()">从其他客户端导入...</button>
+  connForm.tab = (tab === 'ssh' || tab === 'tunnel') ? 'transport' : tab;
+  connForm.engineOpen = false;
+  renderConnModal();
+}
+function toggleEngineDropdown(ev) {
+  ev.stopPropagation();
+  connForm.engineOpen = !connForm.engineOpen;
+  if (!connForm.engineOpen) connForm.engineSearch = '';
+  renderConnModal();
+  if (connForm.engineOpen) {
+    setTimeout(() => document.getElementById('engine-search-input')?.focus(), 10);
+  }
+}
+function closeEngineDropdownOutside(ev) {
+  if (!connForm.engineOpen) return;
+  if (!ev.target.closest('.engine-picker')) {
+    connForm.engineOpen = false;
+    connForm.engineSearch = '';
+    renderConnModal();
+  }
+}
+function selectConnEngine(id) {
+  const e = getEngineMeta(id);
+  connForm.engine = e.id;
+  connForm.engineOpen = false;
+  connForm.engineSearch = '';
+  connForm.testState = 'idle';
+  if (e.fileDb) {
+    if (!connForm.host || connForm.host === '127.0.0.1') connForm.host = e.id === 'duckdb' ? '~/data/warehouse.duckdb' : '~/data/local.db';
+    connForm.port = '';
+  } else {
+    if (connForm.host.startsWith('~/') || connForm.host.endsWith('.db') || connForm.host.endsWith('.duckdb')) connForm.host = '127.0.0.1';
+    connForm.port = e.port;
+    const defUsers = { postgres: 'postgres', mysql: 'root', mariadb: 'root', sqlserver: 'sa', oracle: 'system', dm: 'SYSDBA', clickhouse: 'default', mongodb: 'admin', redis: '' };
+    if (connForm.mode === 'new' && defUsers[e.id] !== undefined) connForm.user = defUsers[e.id];
+  }
+  renderConnModal();
+}
+function renderEngineDropdownList(q) {
+  connForm.engineSearch = q;
+  const host = document.getElementById('engine-dd-list');
+  if (!host) return;
+  const needle = q.trim().toLowerCase();
+  let html = '';
+  ENGINE_GROUPS.forEach(g => {
+    const items = ENGINE_CATALOG.filter(e => e.group === g.id && (!needle || `${e.label} ${e.id} ${g.label}`.toLowerCase().includes(needle)));
+    if (!items.length) return;
+    html += `<div class="engine-dd-group">${g.label}</div>`;
+    items.forEach(e => {
+      const active = connForm.engine === e.id;
+      html += `<button type="button" class="engine-dd-opt ${active ? 'active' : ''}" onclick="selectConnEngine('${e.id}')">
+        ${engineGlyphHtml(e)}
+        <span class="grow ell">${escapeHtml(e.label)}</span>
+        ${e.port ? `<span class="mono" style="font-size:10.5px;color:var(--text-faint);">:${e.port}</span>` : ''}
+        ${active ? `<span style="color:var(--accent-primary);">${iconSvg('check', 13)}</span>` : ''}
+      </button>`;
+    });
+  });
+  host.innerHTML = html || `<div style="padding:22px 12px;text-align:center;font-size:12.5px;color:var(--text-faint);">没有匹配的数据库引擎</div>`;
+}
+function pasteConnUriDemo() {
+  connForm.engine = 'postgres';
+  connForm.host = '10.0.8.15';
+  connForm.port = '5432';
+  connForm.user = 'analytics_ro';
+  connForm.database = 'bi_analytics';
+  connForm.sslOn = true;
+  if (!connForm.name) connForm.name = 'bi-analytics-pg';
+  connForm.testState = 'idle';
+  renderConnModal();
+  toast('已解析 URI · postgres://analytics_ro@10.0.8.15:5432/bi_analytics');
+}
+function downloadJdbcDriverDemo(engineId) {
+  connForm.jdbcInstalled[engineId] = true;
+  renderConnModal();
+  const e = getEngineMeta(engineId);
+  toast(`已安装驱动 ${e.jarName}`);
+}
+function selectHostProto(p) {
+  connForm.proto = p;
+  connForm.testState = 'idle';
+  const meta = HOST_PROTOS.find(x => x.id === p);
+  if (connForm.mode === 'new' && meta && meta.port) connForm.hostPort = meta.port;
+  renderConnModal();
+}
+
+function renderConnModal() {
+  const isEdit = connForm.mode === 'edit';
+  const isDb = connForm.kind === 'db';
+  const eng = getEngineMeta(connForm.engine);
+  const groups = getAllGroupOptions();
+
+  // 1. Header (1:1 NewConnectionModal.tsx L674-688)
+  document.getElementById('conn-modal-header').innerHTML = `
+    <div class="col" style="gap:2px;">
+      <div class="row gap8">
+        <span class="conn-modal-title">${isEdit ? '编辑连接' : '新建连接'}</span>
+        ${isEdit && isDb && connForm.prod ? '<span class="tag-prod">PROD</span>' : ''}
       </div>
-      <div class="grid-2">
-        <div class="field"><label>名称</label><input value="prod-orders-pg" /></div>
-        <div class="field"><label>数据库类型</label>
-          <select onchange="connEngineChoice=this.value;setConnTab('basic')">
-            ${['PostgreSQL', 'MySQL', 'SQL Server', 'SQLite', '达梦 DM', 'Oracle', '自定义 JDBC'].map(e => `<option ${connEngineChoice===e?'selected':''}>${e}</option>`).join('')}
+      <span class="conn-modal-sub">${isEdit ? '更新连接信息与认证方式' : '主机与数据库统一管理 · 凭据加密存储'}</span>
+    </div>
+    <div class="row gap8">
+      ${!isEdit && isDb ? `<button type="button" class="btn sm btn-ghost" onclick="openImportToolsModal()" title="导入外部客户端连接">${iconSvg('download', 14)}导入</button>` : ''}
+      <button type="button" class="icon-btn" onclick="closeModals()">${iconSvg('x', 16)}</button>
+    </div>`;
+
+  // 2. Kind Toggle Cards (1:1 NewConnectionModal.tsx L691-710)
+  const kindBox = document.getElementById('conn-kind-cards');
+  kindBox.classList.toggle('hidden', isEdit);
+  if (!isEdit) {
+    kindBox.innerHTML = `
+      <button type="button" class="kind-card ${!isDb ? 'active' : ''}" onclick="setConnKind('host')">
+        <div class="kind-badge">${iconSvg('server', 18)}</div>
+        <div class="col" style="line-height:1.3;">
+          <span class="kind-title">主机 / 终端</span>
+          <span class="kind-sub">SSH · Mosh · Telnet · Serial</span>
+        </div>
+      </button>
+      <button type="button" class="kind-card ${isDb ? 'active' : ''}" onclick="setConnKind('db')">
+        <div class="kind-badge">${iconSvg('database', 18)}</div>
+        <div class="col" style="line-height:1.3;">
+          <span class="kind-title">数据库</span>
+          <span class="kind-sub">57 种引擎 · 经隧道直连</span>
+        </div>
+      </button>`;
+  }
+
+  // 3. DB Sub-Tabs (hidden for Host kind)
+  const tabsEl = document.getElementById('conn-modal-tabs');
+  tabsEl.classList.toggle('hidden', !isDb);
+  if (isDb) {
+    const t = connForm.tab;
+    tabsEl.innerHTML = `
+      <button type="button" class="${t === 'basic' ? 'on' : ''}" onclick="setConnTab('basic')">常规</button>
+      <button type="button" class="${t === 'transport' ? 'on' : ''}" onclick="setConnTab('transport')">SSH / 代理${connForm.tunnelOn ? '<span class="tab-dot-ind"></span>' : ''}</button>
+      <button type="button" class="${t === 'ssl' ? 'on' : ''}" onclick="setConnTab('ssl')">SSL / TLS${connForm.sslOn ? '<span class="tab-dot-ind"></span>' : ''}</button>
+      <button type="button" class="${t === 'safety' ? 'on' : ''}" onclick="setConnTab('safety')">安全与超时${(connForm.prod || connForm.readOnly) ? '<span class="tab-dot-ind"></span>' : ''}</button>`;
+  }
+
+  // 4. Body
+  const body = document.getElementById('conn-modal-body');
+  if (isDb) {
+    if (connForm.tab === 'basic') {
+      const jdbcReady = !!connForm.jdbcInstalled[eng.id];
+      const jdbcBanner = eng.jdbc ? `
+        <div class="jdbc-card">
+          <div class="row gap10">
+            <span style="color:${jdbcReady ? 'var(--signal-green)' : 'var(--text-tertiary)'};">${iconSvg(jdbcReady ? 'circle-check' : 'hard-drive', 16)}</span>
+            <div class="col grow" style="gap:1px;">
+              <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);">${jdbcReady ? 'JDBC 驱动已就绪' : eng.downloadable ? 'JDBC 驱动未安装' : '需手动提供驱动 JAR'}</span>
+              <span class="mono ell" style="font-size:10.5px;color:var(--text-faint);">${jdbcReady ? escapeHtml(eng.jarName) : escapeHtml(eng.driverClass)}</span>
+            </div>
+            ${!jdbcReady && eng.downloadable ? `<button type="button" class="btn sm btn-secondary" onclick="downloadJdbcDriverDemo('${eng.id}')">${iconSvg('arrow-down', 13)}下载驱动</button>` : ''}
+          </div>
+          <div class="row gap8">
+            <span style="font-size:11px;color:var(--text-tertiary);flex:none;">驱动目录</span>
+            <span class="mono ell grow" style="font-size:10.5px;color:var(--text-faint);">~/.catio/jdbc-drivers</span>
+            <button type="button" class="btn sm btn-ghost" style="height:24px;padding:0 6px;font-size:11px;" onclick="toast('已打开 ~/.catio/jdbc-drivers')">${iconSvg('folder-open', 12)}打开目录</button>
+            <button type="button" class="btn sm btn-ghost" style="height:24px;padding:0 6px;font-size:11px;" onclick="downloadJdbcDriverDemo('${eng.id}')">${iconSvg('folder-plus', 12)}选择 JAR…</button>
+          </div>
+        </div>` : '';
+
+      const endpointFields = eng.customJdbc ? `
+        <div class="field"><label>JDBC URL</label><input class="mono" value="${escapeHtml(connForm.jdbcUrl)}" oninput="connForm.jdbcUrl=this.value" placeholder="jdbc:postgresql://127.0.0.1:5432/app" /></div>
+        <div class="grid-2">
+          <div class="field"><label>Driver Class</label><input class="mono" value="${escapeHtml(connForm.jdbcClass)}" oninput="connForm.jdbcClass=this.value" /></div>
+          <div class="field"><label>驱动 JAR 路径</label><input class="mono" value="${escapeHtml(connForm.jdbcJar)}" oninput="connForm.jdbcJar=this.value" /></div>
+        </div>` : eng.fileDb ? `
+        <div class="field">
+          <label>数据库文件路径</label>
+          <div class="row gap8">
+            <input class="mono grow" value="${escapeHtml(connForm.host)}" oninput="connForm.host=this.value" placeholder="/path/to/database.db 或 :memory:" />
+            <button type="button" class="btn btn-secondary" style="height:36px;flex:none;" onclick="connForm.host='~/data/analytics.db';renderConnModal();toast('已选择 analytics.db')">${iconSvg('folder-open', 14)}选择文件</button>
+          </div>
+          <span style="font-size:11px;color:var(--text-faint);">填写本地数据库文件路径；输入 :memory: 可创建临时内存库。</span>
+        </div>` : `
+        <div class="row gap10">
+          <div class="field" style="flex:2;"><label>主机</label><input class="mono" value="${escapeHtml(connForm.host)}" oninput="connForm.host=this.value;connForm.testState='idle'" placeholder="127.0.0.1" /></div>
+          <div class="field" style="flex:0.8;"><label>端口</label><input class="mono" value="${escapeHtml(connForm.port)}" oninput="connForm.port=this.value.replace(/\\D/g,'');connForm.testState='idle'" placeholder="${eng.port || '5432'}" /></div>
+        </div>
+        <div class="row gap10">
+          <div class="field" style="flex:1;"><label>用户</label><input class="mono" value="${escapeHtml(connForm.user)}" oninput="connForm.user=this.value" placeholder="用户名" /></div>
+          <div class="field" style="flex:1;">
+            <label>密码 / 密钥</label>
+            <div class="input-with-icon">
+              <span style="color:var(--text-faint);display:grid;place-items:center;">${iconSvg('lock', 12)}</span>
+              <input type="password" class="mono" value="${escapeHtml(connForm.password)}" oninput="connForm.password=this.value" placeholder="输入连接凭据" />
+            </div>
+          </div>
+        </div>
+        <div class="row gap10">
+          <div class="field" style="flex:1;"><label>数据库（可选）</label><input class="mono" value="${escapeHtml(connForm.database)}" oninput="connForm.database=this.value" placeholder="e.g. orders" /></div>
+          <div class="field" style="flex:1;"><label>高级参数（可选）</label><input class="mono" value="${escapeHtml(connForm.options)}" oninput="connForm.options=this.value" placeholder="connectTimeout=10" /></div>
+        </div>
+        <label class="row gap8" style="font-size:12px;color:var(--text-secondary);cursor:pointer;">
+          <input type="checkbox" ${connForm.askPassword ? 'checked' : ''} onchange="connForm.askPassword=this.checked" />
+          <span>每次连接时询问密码（不保存密码）</span>
+        </label>`;
+
+      body.innerHTML = `<div class="col gap12">
+        <div class="col" style="gap:5px;">
+          <div class="row" style="justify-content:space-between;">
+            <span style="font-size:11.5px;font-weight:600;color:var(--text-tertiary);">引擎</span>
+            <button type="button" class="btn sm btn-ghost" style="height:22px;padding:0 6px;font-size:11px;color:var(--accent-primary);" onclick="pasteConnUriDemo()">粘贴 URI</button>
+          </div>
+          <div class="engine-picker">
+            <button type="button" class="engine-trigger ${connForm.engineOpen ? 'open' : ''}" onclick="toggleEngineDropdown(event)">
+              ${engineGlyphHtml(eng)}
+              <span class="grow ell" style="font-size:13px;color:var(--text-primary);">${escapeHtml(eng.label)}</span>
+              <span class="chev">${iconSvg('chevron-down', 14)}</span>
+            </button>
+            <div class="engine-dropdown scrollon ${connForm.engineOpen ? 'open' : ''}" onclick="event.stopPropagation()">
+              <div class="engine-dd-search">
+                <div class="engine-dd-search-box">
+                  <span class="search-ic">${iconSvg('search', 14)}</span>
+                  <input id="engine-search-input" type="search" placeholder="搜索数据库引擎" value="${escapeHtml(connForm.engineSearch)}" oninput="renderEngineDropdownList(this.value)" onkeydown="if(event.key==='Escape'){connForm.engineOpen=false;connForm.engineSearch='';renderConnModal();}" />
+                </div>
+              </div>
+              <div id="engine-dd-list"></div>
+            </div>
+          </div>
+        </div>
+        ${jdbcBanner}
+        <div class="row gap10">
+          <div class="field" style="flex:1.4;"><label>名称</label><input value="${escapeHtml(connForm.name)}" oninput="connForm.name=this.value" placeholder="my-database" /></div>
+          <div class="field" style="flex:1;"><label>分组</label>
+            <select onchange="connForm.group=this.value">
+              ${groups.map(g => `<option value="${escapeHtml(g)}" ${connForm.group === g ? 'selected' : ''}>${escapeHtml(g)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        ${endpointFields}
+        <div class="field"><label>备注</label><textarea rows="2" placeholder="用途、负责人、密码提示等；不建议填写明文密码" oninput="connForm.notes=this.value">${escapeHtml(connForm.notes)}</textarea></div>
+      </div>`;
+      if (connForm.engineOpen) renderEngineDropdownList(connForm.engineSearch);
+    } else if (connForm.tab === 'transport') {
+      const sshHosts = vaultConnections.filter(x => x.kind === 'host');
+      const selHost = sshHosts.find(x => x.id === connForm.tunnelHostId) || sshHosts[0];
+      const targetEndpoint = `${connForm.host || '10.0.4.2'}:${connForm.port || eng.port || '5432'}`;
+      body.innerHTML = `<div class="col gap12">
+        <div class="tunnel-card">
+          <div class="tunnel-card-hd ${connForm.tunnelOn ? 'on' : ''}">
+            <div class="row gap10">
+              <div class="kind-badge" style="width:32px;height:32px;border-radius:9px;background:var(--surface-card);color:${connForm.tunnelOn ? 'var(--accent-primary)' : 'var(--text-tertiary)'};">${iconSvg('link', 16)}</div>
+              <div class="col" style="line-height:1.3;">
+                <span style="font-size:13px;font-weight:600;color:var(--text-primary);">经 SSH 隧道 / 代理连接</span>
+                <span style="font-size:11px;color:var(--text-faint);">数据库在私网 / 堡垒机之后</span>
+              </div>
+            </div>
+            <div class="toggle ${connForm.tunnelOn ? 'on' : ''}" onclick="connForm.tunnelOn=!connForm.tunnelOn;renderConnModal()"></div>
+          </div>
+          ${connForm.tunnelOn ? `
+          <div class="tunnel-card-bd">
+            <div class="seg">
+              <button type="button" class="${connForm.tunnelMode === 'reuse' ? 'on' : ''}" onclick="connForm.tunnelMode='reuse';renderConnModal()">复用 SSH 主机</button>
+              <button type="button" class="${connForm.tunnelMode === 'inline' ? 'on' : ''}" onclick="connForm.tunnelMode='inline';renderConnModal()">内联 SSH / 多跳</button>
+              <button type="button" class="${connForm.tunnelMode === 'proxy' ? 'on' : ''}" onclick="connForm.tunnelMode='proxy';renderConnModal()">SOCKS5 / HTTP 代理</button>
+            </div>
+            ${connForm.tunnelMode === 'reuse' ? `
+              <span style="font-size:11.5px;font-weight:600;color:var(--text-tertiary);">选择 Vault 中的主机作为跳板</span>
+              <div class="col gap6">
+                ${sshHosts.map(h => {
+                  const active = selHost && selHost.id === h.id;
+                  return `<button type="button" class="ssh-host-pick ${active ? 'active' : ''}" onclick="connForm.tunnelHostId='${h.id}';renderConnModal()">
+                    <div class="conn-tile" style="width:28px;height:28px;border-radius:8px;">${iconSvg('terminal', 14)}</div>
+                    <div class="col grow" style="line-height:1.25;">
+                      <span style="font-size:12.5px;font-weight:${active ? 600 : 500};color:${active ? 'var(--accent-primary)' : 'var(--text-primary)'};">${escapeHtml(h.name)}</span>
+                      <span class="mono" style="font-size:10.5px;color:var(--text-faint);">${escapeHtml(h.sub)}</span>
+                    </div>
+                    ${active ? `<span style="color:var(--accent-primary);">${iconSvg('check', 15)}</span>` : ''}
+                  </button>`;
+                }).join('')}
+              </div>
+              <div class="route-box mono">
+                <span class="route-node">${iconSvg('monitor', 13)}127.0.0.1:auto</span>
+                <span class="route-line"></span>
+                <span class="route-node">${iconSvg('shield', 13)}${escapeHtml(selHost ? selHost.name : 'bastion')}:22</span>
+                <span class="route-line"></span>
+                <span class="route-node">${iconSvg('database', 13)}${escapeHtml(targetEndpoint)}</span>
+              </div>` : connForm.tunnelMode === 'inline' ? `
+              <div class="row gap10">
+                <div class="field" style="flex:2;"><label>跳板主机</label><input class="mono" value="${escapeHtml(connForm.inlineJumpHost)}" oninput="connForm.inlineJumpHost=this.value" placeholder="bastion.example.com" /></div>
+                <div class="field" style="flex:0.8;"><label>端口</label><input class="mono" value="${escapeHtml(connForm.inlineJumpPort)}" oninput="connForm.inlineJumpPort=this.value" /></div>
+              </div>
+              <div class="grid-2">
+                <div class="field"><label>认证方式</label>
+                  <select onchange="connForm.inlineJumpAuth=this.value">
+                    ${['私钥文件', 'SSH Agent', '密码'].map(m => `<option ${connForm.inlineJumpAuth === m ? 'selected' : ''}>${m}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="field"><label>ProxyCommand（可选）</label><input class="mono" value="${escapeHtml(connForm.proxyCmd)}" oninput="connForm.proxyCmd=this.value" placeholder="cloudflared access ssh --hostname %h" /></div>
+              </div>` : `
+              <div class="grid-3">
+                <div class="field"><label>协议</label>
+                  <select onchange="connForm.proxyProto=this.value">
+                    ${['SOCKS5', 'HTTP CONNECT'].map(m => `<option ${connForm.proxyProto === m ? 'selected' : ''}>${m}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="field"><label>代理地址</label><input class="mono" value="${escapeHtml(connForm.proxyHost)}" oninput="connForm.proxyHost=this.value" /></div>
+                <div class="field"><label>端口</label><input class="mono" value="${escapeHtml(connForm.proxyPort)}" oninput="connForm.proxyPort=this.value" /></div>
+              </div>`}
+          </div>` : ''}
+        </div>
+      </div>`;
+    } else if (connForm.tab === 'ssl') {
+      body.innerHTML = `<div class="col gap12">
+        <label class="row gap8" style="font-size:12.5px;font-weight:600;color:var(--text-primary);cursor:pointer;">
+          <input type="checkbox" ${connForm.sslOn ? 'checked' : ''} onchange="connForm.sslOn=this.checked;renderConnModal()" />
+          <span>启用 SSL/TLS</span>
+        </label>
+        ${connForm.sslOn ? `
+          <div class="grid-2">
+            <div class="field"><label>SSL 模式</label>
+              <select onchange="connForm.sslMode=this.value">
+                ${['verify-full', 'verify-ca', 'require', 'disable'].map(m => `<option ${connForm.sslMode === m ? 'selected' : ''}>${m}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field"><label>CA 证书路径（可选）</label><input class="mono" value="${escapeHtml(connForm.caCert)}" oninput="connForm.caCert=this.value" placeholder="/path/to/ca.pem" /></div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>客户端证书（mTLS 可选）</label><input class="mono" value="${escapeHtml(connForm.clientCert)}" oninput="connForm.clientCert=this.value" placeholder="/path/to/client.crt" /></div>
+            <div class="field"><label>客户端私钥（mTLS 可选）</label><input class="mono" value="${escapeHtml(connForm.clientKey)}" oninput="connForm.clientKey=this.value" placeholder="/path/to/client.key" /></div>
+          </div>
+          <div class="col gap4">
+            <label class="row gap8" style="font-size:12px;color:var(--text-secondary);cursor:pointer;">
+              <input type="checkbox" ${connForm.sslNoVerify ? 'checked' : ''} onchange="connForm.sslNoVerify=this.checked" />
+              <span>不校验服务器证书</span>
+            </label>
+            <span style="font-size:10.5px;color:var(--text-faint);padding-left:23px;">跳过证书/主机名校验，仅在可信内网环境下使用。</span>
+          </div>` : `
+          <div style="padding:12px 14px;border-radius:10px;border:1px solid var(--border-hairline);background:var(--surface-subtle);font-size:12px;color:var(--text-faint);">
+            未启用传输加密。开启后可配置 CA 根证书与 mTLS 双向客户端证书。
+          </div>`}
+      </div>`;
+    } else {
+      body.innerHTML = `<div class="col gap12">
+        <div class="grid-2">
+          <div class="row" style="justify-content:space-between;padding:10px 12px;border-radius:10px;border:1px solid var(--border-hairline);">
+            <div><div style="font-size:12.5px;font-weight:600;">生产环境标记</div><div style="font-size:11px;color:var(--text-faint);">显示 PROD 标识</div></div>
+            <div class="toggle ${connForm.prod ? 'on' : ''}" onclick="connForm.prod=!connForm.prod;renderConnModal()"></div>
+          </div>
+          <div class="row" style="justify-content:space-between;padding:10px 12px;border-radius:10px;border:1px solid var(--border-hairline);">
+            <div><div style="font-size:12.5px;font-weight:600;">默认只读保护</div><div style="font-size:11px;color:var(--text-faint);">需临时解锁后方可写入</div></div>
+            <div class="toggle ${connForm.readOnly ? 'on' : ''}" onclick="connForm.readOnly=!connForm.readOnly;renderConnModal()"></div>
+          </div>
+        </div>
+        <div class="row" style="justify-content:space-between;padding:10px 12px;border-radius:10px;border:1px solid var(--border-hairline);">
+          <div><div style="font-size:12.5px;font-weight:600;">生产画布防呆水印</div><div style="font-size:11px;color:var(--text-faint);">在数据与 SQL 画布显示低透明度连接标识</div></div>
+          <div class="toggle ${state.watermark ? 'on' : ''}" onclick="state.watermark=!state.watermark;this.classList.toggle('on',state.watermark);document.getElementById('prod-watermark').classList.toggle('on',state.watermark);"></div>
+        </div>
+        <div class="grid-3">
+          <div class="field"><label>查询超时 (s)</label><input class="mono" value="${escapeHtml(connForm.queryTimeout)}" oninput="connForm.queryTimeout=this.value" /></div>
+          <div class="field"><label>写入超时 (s)</label><input class="mono" value="${escapeHtml(connForm.writeTimeout)}" oninput="connForm.writeTimeout=this.value" /></div>
+          <div class="field"><label>手动事务超时 (s)</label><input class="mono" value="${escapeHtml(connForm.txTimeout)}" oninput="connForm.txTimeout=this.value" /></div>
+        </div>
+        <div class="field"><label>可见数据库白名单正则</label><input class="mono" value="${escapeHtml(connForm.dbWhitelist)}" oninput="connForm.dbWhitelist=this.value" placeholder="如 ^(commerce|reporting)$" /></div>
+        <div class="field"><label>初始化 SQL</label><textarea rows="2" class="mono" placeholder="连接建立后自动执行，如 SET statement_timeout = '30s';" oninput="connForm.initSql=this.value">${escapeHtml(connForm.initSql)}</textarea></div>
+      </div>`;
+    }
+  } else {
+    // Host / Terminal mode (1:1 NewConnectionModal.tsx)
+    const p = connForm.proto;
+    const showNet = p !== 'local' && p !== 'serial';
+    const showCreds = p !== 'local' && p !== 'serial' && p !== 'telnet';
+    body.innerHTML = `<div class="col gap12">
+      <div class="col" style="gap:6px;">
+        <span style="font-size:11.5px;font-weight:600;color:var(--text-tertiary);">协议</span>
+        <div class="seg">
+          ${HOST_PROTOS.map(item => `<button type="button" class="${p === item.id ? 'on' : ''}" onclick="selectHostProto('${item.id}')">${item.label}</button>`).join('')}
+        </div>
+      </div>
+      ${p === 'serial' ? `
+        <div class="row gap10">
+          <div class="field" style="flex:2;"><label>串口</label><input class="mono" value="${escapeHtml(connForm.serialPort)}" oninput="connForm.serialPort=this.value" placeholder="COM3 / /dev/ttyUSB0" /></div>
+          <div class="field" style="flex:1;"><label>波特率</label>
+            <select onchange="connForm.serialBaud=this.value">
+              ${['9600','19200','38400','57600','115200','230400','460800','921600'].map(b => `<option ${connForm.serialBaud === b ? 'selected' : ''}>${b}</option>`).join('')}
+            </select>
+          </div>
+        </div>` : ''}
+      <div class="row gap10">
+        <div class="field" style="flex:1.4;"><label>名称</label><input value="${escapeHtml(connForm.hostName)}" oninput="connForm.hostName=this.value" placeholder="prod-bastion" /></div>
+        <div class="field" style="flex:1;"><label>分组</label>
+          <select onchange="connForm.hostGroup=this.value">
+            ${groups.map(g => `<option value="${escapeHtml(g)}" ${connForm.hostGroup === g ? 'selected' : ''}>${escapeHtml(g)}</option>`).join('')}
           </select>
         </div>
       </div>
-      ${connEngineChoice === '自定义 JDBC' ? `
-        <div class="field"><label>JDBC URL</label><input class="mono" value="jdbc:h2:mem:demo;DB_CLOSE_DELAY=-1" /></div>
-        <div class="grid-2">
-          <div class="field"><label>Driver Class</label><input class="mono" value="org.h2.Driver" /></div>
-          <div class="field"><label>驱动 JAR 路径</label><input class="mono" value="~/.catio/jdbc-drivers/h2-2.2.jar" /></div>
-        </div>` : `
-        <div class="grid-3">
-          <div class="field" style="grid-column:span 2;"><label>主机</label><input class="mono" value="10.0.4.2" /></div>
-          <div class="field"><label>端口</label><input class="mono" value="5432" /></div>
-        </div>
-        <div class="grid-3">
-          <div class="field"><label>用户名</label><input class="mono" value="order_ro" /></div>
-          <div class="field"><label>密码</label><input type="password" value="••••••••••••" /></div>
-          <div class="field"><label>数据库</label><input class="mono" value="commerce" /></div>
-        </div>`}
-      <label class="row gap8" style="font-size:12px;color:var(--text-secondary);cursor:pointer;"><input type="checkbox" /> 每次连接时询问密码（不保存密码）</label>
-      <div class="field"><label>初始化 SQL</label><textarea rows="2" class="mono">SET statement_timeout = '30s';</textarea></div>
-    </div>`;
-  } else if (t === 'transport') {
-    body.innerHTML = `<div class="col gap12">
-      <div class="seg">
-        <button class="${connTunnelMode === 'reuse' ? 'on' : ''}" onclick="connTunnelMode='reuse';setConnTab('transport')">复用 SSH 主机</button>
-        <button class="${connTunnelMode === 'inline' ? 'on' : ''}" onclick="connTunnelMode='inline';setConnTab('transport')">内联 SSH / 多跳</button>
-        <button class="${connTunnelMode === 'proxy' ? 'on' : ''}" onclick="connTunnelMode='proxy';setConnTab('transport')">SOCKS5 / HTTP 代理</button>
-      </div>
-      ${connTunnelMode === 'reuse' ? `
-        <div class="grid-2">
-          <div class="field"><label>SSH 主机</label><select><option>bastion-prod-01 (ops@121.40.88.14:22)</option><option>db-node-01 (root@10.0.4.2:22)</option></select></div>
-          <div class="field"><label>隧道配置</label><select><option>默认本地转发</option><option>prod-vpc-bastion</option></select></div>
-        </div>
-        <div class="route-box mono">
-          <span class="route-node">${iconSvg('monitor', 13)}127.0.0.1:auto</span>
-          <span class="route-line"></span>
-          <span class="route-node">${iconSvg('shield', 13)}bastion-prod-01:22</span>
-          <span class="route-line"></span>
-          <span class="route-node">${iconSvg('database', 13)}10.0.4.2:5432</span>
-        </div>` : connTunnelMode === 'inline' ? `
-        <div class="grid-3">
-          <div class="field" style="grid-column:span 2;"><label>跳板主机</label><input class="mono" value="121.40.88.14" /></div>
-          <div class="field"><label>端口</label><input class="mono" value="22" /></div>
-        </div>
-        <div class="grid-2">
-          <div class="field"><label>认证方式</label><select><option>私钥文件</option><option>SSH Agent</option><option>密码</option></select></div>
-          <div class="field"><label>ProxyCommand（可选）</label><input class="mono" placeholder="cloudflared access ssh --hostname %h" /></div>
-        </div>` : `
-        <div class="grid-3">
-          <div class="field"><label>协议</label><select><option>SOCKS5</option><option>HTTP CONNECT</option></select></div>
-          <div class="field"><label>代理地址</label><input class="mono" value="127.0.0.1" /></div>
-          <div class="field"><label>端口</label><input class="mono" value="1080" /></div>
-        </div>`}
-    </div>`;
-  } else if (t === 'ssl') {
-    body.innerHTML = `<div class="col gap12">
-      <div class="grid-2">
-        <div class="field"><label>SSL 模式</label><select><option>verify-full</option><option>verify-ca</option><option>require</option><option>disable</option></select></div>
-        <div class="field"><label>CA 证书</label><input class="mono" value="~/.catio/certs/prod-ca.pem" /></div>
-      </div>
-      <div class="grid-2">
-        <div class="field"><label>客户端证书</label><input class="mono" value="~/.catio/certs/client.crt" /></div>
-        <div class="field"><label>客户端私钥</label><input class="mono" value="~/.catio/certs/client.key" /></div>
-      </div>
-    </div>`;
-  } else {
-    body.innerHTML = `<div class="col gap12">
-      <div class="grid-2">
-        <div class="row" style="justify-content:space-between;padding:10px 12px;border-radius:9px;border:1px solid var(--border-hairline);">
-          <div><div style="font-size:12.5px;font-weight:600;">生产环境标记</div><div style="font-size:11px;color:var(--text-faint);">显示 PROD 标识</div></div>
-          <div class="toggle on" onclick="this.classList.toggle('on')"></div>
-        </div>
-        <div class="row" style="justify-content:space-between;padding:10px 12px;border-radius:9px;border:1px solid var(--border-hairline);">
-          <div><div style="font-size:12.5px;font-weight:600;">默认只读保护</div><div style="font-size:11px;color:var(--text-faint);">需临时解锁后方可写入</div></div>
-          <div class="toggle on" onclick="this.classList.toggle('on')"></div>
-        </div>
-      </div>
-      <div class="row" style="justify-content:space-between;padding:10px 12px;border-radius:9px;border:1px solid var(--border-hairline);">
-        <div><div style="font-size:12.5px;font-weight:600;">生产画布防呆水印</div><div style="font-size:11px;color:var(--text-faint);">在数据与 SQL 画布显示低透明度连接标识</div></div>
-        <div class="toggle ${state.watermark ? 'on' : ''}" onclick="state.watermark=!state.watermark;this.classList.toggle('on',state.watermark);document.getElementById('prod-watermark').classList.toggle('on',state.watermark);"></div>
-      </div>
-      <div class="grid-3">
-        <div class="field"><label>查询超时 (s)</label><input class="mono" value="30" /></div>
-        <div class="field"><label>写入超时 (s)</label><input class="mono" value="10" /></div>
-        <div class="field"><label>手动事务超时 (s)</label><input class="mono" value="300" /></div>
-      </div>
-      <div class="field"><label>可见数据库白名单正则</label><input class="mono" placeholder="如 ^(commerce|reporting)$" /></div>
+      ${showNet ? `
+        <div class="row gap10">
+          <div class="field" style="flex:2;"><label>主机</label><input class="mono" value="${escapeHtml(connForm.hostAddr)}" oninput="connForm.hostAddr=this.value" placeholder="192.168.10.10" /></div>
+          ${p !== 'mosh' ? `<div class="field" style="flex:0.8;"><label>端口</label><input class="mono" value="${escapeHtml(connForm.hostPort)}" oninput="connForm.hostPort=this.value.replace(/\\D/g,'')" /></div>` : ''}
+        </div>` : ''}
+      ${showCreds ? `
+        <div class="row gap10">
+          <div class="field" style="flex:1;"><label>用户名</label><input class="mono" value="${escapeHtml(connForm.hostUser)}" oninput="connForm.hostUser=this.value" placeholder="root" /></div>
+          ${p !== 'mosh' ? `
+            <div class="field" style="flex:1;">
+              <label>${connForm.hostAuth === 'keyFile' && p === 'ssh' ? '密钥口令（可空）' : '密码'}</label>
+              <div class="input-with-icon">
+                <span style="color:var(--text-faint);display:grid;place-items:center;">${iconSvg('lock', 12)}</span>
+                <input type="password" class="mono" value="${escapeHtml(connForm.hostSecret)}" oninput="connForm.hostSecret=this.value" placeholder="${connForm.hostAuth === 'keyFile' && p === 'ssh' ? '私钥口令，可留空' : '密码'}" />
+              </div>
+            </div>` : ''}
+        </div>` : ''}
+      ${p === 'ssh' ? `
+        <div class="col gap10">
+          <div class="col" style="gap:6px;">
+            <span style="font-size:11.5px;font-weight:600;color:var(--text-tertiary);">认证方式</span>
+            <div class="seg">
+              <button type="button" class="${connForm.hostAuth === 'password' ? 'on' : ''}" onclick="connForm.hostAuth='password';renderConnModal()">密码</button>
+              <button type="button" class="${connForm.hostAuth === 'keyFile' ? 'on' : ''}" onclick="connForm.hostAuth='keyFile';renderConnModal()">密钥文件</button>
+            </div>
+          </div>
+          ${connForm.hostAuth === 'keyFile' ? `
+            <div class="field">
+              <label>密钥路径</label>
+              <div class="row gap8">
+                <input class="mono grow" value="${escapeHtml(connForm.hostKeyPath)}" oninput="connForm.hostKeyPath=this.value" placeholder="例如 ~/.ssh/id_ed25519" />
+                <button type="button" class="btn btn-secondary" style="height:36px;flex:none;" onclick="toast('已选择 ~/.ssh/id_ed25519')">${iconSvg('folder-open', 14)}选择文件</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>账号密码（双因素，可空）</label>
+              <div class="input-with-icon">
+                <span style="color:var(--text-faint);display:grid;place-items:center;">${iconSvg('lock', 12)}</span>
+                <input type="password" class="mono" value="${escapeHtml(connForm.host2fa)}" oninput="connForm.host2fa=this.value" placeholder="仅服务器要求「密钥 + 密码」双重认证时填写" />
+              </div>
+            </div>` : ''}
+          <div class="tunnel-card">
+            <div class="tunnel-card-hd ${connForm.jumpOn ? 'on' : ''}">
+              <div class="row gap10">
+                <div class="kind-badge" style="width:32px;height:32px;border-radius:9px;background:var(--surface-card);color:${connForm.jumpOn ? 'var(--accent-primary)' : 'var(--text-tertiary)'};">${iconSvg('link', 16)}</div>
+                <div class="col" style="line-height:1.3;">
+                  <span style="font-size:13px;font-weight:600;color:var(--text-primary);">ProxyJump 跳板</span>
+                  <span style="font-size:11px;color:var(--text-faint);">通过堡垒机多跳连接</span>
+                </div>
+              </div>
+              <div class="toggle ${connForm.jumpOn ? 'on' : ''}" onclick="connForm.jumpOn=!connForm.jumpOn;renderConnModal()"></div>
+            </div>
+            ${connForm.jumpOn ? `
+              <div class="tunnel-card-bd">
+                <div class="row gap10">
+                  <div class="field" style="flex:2;"><label>跳板主机</label><input class="mono" value="${escapeHtml(connForm.jumpHost)}" oninput="connForm.jumpHost=this.value;document.getElementById('jump-preview-txt').textContent='localhost → '+(this.value||'bastion')+' → '+(connForm.hostAddr||'target')" placeholder="bastion.example.com" /></div>
+                  <div class="field" style="flex:0.8;"><label>端口</label><input class="mono" value="${escapeHtml(connForm.jumpPort)}" oninput="connForm.jumpPort=this.value" /></div>
+                </div>
+                <div class="row gap10">
+                  <div class="field" style="flex:1;"><label>跳板用户</label><input class="mono" value="${escapeHtml(connForm.jumpUser)}" oninput="connForm.jumpUser=this.value" placeholder="ec2-user" /></div>
+                  <div class="field" style="flex:1;">
+                    <label>跳板密码/口令</label>
+                    <div class="input-with-icon">
+                      <span style="color:var(--text-faint);display:grid;place-items:center;">${iconSvg('lock', 12)}</span>
+                      <input type="password" class="mono" value="${escapeHtml(connForm.jumpSecret)}" oninput="connForm.jumpSecret=this.value" placeholder="跳板密码/口令" />
+                    </div>
+                  </div>
+                </div>
+                <div class="row gap8" style="padding:8px 10px;background:var(--surface-sunken);border-radius:10px;">
+                  <span style="color:var(--text-faint);display:grid;place-items:center;">${iconSvg('git-commit', 13)}</span>
+                  <span id="jump-preview-txt" class="mono" style="font-size:11px;color:var(--text-tertiary);">localhost → ${escapeHtml(connForm.jumpHost || 'bastion')} → ${escapeHtml(connForm.hostAddr || 'target')}</span>
+                </div>
+              </div>` : ''}
+          </div>
+          <div class="field"><label>备注</label><textarea rows="2" placeholder="用途、负责人、密码提示等；不建议填写明文密码" oninput="connForm.hostNotes=this.value">${escapeHtml(connForm.hostNotes)}</textarea></div>
+        </div>` : ''}
     </div>`;
   }
+
+  // 5. Footer (1:1 NewConnectionModal.tsx L1238-1286)
+  const canTest = isDb || connForm.proto === 'ssh';
+  const testBtnHtml = canTest ? `
+    <button type="button" class="btn pill btn-secondary" onclick="runConnTestDemo()">
+      ${connForm.testState === 'ok'
+        ? `<span style="color:var(--signal-green);">${iconSvg('circle-check', 15)}</span><span>${escapeHtml(connForm.testMsg)}</span>`
+        : `${iconSvg('zap', 15)}<span>测试连接</span>`}
+    </button>` : '<span></span>';
+  const submitLabel = isEdit
+    ? '保存'
+    : (!isDb && !['ssh', 'rdp', 'vnc'].includes(connForm.proto) ? '连接' : '保存并连接');
+  document.getElementById('conn-modal-footer').innerHTML = `
+    ${testBtnHtml}
+    <div class="row gap8">
+      <button type="button" class="btn pill btn-ghost" onclick="closeModals()">取消</button>
+      <button type="button" class="btn pill btn-primary" onclick="submitConnModal()">${iconSvg('check', 14)}${submitLabel}</button>
+    </div>`;
 }
-function runConnTestDemo() { toast('连接成功 · PostgreSQL 16.4 · UTF8 (4 ms)'); }
+
+function runConnTestDemo() {
+  if (connForm.kind === 'db') {
+    const eng = getEngineMeta(connForm.engine);
+    connForm.testState = 'ok';
+    connForm.testMsg = `测试通过 · ${eng.version} · ${connForm.tunnelOn ? '9ms' : '4ms'}`;
+  } else {
+    connForm.testState = 'ok';
+    connForm.testMsg = '测试通过 · 11ms';
+  }
+  renderConnModal();
+}
+
+function submitConnModal() {
+  if (connForm.mode === 'new') {
+    if (connForm.kind === 'db') {
+      const eng = getEngineMeta(connForm.engine);
+      const name = connForm.name.trim() || `${eng.id}-${vaultConnections.length + 1}`;
+      const id = `db-${Date.now()}`;
+      const addr = eng.fileDb ? (connForm.host || '~/data/local.db') : `${connForm.host || '127.0.0.1'}:${connForm.port || eng.port}`;
+      vaultConnections.unshift({
+        id, name, kind: 'db', engine: eng.logo || 'postgres', engineLabel: eng.id,
+        sub: `${eng.id} · ${addr}`, group: connForm.group || '未分组', prod: connForm.prod, fav: false,
+      });
+      state.vaultFilter = 'db';
+      document.querySelectorAll('.vault .seg button').forEach(b => b.classList.toggle('on', b.dataset.vf === 'db'));
+      closeModals();
+      switchConnection(id);
+      toast(`已保存并连接 ${name}`);
+    } else {
+      const name = connForm.hostName.trim() || `${connForm.proto}-${vaultConnections.length + 1}`;
+      const id = `host-${Date.now()}`;
+      const addr = connForm.proto === 'serial' ? connForm.serialPort : connForm.proto === 'local' ? 'localhost' : `${connForm.hostAddr || '192.168.10.10'}:${connForm.hostPort || '22'}`;
+      vaultConnections.unshift({
+        id, name, kind: 'host', engine: connForm.proto, engineLabel: connForm.proto,
+        sub: `${connForm.proto} · ${addr}`, group: connForm.hostGroup || '生产服务器', prod: false, fav: false,
+      });
+      state.vaultFilter = 'host';
+      document.querySelectorAll('.vault .seg button').forEach(b => b.classList.toggle('on', b.dataset.vf === 'host'));
+      renderVaultList();
+      closeModals();
+      switchAppTab('ssh-bastion');
+      toast(`已保存并连接 ${name}`);
+    }
+  } else {
+    const existing = vaultConnections.find(x => x.id === connForm.editId);
+    if (existing && connForm.kind === 'db') {
+      if (connForm.name.trim()) existing.name = connForm.name.trim();
+      existing.group = connForm.group || existing.group;
+      existing.prod = connForm.prod;
+      renderVaultList();
+      if (existing.id === state.activeConn) {
+        document.getElementById('active-wb-title').textContent = existing.name;
+        document.getElementById('exp-conn-name').textContent = existing.name;
+        document.getElementById('exp-foot-label').textContent = `已连接 · ${existing.name}`;
+        document.getElementById('ro-strip').classList.toggle('hidden', !existing.prod && !connForm.readOnly);
+      }
+    }
+    closeModals();
+    toast('已保存连接配置');
+  }
+}
 
 /* ---- Multi-Step Import & Export Wizards (obeying ACTION-MAP.md) ---- */
 let ioWizard = { kind: 'import', step: 1, mode: 'INSERT', targetMode: 'existing', confirmName: '' };
@@ -3836,7 +4652,8 @@ function cancelJob(id) {
 
 /* ---- Unified Command Palette (⌘K & ⌘⇧P with full keyboard nav + icons + active row) ---- */
 const cmdkItems = [
-  { cat: '连接', icon: 'link', title: 'prod-orders-pg · SSH 隧道与安全配置', sub: 'PROD', run: () => openConnModal('transport') },
+  { cat: '连接', icon: 'plus', title: '新建连接（主机 / 数据库）', sub: 'New', run: () => openNewConnModal('db') },
+  { cat: '连接', icon: 'link', title: '编辑 prod-orders-pg · SSH 隧道与安全配置', sub: 'PROD', run: () => openConnModal('transport') },
   { cat: '连接', icon: 'terminal', title: 'bastion-prod-01 · SSH 终端', sub: '2 隧道', run: () => switchAppTab('ssh-bastion') },
   { cat: '表与对象', icon: 'table-2', title: 'public.orders · 数据网格', sub: '128.4k 行', run: () => { switchAppTab('db-prod'); openDocTab('table'); setTableSection('data'); } },
   { cat: '表与对象', icon: 'columns', title: 'public.orders · 表结构与 DDL', sub: '8 列', run: () => { switchAppTab('db-prod'); openDocTab('table'); setTableSection('columns'); } },
