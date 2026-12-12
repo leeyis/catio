@@ -19,6 +19,7 @@ import { buildCreateTableDDL, dialectFor, qualifiedTable, supportsDdlExport } fr
 import { SchemaBrowser } from './SchemaBrowser'
 import { useMetadataTree } from './useMetadataTree'
 import { ComparePane } from './ComparePane'
+import { SchemaDiffPane } from './SchemaDiffPane'
 import { TablePane } from './TablePane'
 import { ObjectPane } from './ObjectPane'
 import './databaseWorkspace.css'
@@ -115,7 +116,8 @@ export type WorkbenchTab = (
   | { id: string; kind: 'object'; schema: string; name: string; objKind: 'view' | 'function' | 'procedure' }
   | { id: string; kind: 'sql'; qid: number; defaultSchema?: string; title?: string; filePath?: string }
   | { id: string; kind: 'er'; schema: string }
-  | { id: string; kind: 'compare' }) & { preview?:boolean }
+  | { id: string; kind: 'compare' }
+  | { id: string; kind: 'schema_diff'; schema?: string }) & { preview?:boolean }
 
 const identityPart=(name:string)=>encodeURIComponent(name).replace(/\./g, '%2E')
 export const tabIdOf = {
@@ -124,6 +126,7 @@ export const tabIdOf = {
   sql: (qid: number) => `sql:${qid}`,
   er: (schema: string) => `er:${identityPart(schema)}`,
   compare: () => 'compare',
+  schemaDiff: () => 'schema_diff',
 }
 
 export function DbWorkbench({ conn, density, active: shown = true, workspaceTabId, onEditConnection, onNewConnection }: DbWorkbenchProps) {
@@ -253,8 +256,26 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     }
     return map
   })
-  // 有效收起 = 手动收起 || 当前活动 SQL 控制台处于最大化(activeId 可能为 null,安全取值)。
-  const effectiveCollapsed = sidebarCollapsed || (activeId != null && !!fsByTab[activeId])
+  // WU-11: <1280px 视口下打开 Schema Diff 时协同 `effectiveCollapsed` 记忆折叠 Explorer 至窄栏，切离自动还原。
+  const [viewportNarrow, setViewportNarrow] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth < 1280,
+  )
+  const [diffSidebarExpanded, setDiffSidebarExpanded] = useState(false)
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => {
+      const narrow = window.innerWidth < 1280
+      setViewportNarrow(narrow)
+      if (!narrow) setDiffSidebarExpanded(false)
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  const diffAutoCollapsed =
+    activeTab?.kind === 'schema_diff' && viewportNarrow && !diffSidebarExpanded
+  // 有效收起 = 手动收起 || 当前活动 SQL 控制台处于最大化 || 窄视口下 Schema Diff 协同自动收起。
+  const effectiveCollapsed =
+    sidebarCollapsed || (activeId != null && !!fsByTab[activeId]) || diffAutoCollapsed
 
   // Open CREATE TABLE/VIEW form modal (null → closed). Carries the target schema + kind.
   const [createObj, setCreateObj] = useState<{ schema: string; kind: 'table' | 'view' } | null>(null)
@@ -365,6 +386,10 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
   /** Open the Data Compare tab (source/target tables picked inside the pane). */
   function openCompare() {
     openTab({ id: tabIdOf.compare(), kind: 'compare' })
+  }
+  /** WU-11: Open the Schema Diff workbench tab. */
+  function openSchemaDiff(schema?: string) {
+    openTab({ id: tabIdOf.schemaDiff(), kind: 'schema_diff', schema: schema ?? namespace?.name })
   }
   /** Open the CREATE TABLE/VIEW form modal for `schema`. No-op without a live connection. */
   function onNewObjectTemplate(schema: string, kind: 'table' | 'view') {
@@ -643,6 +668,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
   }, [shown])
 
   const canDataCompare = caps.dataCompare ?? caps.sqlConsole
+  const canSchemaDiff = caps.schemaDiff ?? caps.sqlConsole
   const canExportDatabase = caps.streamingExport ?? caps.nativeDdl ?? supportsDdlExport(conn.engine)
   const hasRelationalDdl = caps.nativeDdl ?? !['mongodb', 'redis', 'elasticsearch'].includes((conn.engine ?? '').toLowerCase())
 
@@ -671,6 +697,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     ...(caps.sqlConsole?[{id:'query',category:catTools,label:t('workbench.newQuery'),icon:'file-code',run:()=>newQuery(undefined,namespace?.name)}]:[]),
     ...(connId?[{id:'db-search',category:catTools,label:t('dbSearch.menuEntry'),detail:namespace?.name,icon:'search',run:()=>setSearchModalSchema(namespace?.name ?? '')}]:[]),
     ...(caps.er?[{id:'er',category:catTools,label:t('workbench.erDiagram'),icon:'network',run:()=>openER()}]:[]),
+    ...(connId&&canSchemaDiff?[{id:'schema-diff',category:catTools,label:t('schemaDiff.title'),detail:namespace?.name,icon:'git-compare',run:()=>openSchemaDiff(namespace?.name)}]:[]),
     ...(connId&&canDataCompare?[{id:'compare',category:catTools,label:t('compare.title'),icon:'git-compare',run:openCompare}]:[]),
     {id:'restore-tab',category:catTools,label:t('cmdk.restoreClosedTab'),detail:'⌘⇧T',icon:'rotate-ccw',run:restoreClosedTab},
     {id:'refresh',category:catTools,label:t('workbench.refresh'),icon:'refresh-cw',run:refreshSchema},
@@ -692,7 +719,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     <DatabaseWorkProvider owner={{ownerId:workbenchId+':tasks',workbenchId,profileId:conn.id}}><div className="db-workbench" onKeyDown={event=>{if(shown&&!event.defaultPrevented&&!event.nativeEvent.isComposing&&event.nativeEvent.keyCode!==229&&(event.ctrlKey||event.metaKey)){const key=event.key.toLowerCase();if((!event.shiftKey&&key==='k')||(event.shiftKey&&key==='p')){event.preventDefault();event.stopPropagation();setCommandsOpen(true)}else if(event.shiftKey&&key==='t'){event.preventDefault();event.stopPropagation();restoreClosedTab()}}}} style={{ display: 'flex', alignItems: 'stretch', height: '100%', width: '100%', flex: 1, minHeight: 0, minWidth: 0, overflow: 'hidden' }}>
       <SchemaBrowser width={sidebarWidth} visible={shown} onPick={pickTable} onPickObject={pickObject} onPin={(schema,name)=>pickTable(schema,name,true)} onPinObject={(schema,name,kind)=>pickObject(schema,name,kind,true)}
         active={activeTab?.kind === 'table' ? { schema: activeTab.schema, table: activeTab.table } : null}
-        onNewQuery={(schema) => newQuery(undefined, schema ?? namespace?.name)} onOpenER={openER} onOpenCompare={connId && canDataCompare ? openCompare : undefined} onOpenCommands={()=>setCommandsOpen(true)} onNewObjectTemplate={onNewObjectTemplate} onRefresh={refreshSchema}
+        onNewQuery={(schema) => newQuery(undefined, schema ?? namespace?.name)} onOpenER={openER} onOpenCompare={connId && canDataCompare ? openCompare : undefined} onOpenSchemaDiff={connId && canSchemaDiff ? openSchemaDiff : undefined} onOpenCommands={()=>setCommandsOpen(true)} onNewObjectTemplate={onNewObjectTemplate} onRefresh={refreshSchema}
         onObjectAdmin={connId ? (op, objectType, schema, name) => setAdminObj({ op, objectType, schema, name }) : undefined}
         onSchemaAdmin={connId ? (op, schema) => setAdminObj({ op, objectType: 'TABLE', schema, name: schema }) : undefined}
         onRefreshMaterializedView={connId ? async (schema, name) => {
@@ -728,10 +755,23 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
         erActive={activeTab?.kind === 'er'} sqlActive={activeTab?.kind === 'sql'}
         disabledSql={!caps.sqlConsole} disabledEr={!caps.er}
         canSqlConsole={caps.sqlConsole} canEr={caps.er} canStructureEdit={caps.structureEdit}
-        canViews={caps.views} canFunctions={caps.functions} canDataCompare={canDataCompare}
+        canViews={caps.views} canFunctions={caps.functions} canDataCompare={canDataCompare} canSchemaDiff={canSchemaDiff}
         canSchemas={caps.schemas} canMaterializedViews={!!caps.materializedViews} canSequences={!!caps.sequences}
         isFileDb={['sqlite', 'duckdb'].includes((conn.engine ?? '').toLowerCase())}
-        collapsed={effectiveCollapsed} onToggleCollapse={() => setSidebarCollapsed(c => !c)}
+        collapsed={effectiveCollapsed}
+        onToggleCollapse={() => {
+          if (activeTab?.kind === 'schema_diff' && viewportNarrow) {
+            if (effectiveCollapsed) {
+              setDiffSidebarExpanded(true)
+              setSidebarCollapsed(false)
+            } else {
+              setDiffSidebarExpanded(false)
+              setSidebarCollapsed(true)
+            }
+          } else {
+            setSidebarCollapsed(c => !c)
+          }
+        }}
         onEditConnection={onEditConnection}
         schemas={connId ? namespaces : undefined} connId={connId??undefined} onLoadNamespace={metadata.loadNamespace} conn={connId ? conn : undefined} live={!!connId} loading={schemaLoading} />
       {!effectiveCollapsed&&<div role="separator" aria-orientation="vertical" aria-label={t('dbviews.resizeColumnHint')} tabIndex={0} onKeyDown={event=>{if(['ArrowLeft','ArrowRight'].includes(event.key)){event.preventDefault();setSidebarWidth(width=>Math.max(176,Math.min(360,width+(event.key==='ArrowLeft'?-12:12))))}}} onPointerDown={event=>{event.preventDefault();sidebarDrag.current={x:event.clientX,width:sidebarWidth};event.currentTarget.setPointerCapture(event.pointerId)}} onPointerMove={event=>{const drag=sidebarDrag.current;if(drag)setSidebarWidth(Math.max(176,Math.min(360,drag.width+event.clientX-drag.x)))}} onPointerUp={event=>{sidebarDrag.current=null;event.currentTarget.releasePointerCapture(event.pointerId)}} onLostPointerCapture={()=>{sidebarDrag.current=null}} style={{width:5,flex:'none',cursor:'col-resize',background:'var(--surface-subtle)'}}/>}
@@ -758,12 +798,13 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
                 const icon = tb.kind === 'table' ? 'table-2'
                   : tb.kind === 'sql' ? 'file-code'
                   : tb.kind === 'er' ? 'network'
-                  : tb.kind === 'compare' ? 'git-compare'
+                  : tb.kind === 'compare' || tb.kind === 'schema_diff' ? 'git-compare'
                   : tb.objKind === 'view' ? 'eye' : 'function-square'
                 const label = tb.kind === 'table' ? tb.table
                   : tb.kind === 'sql' ? (tb.title ?? `query-${tb.qid}.sql`)
                   : tb.kind === 'er' ? `ER · ${tb.schema}`
                   : tb.kind === 'compare' ? t('compare.title')
+                  : tb.kind === 'schema_diff' ? t('schemaDiff.title')
                   : tb.name
                 return (
                   <div key={tb.id} role="tab" aria-selected={isActive} tabIndex={isActive?0:-1} data-active={isActive} data-testid={`wbtab-${tb.id}`} onClick={() => setActiveId(tb.id)}
@@ -846,6 +887,15 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
               )}
               {tb.kind === 'compare' && (
                 <ComparePane connId={connId ?? ''} engine={conn.engine} schemas={namespaces} />
+              )}
+              {tb.kind === 'schema_diff' && (
+                <SchemaDiffPane
+                  connId={connId ?? ''}
+                  conn={conn}
+                  schemas={namespaces}
+                  initialSchema={tb.schema}
+                  onDeployed={refreshSchema}
+                />
               )}
               </DatabaseWorkProvider>
             </div>

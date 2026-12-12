@@ -847,6 +847,176 @@ function createRpcHandler() {
           truncated: false,
         }
       }
+      // ---- WU-11: Schema Diff mock handlers ----
+      case 'db_prepare_schema_diff': {
+        const srcSchema = String(args.sourceSchema || 'public')
+        const tgtSchema = String(args.targetSchema || 'public')
+        return {
+          diffId: 'sdiff_0123456789abcdef0123456789abcdef',
+          sourceConnId: String(args.sourceConnId || 'conn-pg-1'),
+          sourceSchema: srcSchema,
+          sourceDialect: 'postgres',
+          targetConnId: String(args.targetConnId || 'conn-pg-1'),
+          targetSchema: tgtSchema,
+          targetDialect: 'postgres',
+          targetFingerprint: 'a'.repeat(64),
+          objects: [
+            {
+              id: 'table:orders',
+              objectType: 'table',
+              schema: tgtSchema,
+              name: 'orders',
+              sourceName: 'orders',
+              targetName: 'orders',
+              changeKind: 'modified',
+              destructive: true,
+              destructiveReasons: ['DROP COLUMN orders.legacy_code'],
+              sourceDdl:
+                `CREATE TABLE "${tgtSchema}"."orders" (\n` +
+                `  "id" bigint NOT NULL,\n` +
+                `  "customer_id" bigint NOT NULL,\n` +
+                `  "amount" numeric(14,2) NOT NULL DEFAULT 0.00,\n` +
+                `  "channel_code" varchar(32) NOT NULL DEFAULT 'direct' /* extended attribution channel column for multi-region analytics pipelines */,\n` +
+                `  "status" varchar(24) NOT NULL\n` +
+                `) PARTITION BY RANGE (created_at);`,
+              targetDdl:
+                `CREATE TABLE "${tgtSchema}"."orders" (\n` +
+                `  "id" bigint NOT NULL,\n` +
+                `  "customer_id" bigint NOT NULL,\n` +
+                `  "amount" numeric(12,2) NOT NULL DEFAULT 0.00,\n` +
+                `  "legacy_code" varchar(16) /* deprecated legacy column scheduled for removal during v2.4 cleanup migration */,\n` +
+                `  "status" varchar(24) NOT NULL\n` +
+                `) PARTITION BY RANGE (created_at);`,
+              summary: 'Alter table orders: +1 col, -1 col, ~1 col',
+              dependencies: [],
+            },
+            {
+              id: 'index:orders.idx_orders_region_status',
+              objectType: 'index',
+              schema: tgtSchema,
+              name: 'idx_orders_region_status',
+              parentTable: 'orders',
+              sourceName: 'idx_orders_region_status',
+              targetName: 'idx_orders_region_status',
+              changeKind: 'added',
+              destructive: false,
+              destructiveReasons: [],
+              sourceDdl: `CREATE INDEX "idx_orders_region_status" ON "${tgtSchema}"."orders" ("region", "status");`,
+              targetDdl: '-- Target schema does not contain this index',
+              summary: 'Create index idx_orders_region_status on orders',
+              dependencies: ['table:orders'],
+            },
+            {
+              id: 'view:v_daily_revenue',
+              objectType: 'view',
+              schema: tgtSchema,
+              name: 'v_daily_revenue',
+              sourceName: 'v_daily_revenue',
+              targetName: 'v_daily_revenue',
+              changeKind: 'modified',
+              destructive: false,
+              destructiveReasons: [],
+              sourceDdl: `CREATE OR REPLACE VIEW "${tgtSchema}"."v_daily_revenue" AS\nSELECT date_trunc('day', created_at) AS d, SUM(amount) AS gmv, COUNT(*) AS cnt FROM "${tgtSchema}"."orders" GROUP BY 1;`,
+              targetDdl: `CREATE OR REPLACE VIEW "${tgtSchema}"."v_daily_revenue" AS\nSELECT date_trunc('day', created_at) AS d, SUM(amount) AS gmv FROM "${tgtSchema}"."orders" GROUP BY 1;`,
+              summary: 'Update view v_daily_revenue',
+              dependencies: ['table:orders'],
+            },
+          ],
+          summary: { added: 1, removed: 0, modified: 2, total: 3, destructive: 1 },
+          impactReport: {
+            totalObjects: 3,
+            destructiveCount: 1,
+            hasDestructive: true,
+            items: [
+              {
+                objectId: 'table:orders',
+                objectType: 'table',
+                name: 'orders',
+                changeKind: 'modified',
+                destructive: true,
+                reasons: ['DROP COLUMN orders.legacy_code'],
+                warnings: [],
+              },
+              {
+                objectId: 'index:orders.idx_orders_region_status',
+                objectType: 'index',
+                name: 'idx_orders_region_status',
+                changeKind: 'added',
+                destructive: false,
+                reasons: [],
+                warnings: [],
+              },
+              {
+                objectId: 'view:v_daily_revenue',
+                objectType: 'view',
+                name: 'v_daily_revenue',
+                changeKind: 'modified',
+                destructive: false,
+                reasons: [],
+                warnings: [],
+              },
+            ],
+          },
+          warnings: [],
+        }
+      }
+      case 'db_build_schema_sync_plan': {
+        const selected = Array.isArray(args.selectedObjectIds) ? args.selectedObjectIds : []
+        const hasOrders = selected.includes('table:orders')
+        const orderedStatements = []
+        const rollbackStatements = []
+        const missingRollbackObjects = []
+        if (hasOrders) {
+          orderedStatements.push(
+            'ALTER TABLE "public"."orders" ALTER COLUMN "amount" TYPE numeric(14,2);',
+            'ALTER TABLE "public"."orders" ADD COLUMN "channel_code" varchar(32) NOT NULL DEFAULT \'direct\';',
+            'ALTER TABLE "public"."orders" DROP COLUMN "legacy_code";',
+          )
+          rollbackStatements.push(
+            'ALTER TABLE "public"."orders" DROP COLUMN "channel_code";',
+            'ALTER TABLE "public"."orders" ALTER COLUMN "amount" TYPE numeric(12,2);',
+          )
+          missingRollbackObjects.push({
+            objectId: 'table:orders',
+            objectType: 'table',
+            name: 'orders',
+            reason: 'DROP COLUMN orders.legacy_code loses existing column data and cannot be losslessly restored',
+          })
+        }
+        if (selected.includes('index:orders.idx_orders_region_status')) {
+          orderedStatements.push('CREATE INDEX "idx_orders_region_status" ON "public"."orders" ("region", "status");')
+          rollbackStatements.unshift('DROP INDEX IF EXISTS "public"."idx_orders_region_status";')
+        }
+        if (selected.includes('view:v_daily_revenue')) {
+          orderedStatements.push('CREATE OR REPLACE VIEW "public"."v_daily_revenue" AS SELECT date_trunc(\'day\', created_at) AS d, SUM(amount) AS gmv, COUNT(*) AS cnt FROM "public"."orders" GROUP BY 1;')
+          rollbackStatements.push('CREATE OR REPLACE VIEW "public"."v_daily_revenue" AS SELECT date_trunc(\'day\', created_at) AS d, SUM(amount) AS gmv FROM "public"."orders" GROUP BY 1;')
+        }
+        return {
+          planId: 'splan_fedcba9876543210fedcba9876543210',
+          diffId: String(args.diffId || 'sdiff_0123456789abcdef0123456789abcdef'),
+          orderedStatements,
+          rollbackStatements,
+          missingRollbackObjects,
+          impactReport: {
+            totalObjects: selected.length,
+            destructiveCount: hasOrders ? 1 : 0,
+            hasDestructive: hasOrders,
+            items: [],
+          },
+          targetFingerprint: 'a'.repeat(64),
+          transactionalDdl: true,
+          warnings: [],
+        }
+      }
+      case 'db_deploy_schema_sync':
+        return {
+          diffId: String(args.diffId || 'sdiff_0123456789abcdef0123456789abcdef'),
+          planId: String(args.planId || 'splan_fedcba9876543210fedcba9876543210'),
+          executedStatements: 5,
+          transactionalDdl: true,
+          newTargetFingerprint: 'b'.repeat(64),
+          warnings: [],
+        }
       default:
         return null
     }
@@ -2792,6 +2962,159 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       }
       await page.locator('[data-testid="procedure-run-modal"] button:has(svg[data-icon="x"])').first().click()
       await page.waitForSelector('[data-testid="procedure-run-modal"]', { state: 'hidden', timeout: 5000 })
+    }
+
+    // Step 3f (wave2-diff · WU-11): Verify 3-step Schema Diff, side-by-side horizontally scrollable
+    // word-level DDL diff across Dawn/Amber/Grove x 1440x900 & 1280x800, real-time destructive risk
+    // banner linked to checkboxes, Step 3 Sync/Rollback dual tabs + missingRollbackObjects warning,
+    // and <1280px cooperative Explorer auto-collapse with zero truncation.
+    const runWave2Diff = suite === 'wave2-diff' || suite === 'wave2' || suite === 'all'
+    if (runWave2Diff) {
+      // ① Open Schema Diff from `public` schema context menu
+      const pubSchema = page.locator('[data-testid="schema-node:public"]')
+      await pubSchema.waitFor({ state: 'visible', timeout: 5000 })
+      await pubSchema.click({ button: 'right' })
+      await page.waitForSelector('[data-testid="wb-schema-diff"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="wb-schema-diff"]').click()
+      await page.waitForSelector('[data-testid="schema-diff-pane"]', { state: 'visible', timeout: 5000 })
+
+      // ② Step 1 invariants (<select> arrows, custom checkboxes, swap direction)
+      const step1Inv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...step1Inv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-diff:step1] ${f}`))
+      agg.selectArrowsMissing += step1Inv.metrics.selectArrowsMissing
+      agg.fallbackIcons += step1Inv.metrics.fallbackIcons
+      agg.leftStripes += step1Inv.metrics.leftStripes
+      agg.wcagFailures += step1Inv.metrics.wcagFailures
+
+      const dirBeforeSwap = (await page.locator('[data-testid="diff-dir-label"]').textContent())?.trim()
+      await page.locator('[data-testid="diff-swap-btn"]').click()
+      const dirAfterSwap = (await page.locator('[data-testid="diff-dir-label"]').textContent())?.trim()
+      if (dirBeforeSwap === dirAfterSwap) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-diff:swap] direction label did not change after swap ("${dirBeforeSwap}")`)
+      }
+      await page.locator('[data-testid="diff-swap-btn"]').click()
+
+      // ③ Step 2: Run compare -> verify word-level side-by-side DDL diff, horizontal scroll, & live risk banner
+      await page.locator('[data-testid="diff-next-btn"]').click()
+      await page.waitForSelector('[data-testid="side-by-side-ddl-diff"]', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('[data-testid="diff-risk-banner"]', { state: 'visible', timeout: 5000 })
+
+      const diffMetrics = await page.evaluate(() => {
+        const srcBody = document.querySelector('[data-testid="diff-pane-source"]')
+        const tgtBody = document.querySelector('[data-testid="diff-pane-target"]')
+        const addWords = document.querySelectorAll('.sd-dw-add').length
+        const delWords = document.querySelectorAll('.sd-dw-del').length
+        if (!srcBody || !tgtBody) return { error: 'missing diff pane bodies' }
+        const canScrollSrc = srcBody.scrollWidth > srcBody.clientWidth
+        srcBody.scrollLeft = 80
+        const scrolledLeft = srcBody.scrollLeft
+        srcBody.scrollLeft = 0
+        const pageOverflow = document.documentElement.scrollWidth > window.innerWidth + 1
+        return {
+          addWords,
+          delWords,
+          canScrollSrc,
+          scrolledLeft,
+          srcScrollWidth: srcBody.scrollWidth,
+          srcClientWidth: srcBody.clientWidth,
+          pageOverflow,
+        }
+      })
+      if (diffMetrics.error) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-diff:step2] ${diffMetrics.error}`)
+      } else {
+        if (diffMetrics.addWords === 0 || diffMetrics.delWords === 0) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-diff:step2] expected word-level diff highlights (.sd-dw-add=${diffMetrics.addWords}, .sd-dw-del=${diffMetrics.delWords})`)
+        }
+        if (!diffMetrics.canScrollSrc || diffMetrics.scrolledLeft <= 0) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-diff:step2] DDL pane must be horizontally scrollable (scrollW=${diffMetrics.srcScrollWidth}, clientW=${diffMetrics.srcClientWidth}, scrolledLeft=${diffMetrics.scrolledLeft})`)
+        }
+        if (diffMetrics.pageOverflow) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-diff:step2] horizontal page overflow detected`)
+        }
+      }
+
+      // Live risk banner linkage: uncheck destructive `table:orders` -> banner hides immediately!
+      await page.locator('[data-testid="diff-obj-check:table:orders"]').uncheck()
+      await page.waitForSelector('[data-testid="diff-risk-banner"]', { state: 'hidden', timeout: 3000 })
+      await page.locator('[data-testid="diff-obj-check:table:orders"]').check()
+      await page.waitForSelector('[data-testid="diff-risk-banner"]', { state: 'visible', timeout: 3000 })
+
+      const step2Inv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...step2Inv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-diff:step2] ${f}`))
+      agg.selectArrowsMissing += step2Inv.metrics.selectArrowsMissing
+      agg.fallbackIcons += step2Inv.metrics.fallbackIcons
+      agg.leftStripes += step2Inv.metrics.leftStripes
+      agg.wcagFailures += step2Inv.metrics.wcagFailures
+
+      if (screenshotsDir) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        if (viewport.width === 1440) {
+          await page.screenshot({ path: path.join(screenshotsDir, `wu11-${mode}-${theme}-step2-diff.png`), animations: 'disabled' })
+        } else if (theme === 'dawn') {
+          await page.screenshot({ path: path.join(screenshotsDir, `wu11-${mode}-${theme}-1280-diff.png`), animations: 'disabled' })
+        }
+      }
+
+      // ④ <1280px cooperative Explorer collapse check (verify Explorer folds to 36px narrow rail!)
+      if (viewport.width === 1280) {
+        await page.setViewportSize({ width: 1180, height: 800 })
+        await page.waitForSelector('[data-testid="wb-expand-sidebar"]', { state: 'visible', timeout: 5000 })
+        const narrowOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1)
+        if (narrowOverflow) {
+          allFailures.push(`[${theme}/1180x800/wave2-diff:narrow] horizontal overflow under <1280px collapsed layout`)
+        }
+        if (screenshotsDir && theme === 'dawn') {
+          fs.mkdirSync(screenshotsDir, { recursive: true })
+          await page.screenshot({ path: path.join(screenshotsDir, `wu11-${mode}-${theme}-1180-collapsed.png`), animations: 'disabled' })
+        }
+        await page.setViewportSize(viewport)
+        await page.waitForSelector('[data-testid="wb-expand-sidebar"]', { state: 'hidden', timeout: 5000 })
+      }
+
+      // ⑤ Step 3: Build plan -> verify Sync / Rollback dual tabs + missingRollbackObjects warning bar
+      await page.locator('[data-testid="diff-next-btn"]').click()
+      await page.waitForSelector('[data-testid="diff-missing-rollback-banner"]', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('[data-testid="diff-script-preview"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="diff-tab-rollback"]').click()
+      const rbText = (await page.locator('[data-testid="diff-script-preview"]').textContent()) || ''
+      if (!rbText.includes('DROP INDEX')) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-diff:step3] rollback tab missing expected rollback SQL`)
+      }
+      await page.locator('[data-testid="diff-tab-sync"]').click()
+
+      const step3Inv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...step3Inv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-diff:step3] ${f}`))
+      agg.selectArrowsMissing += step3Inv.metrics.selectArrowsMissing
+      agg.fallbackIcons += step3Inv.metrics.fallbackIcons
+      agg.leftStripes += step3Inv.metrics.leftStripes
+      agg.wcagFailures += step3Inv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440 && (theme === 'dawn' || theme === 'amber')) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu11-${mode}-${theme}-step3-plan.png`), animations: 'disabled' })
+      }
     }
 
     // Assertion #9 base hook: TitleBar never contains a search input

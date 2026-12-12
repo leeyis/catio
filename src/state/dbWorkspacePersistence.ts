@@ -39,6 +39,7 @@ export type PersistedWorkbenchTab =
     }
   | { id: string; kind: 'er'; schema: string; preview?: boolean }
   | { id: string; kind: 'compare'; preview?: boolean }
+  | { id: string; kind: 'schema_diff'; schema?: string; preview?: boolean }
 
 export interface DbWorkspaceSnapshot {
   profileId: string

@@ -1729,3 +1729,160 @@ export async function executeProcedure(
     maxRows: opts.maxRows ?? 1000,
   })
 }
+
+// ── WU-11: Cross-connection Schema Diff & tamper-proof plan deploy ─────────
+
+export type DiffObjectKind =
+  | 'sequence'
+  | 'table'
+  | 'foreign_key'
+  | 'constraint'
+  | 'index'
+  | 'view'
+  | 'function'
+  | 'trigger'
+
+export type DiffChangeKind = 'added' | 'removed' | 'modified'
+
+export interface SchemaDiffOptions {
+  tableFilterRegex?: string
+  tableMappings?: Record<string, string>
+  ignoreComments?: boolean
+  ignoreAutoIncrement?: boolean
+  ignoreColumnOrder?: boolean
+  ignoreCase?: boolean
+  includeViews?: boolean
+  includeTriggers?: boolean
+  includeSequences?: boolean
+  includeFunctions?: boolean
+  swapDirection?: boolean
+}
+
+export interface SchemaDiffObject {
+  id: string
+  objectType: DiffObjectKind
+  schema: string
+  name: string
+  parentTable?: string
+  sourceName?: string
+  targetName?: string
+  changeKind: DiffChangeKind
+  destructive: boolean
+  destructiveReasons: string[]
+  sourceDdl: string
+  targetDdl: string
+  summary: string
+  dependencies: string[]
+}
+
+export interface SchemaDiffSummary {
+  added: number
+  removed: number
+  modified: number
+  total: number
+  destructive: number
+}
+
+export interface SchemaDiffImpactItem {
+  objectId: string
+  objectType: DiffObjectKind
+  name: string
+  changeKind: DiffChangeKind
+  destructive: boolean
+  reasons: string[]
+  warnings: string[]
+}
+
+export interface SchemaDiffImpactReport {
+  totalObjects: number
+  destructiveCount: number
+  hasDestructive: boolean
+  items: SchemaDiffImpactItem[]
+}
+
+export interface MissingRollbackObject {
+  objectId: string
+  objectType: DiffObjectKind
+  name: string
+  reason: string
+}
+
+export interface SchemaDiffSnapshot {
+  diffId: string
+  sourceConnId: string
+  sourceSchema: string
+  sourceDialect: string
+  targetConnId: string
+  targetSchema: string
+  targetDialect: string
+  targetFingerprint: string
+  objects: SchemaDiffObject[]
+  summary: SchemaDiffSummary
+  impactReport: SchemaDiffImpactReport
+  warnings: string[]
+}
+
+export interface SchemaSyncPlan {
+  planId: string
+  diffId: string
+  orderedStatements: string[]
+  rollbackStatements: string[]
+  missingRollbackObjects: MissingRollbackObject[]
+  impactReport: SchemaDiffImpactReport
+  targetFingerprint: string
+  transactionalDdl: boolean
+  warnings: string[]
+}
+
+export interface SchemaSyncDeployResult {
+  diffId: string
+  planId: string
+  executedStatements: number
+  transactionalDdl: boolean
+  newTargetFingerprint: string
+  warnings: string[]
+}
+
+export async function prepareSchemaDiff(
+  sourceConnId: string,
+  sourceSchema: string,
+  targetConnId: string,
+  targetSchema: string,
+  options?: SchemaDiffOptions,
+): Promise<SchemaDiffSnapshot> {
+  if (!isTauri() && !isServer()) throw new Error('Schema Diff requires an active backend')
+  return rpc<SchemaDiffSnapshot>('db_prepare_schema_diff', {
+    sourceConnId,
+    sourceSchema,
+    targetConnId,
+    targetSchema,
+    ...(options ? { options } : {}),
+  })
+}
+
+export async function buildSchemaSyncPlan(
+  diffId: string,
+  selectedObjectIds: string[],
+  enableRollback = true,
+): Promise<SchemaSyncPlan> {
+  if (!isTauri() && !isServer()) throw new Error('Building a Schema Sync plan requires an active backend')
+  return rpc<SchemaSyncPlan>('db_build_schema_sync_plan', {
+    diffId,
+    selectedObjectIds,
+    enableRollback,
+  })
+}
+
+export async function deploySchemaSync(
+  diffId: string,
+  planId: string,
+  expectedTargetFingerprint: string,
+): Promise<SchemaSyncDeployResult> {
+  if (!isTauri() && !isServer()) throw new Error('Deploying a Schema Sync plan requires an active backend')
+  const res = await rpc<SchemaSyncDeployResult>('db_deploy_schema_sync', {
+    diffId,
+    planId,
+    expectedTargetFingerprint,
+  })
+  return res
+}

@@ -67,6 +67,7 @@ pub struct ConnManager {
     large_values: Arc<LargeValueStore>,
     pub running: RunningQueries,
     pub sessions: QuerySessions,
+    pub schema_diffs: Arc<crate::db::schema_diff_runner::SchemaDiffStore>,
 }
 
 impl Default for ConnManager {
@@ -79,6 +80,7 @@ impl Default for ConnManager {
             large_values: Arc::new(LargeValueStore::default()),
             sessions: QuerySessions::new(running.clone()),
             running,
+            schema_diffs: Arc::new(crate::db::schema_diff_runner::SchemaDiffStore::default()),
         }
     }
 }
@@ -153,6 +155,7 @@ impl ConnManager {
             let weak_safety = Arc::downgrade(&self.safety);
             let weak_meta = Arc::downgrade(&self.meta);
             let weak_large_values = Arc::downgrade(&self.large_values);
+            let weak_schema_diffs = Arc::downgrade(&self.schema_diffs);
             let running = self.running.clone();
             let sessions = self.sessions.clone();
             let activity = last_activity.clone();
@@ -202,6 +205,9 @@ impl ConnManager {
                             }
                             if let Some(lv) = weak_large_values.upgrade() {
                                 lv.remove_for_connection(&conn_id);
+                            }
+                            if let Some(sd) = weak_schema_diffs.upgrade() {
+                                sd.remove_for_connection(&conn_id);
                             }
                             let removed = conns_arc.lock().await.remove(&conn_id);
                             running.cancel_connection(&conn_id);
@@ -493,6 +499,8 @@ impl ConnManager {
         }
         // Deterministically purge all large-value handles & download tokens bound to this connection.
         self.large_values.remove_for_connection(id);
+        // Deterministically purge all cached Schema Diff snapshots & plans referencing this connection.
+        self.schema_diffs.remove_for_connection(id);
         // Dropping ConnectionMeta aborts any keepalive/idle watchdog immediately.
         self.meta.lock().remove(id);
 
@@ -1077,5 +1085,11 @@ impl ConnManager {
             .map(|g| g.token.clone())
             .unwrap_or_else(tokio_util::sync::CancellationToken::new);
         crate::db::db_search::search_structure(driver, schema, keyword, cancel).await
+    }
+
+    // ── WU-11: Schema Diff owner purge hook (called by `server.rs::user_delete`) ──
+
+    pub fn remove_schema_diffs_for_owner(&self, owner_id: i64) -> usize {
+        self.schema_diffs.remove_for_owner(owner_id)
     }
 }

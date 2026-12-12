@@ -24,3 +24,5 @@ pub use splitter::{
     SqlStatementSplitter,
 };
 pub use types::{QuoteStyle, SqlDialect, SqlParsingOptions};
+
+pub mod schema_diff;

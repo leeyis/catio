@@ -35,6 +35,7 @@ pub mod dml_preview;
 pub mod sql_library;
 pub mod db_search;
 pub mod native_ddl;
+pub mod schema_diff_runner;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

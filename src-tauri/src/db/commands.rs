@@ -2407,3 +2407,62 @@ pub async fn db_execute_procedure(
     );
     Ok(res)
 }
+
+// ── WU-11: Cross-connection Schema Diff, CSPRNG plan cache & tamper-proof DDL deploy ──
+
+#[tauri::command]
+pub async fn db_prepare_schema_diff(
+    source_conn_id: String,
+    source_schema: String,
+    target_conn_id: String,
+    target_schema: String,
+    options: Option<crate::db::sql::schema_diff::SchemaDiffOptions>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::schema_diff_runner::SchemaDiffSnapshot, DbError> {
+    crate::db::schema_diff_runner::prepare_schema_diff_core(
+        &mgr,
+        None,
+        &source_conn_id,
+        &source_schema,
+        &target_conn_id,
+        &target_schema,
+        options,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn db_build_schema_sync_plan(
+    diff_id: String,
+    selected_object_ids: Vec<String>,
+    enable_rollback: Option<bool>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::schema_diff_runner::SchemaSyncPlan, DbError> {
+    crate::db::schema_diff_runner::build_schema_sync_plan_core(
+        &mgr,
+        None,
+        true,
+        &diff_id,
+        selected_object_ids,
+        enable_rollback.unwrap_or(true),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn db_deploy_schema_sync(
+    diff_id: String,
+    plan_id: String,
+    expected_target_fingerprint: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::schema_diff_runner::SchemaSyncDeployResult, DbError> {
+    crate::db::schema_diff_runner::deploy_schema_sync_core(
+        &mgr,
+        None,
+        true,
+        &diff_id,
+        &plan_id,
+        &expected_target_fingerprint,
+    )
+    .await
+}

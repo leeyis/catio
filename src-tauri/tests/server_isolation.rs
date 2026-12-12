@@ -638,3 +638,90 @@ async fn web_attach_database_blocks_host_paths_and_enforces_ownership() {
         assert_eq!(body["kind"], "NotFound", "expected NotFound for bob on `{cmd}`: {body}");
     }
 }
+
+#[tokio::test]
+async fn wu11_schema_diff_enforces_cross_user_isolation_for_conns_diff_id_and_plan_id() {
+    let base = start().await;
+    let (alice, bob) = alice_and_bob(&base).await;
+
+    // Alice opens source + target SQLite :memory: connections; Bob opens his own connection.
+    let (st, a_src_b) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{a_src_b}");
+    let alice_src = a_src_b["connId"].as_str().unwrap().to_string();
+
+    let (st, a_tgt_b) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{a_tgt_b}");
+    let alice_tgt = a_tgt_b["connId"].as_str().unwrap().to_string();
+
+    let (st, b_conn_b) = invoke(&bob, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{b_conn_b}");
+    let bob_conn = b_conn_b["connId"].as_str().unwrap().to_string();
+
+    let (st, _) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_src,
+        "sql": "CREATE TABLE secret_ledger (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL)"
+    })).await;
+    assert_eq!(st, 200);
+
+    // 1. Bob MUST NOT call db_prepare_schema_diff using Alice's sourceConnId or targetConnId!
+    for payload in [
+        json!({ "sourceConnId": alice_src, "sourceSchema": "main", "targetConnId": bob_conn, "targetSchema": "main" }),
+        json!({ "sourceConnId": bob_conn, "sourceSchema": "main", "targetConnId": alice_tgt, "targetSchema": "main" }),
+        json!({ "sourceConnId": alice_src, "sourceSchema": "main", "targetConnId": alice_tgt, "targetSchema": "main" }),
+    ] {
+        let (st, body) = invoke(&bob, &base, "db_prepare_schema_diff", payload).await;
+        assert_eq!(st, 400, "bob must be denied prepare_schema_diff on alice's conn: {body}");
+        assert_eq!(body["kind"], "NotFound", "{body}");
+    }
+
+    // 2. Alice prepares diff and builds sync plan
+    let (st, snap) = invoke(&alice, &base, "db_prepare_schema_diff", json!({
+        "sourceConnId": alice_src,
+        "sourceSchema": "main",
+        "targetConnId": alice_tgt,
+        "targetSchema": "main"
+    })).await;
+    assert_eq!(st, 200, "{snap}");
+    let alice_diff_id = snap["diffId"].as_str().unwrap().to_string();
+
+    let (st, plan) = invoke(&alice, &base, "db_build_schema_sync_plan", json!({
+        "diffId": alice_diff_id,
+        "selectedObjectIds": ["table:secret_ledger"],
+        "enableRollback": true
+    })).await;
+    assert_eq!(st, 200, "{plan}");
+    let alice_plan_id = plan["planId"].as_str().unwrap().to_string();
+    let alice_fp = plan["targetFingerprint"].as_str().unwrap().to_string();
+
+    // 3. Bob MUST NOT build a plan from Alice's diffId or deploy Alice's planId!
+    let (st, bob_plan_err) = invoke(&bob, &base, "db_build_schema_sync_plan", json!({
+        "diffId": alice_diff_id,
+        "selectedObjectIds": ["table:secret_ledger"],
+        "enableRollback": true
+    })).await;
+    assert_eq!(st, 400, "bob must not access alice's diffId: {bob_plan_err}");
+    assert_eq!(bob_plan_err["kind"], "NotFound", "{bob_plan_err}");
+
+    let (st, bob_deploy_err) = invoke(&bob, &base, "db_deploy_schema_sync", json!({
+        "diffId": alice_diff_id,
+        "planId": alice_plan_id,
+        "expectedTargetFingerprint": alice_fp
+    })).await;
+    assert_eq!(st, 400, "bob must not deploy alice's planId: {bob_deploy_err}");
+    assert_eq!(bob_deploy_err["kind"], "NotFound", "{bob_deploy_err}");
+
+    // 4. Alice's target is untouched until Alice deploys herself
+    let (st, dep_ok) = invoke(&alice, &base, "db_deploy_schema_sync", json!({
+        "diffId": alice_diff_id,
+        "planId": alice_plan_id,
+        "expectedTargetFingerprint": alice_fp
+    })).await;
+    assert_eq!(st, 200, "alice must be able to deploy her own plan: {dep_ok}");
+    assert_eq!(dep_ok["executedStatements"], 1);
+}

@@ -359,6 +359,41 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
         json!({ "connId": src_conn, "sql": "INSERT INTO orders VALUES (10, 'new')" }),
     )
     .await;
+    invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": src_conn, "sql": "CREATE TABLE diff_ro_probe (id INTEGER PRIMARY KEY)" }),
+    )
+    .await;
+    let (st, diff_snap) = invoke(
+        &admin,
+        &base,
+        "db_prepare_schema_diff",
+        json!({
+            "sourceConnId": src_conn,
+            "sourceSchema": "main",
+            "targetConnId": ro_conn,
+            "targetSchema": "main"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "prepare schema diff against read-only target should succeed: {diff_snap}");
+    let diff_id = diff_snap["diffId"].as_str().unwrap().to_string();
+    let (st, diff_plan) = invoke(
+        &admin,
+        &base,
+        "db_build_schema_sync_plan",
+        json!({
+            "diffId": diff_id,
+            "selectedObjectIds": ["table:diff_ro_probe"],
+            "enableRollback": true
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "build schema sync plan should succeed: {diff_plan}");
+    let diff_plan_id = diff_plan["planId"].as_str().unwrap().to_string();
+    let diff_fp = diff_plan["targetFingerprint"].as_str().unwrap().to_string();
 
     // Preview CSV & SQL files first so fingerprint checks pass and only ReadOnlyBlocked triggers
     let csv_b64 = B64.encode("id,status\n2,paid\n");
@@ -535,6 +570,15 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
         (
             "db_execute_procedure",
             json!({ "connId": ro_conn, "name": "sp_orders", "params": [] }),
+        ),
+        // WU-11: Schema Diff deploy MUST enforce the WU-02 read-only gate!
+        (
+            "db_deploy_schema_sync",
+            json!({
+                "diffId": diff_id,
+                "planId": diff_plan_id,
+                "expectedTargetFingerprint": diff_fp
+            }),
         ),
     ];
 

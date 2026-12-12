@@ -350,7 +350,11 @@ pub fn run() {
             db::commands::db_duplicate_table_with_data,
             db::commands::db_refresh_materialized_view,
             db::commands::db_vacuum_table,
-            db::commands::db_execute_procedure
+            db::commands::db_execute_procedure,
+            // ── WU-11: Schema Diff topology compare & tamper-proof plan deploy ──
+            db::commands::db_prepare_schema_diff,
+            db::commands::db_build_schema_sync_plan,
+            db::commands::db_deploy_schema_sync
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

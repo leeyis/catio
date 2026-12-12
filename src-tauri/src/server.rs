@@ -575,6 +575,7 @@ fn user_delete(st: &AppState, args: &Value, actor: &User) -> Response {
             // teardown), and asynchronously disconnect all live SSH sessions & DB connections.
             purge_user_sessions(st, id);
             st.conns.remove_large_values_for_owner(id);
+            st.conns.remove_schema_diffs_for_owner(id);
             st.sql_lib_watchers.stop(&id.to_string());
             revoke_user_mcp(st, id);
             let detached_to_cancel = st
@@ -2414,6 +2415,95 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
                 crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD,
             );
             to_json_val(result)
+        }
+
+        // ── WU-11: Cross-connection Schema Diff & tamper-proof server plan deploy ──
+        "db_prepare_schema_diff" => {
+            let source_conn_id = require(&args, "sourceConnId")?;
+            let target_conn_id = require(&args, "targetConnId")?;
+            if !owns_resource(&st.conn_owners, source_conn_id, actor)
+                || !owns_resource(&st.conn_owners, target_conn_id, actor)
+            {
+                return Err(InvokeError::not_found());
+            }
+            let source_schema = args
+                .get("sourceSchema")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let target_schema = args
+                .get("targetSchema")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let options: Option<crate::db::sql::schema_diff::SchemaDiffOptions> = match args.get("options") {
+                Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone()).map_err(estr)?),
+                _ => None,
+            };
+            let snap = crate::db::schema_diff_runner::prepare_schema_diff_core(
+                conns,
+                Some(actor.id),
+                source_conn_id,
+                source_schema,
+                target_conn_id,
+                target_schema,
+                options,
+            )
+            .await?;
+            to_json_val(snap)
+        }
+        "db_build_schema_sync_plan" => {
+            let diff_id = require(&args, "diffId")?;
+            let (src_cid, tgt_cid) = conns
+                .schema_diffs
+                .diff_connections(diff_id, Some(actor.id), actor.is_admin)?;
+            if !owns_resource(&st.conn_owners, &src_cid, actor)
+                || !owns_resource(&st.conn_owners, &tgt_cid, actor)
+            {
+                return Err(InvokeError::not_found());
+            }
+            let selected_object_ids: Vec<String> = serde_json::from_value(
+                args.get("selectedObjectIds").cloned().unwrap_or(json!([])),
+            )
+            .map_err(estr)?;
+            let enable_rollback = args
+                .get("enableRollback")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let plan = crate::db::schema_diff_runner::build_schema_sync_plan_core(
+                conns,
+                Some(actor.id),
+                actor.is_admin,
+                diff_id,
+                selected_object_ids,
+                enable_rollback,
+            )
+            .await?;
+            to_json_val(plan)
+        }
+        "db_deploy_schema_sync" => {
+            let diff_id = require(&args, "diffId")?;
+            let plan_id = require(&args, "planId")?;
+            let (src_cid, tgt_cid) = conns.schema_diffs.plan_connections(
+                diff_id,
+                plan_id,
+                Some(actor.id),
+                actor.is_admin,
+            )?;
+            if !owns_resource(&st.conn_owners, &src_cid, actor)
+                || !owns_resource(&st.conn_owners, &tgt_cid, actor)
+            {
+                return Err(InvokeError::not_found());
+            }
+            let expected_target_fingerprint = require(&args, "expectedTargetFingerprint")?;
+            let receipt = crate::db::schema_diff_runner::deploy_schema_sync_core(
+                conns,
+                Some(actor.id),
+                actor.is_admin,
+                diff_id,
+                plan_id,
+                expected_target_fingerprint,
+            )
+            .await?;
+            to_json_val(receipt)
         }
 
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),

@@ -396,3 +396,183 @@ async fn sqlite_native_ddl_check_partial_index_deps_stats_and_attach_db() {
     let schemas = drv.list_schemas().await.unwrap();
     assert!(schemas.iter().any(|s| s == "aux_mem"), "expected aux_mem in {schemas:?}");
 }
+
+#[tokio::test]
+async fn wu11_dual_sqlite_schema_diff_deploy_zero_diff_rollback_and_toctou_mismatch() {
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::schema_diff_runner::{
+        build_schema_sync_plan_core, deploy_schema_sync_core, prepare_schema_diff_core,
+    };
+    use catio_lib::db::DbError;
+
+    let mgr = ConnManager::default();
+    let src = connect(&mem_args()).await.unwrap();
+    let tgt = connect(&mem_args()).await.unwrap();
+
+    // Seed SOURCE SQLite: parent table, self-referencing FK table, child table, index, view, trigger
+    src.query("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL)", 0)
+        .await
+        .unwrap();
+    src.query(
+        "CREATE TABLE categories (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES categories(id), title TEXT NOT NULL)",
+        0,
+    )
+    .await
+    .unwrap();
+    src.query(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), amount REAL NOT NULL DEFAULT 0, note TEXT)",
+        0,
+    )
+    .await
+    .unwrap();
+    src.query("CREATE INDEX idx_orders_customer ON orders (customer_id)", 0)
+        .await
+        .unwrap();
+    src.query(
+        "CREATE VIEW v_orders_summary AS SELECT id, customer_id, amount FROM orders",
+        0,
+    )
+    .await
+    .unwrap();
+    src.query(
+        "CREATE TRIGGER trg_orders_ins AFTER INSERT ON orders BEGIN SELECT 1; END",
+        0,
+    )
+    .await
+    .unwrap();
+
+    // Seed TARGET SQLite: customers matches, orders has legacy_note (to drop) & lacks note, plus obsolete_audit (to drop)
+    tgt.query("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL)", 0)
+        .await
+        .unwrap();
+    tgt.query(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), amount REAL NOT NULL DEFAULT 0, legacy_note TEXT)",
+        0,
+    )
+    .await
+    .unwrap();
+    tgt.query("CREATE TABLE obsolete_audit (id INTEGER PRIMARY KEY, detail TEXT)", 0)
+        .await
+        .unwrap();
+
+    mgr.insert("sqlite-src".into(), src.clone()).await;
+    mgr.insert("sqlite-tgt".into(), tgt.clone()).await;
+
+    // 1. Prepare diff (self-referencing FK on categories MUST succeed!)
+    let snap = prepare_schema_diff_core(&mgr, None, "sqlite-src", "main", "sqlite-tgt", "main", None)
+        .await
+        .expect("schema diff should succeed");
+    assert!(snap.objects.iter().any(|o| o.id == "table:categories"));
+    assert!(snap.objects.iter().any(|o| o.id == "table:orders" && o.destructive));
+    assert!(snap.objects.iter().any(|o| o.id == "table:obsolete_audit" && o.destructive));
+    assert!(snap.objects.iter().any(|o| o.id == "index:orders.idx_orders_customer"));
+    assert!(snap.objects.iter().any(|o| o.id == "view:v_orders_summary"));
+    assert!(snap.objects.iter().any(|o| o.id == "trigger:orders.trg_orders_ins"));
+
+    // 2. Build server-side cached sync + rollback plan
+    let all_ids: Vec<String> = snap.objects.iter().map(|o| o.id.clone()).collect();
+    let plan = build_schema_sync_plan_core(&mgr, None, true, &snap.diff_id, all_ids, true)
+        .await
+        .expect("plan build should succeed");
+    assert!(!plan.ordered_statements.is_empty());
+    assert!(!plan.rollback_statements.is_empty());
+    assert!(
+        plan.missing_rollback_objects.iter().any(|m| m.name == "obsolete_audit"),
+        "DROP TABLE must be flagged as irreversible: {:?}",
+        plan.missing_rollback_objects
+    );
+    assert!(
+        plan.missing_rollback_objects.iter().any(|m| m.name == "orders"),
+        "DROP COLUMN legacy_note must be flagged as irreversible: {:?}",
+        plan.missing_rollback_objects
+    );
+
+    // 3. Deploy via tamper-proof server plan_id (executes DDL on forked query session)
+    let receipt = deploy_schema_sync_core(
+        &mgr,
+        None,
+        true,
+        &snap.diff_id,
+        &plan.plan_id,
+        &plan.target_fingerprint,
+    )
+    .await
+    .expect("deploy should succeed");
+    assert!(receipt.executed_statements >= 6);
+    assert!(receipt.transactional_ddl);
+    assert_ne!(receipt.new_target_fingerprint, plan.target_fingerprint);
+
+    // 4. Re-compare source vs target -> ZERO differences!
+    let re_snap = prepare_schema_diff_core(&mgr, None, "sqlite-src", "main", "sqlite-tgt", "main", None)
+        .await
+        .expect("re-compare should succeed");
+    assert!(
+        re_snap.objects.is_empty(),
+        "expected ZERO diff after deploy, got: {:?}",
+        re_snap.objects
+    );
+
+    // 5. Execute rollback statements on target -> reversible objects (trigger, view, index, note col, categories) undone!
+    for rstmt in &plan.rollback_statements {
+        tgt.query(rstmt, 0)
+            .await
+            .unwrap_or_else(|e| panic!("rollback stmt `{rstmt}` failed: {e}"));
+    }
+    let after_rb_tables = tgt.list_tables("main").await.unwrap();
+    assert!(
+        !after_rb_tables.iter().any(|t| t.name == "categories"),
+        "rollback must drop newly created categories table"
+    );
+    assert!(
+        !after_rb_tables.iter().any(|t| t.name == "v_orders_summary"),
+        "rollback must drop newly created view"
+    );
+    let orders_after_rb = tgt.table_structure("main", "orders").await.unwrap();
+    assert!(
+        !orders_after_rb.columns.iter().any(|c| c.name == "note"),
+        "rollback must drop added column orders.note"
+    );
+    assert!(
+        !orders_after_rb.indexes.iter().any(|i| i.name == "idx_orders_customer"),
+        "rollback must drop added index"
+    );
+    assert!(
+        !orders_after_rb.triggers.iter().any(|tr| tr.name == "trg_orders_ins"),
+        "rollback must drop added trigger"
+    );
+
+    // 6. TOCTOU protection: concurrent DDL on target invalidates cached fingerprint -> FingerprintMismatch!
+    let snap2 = prepare_schema_diff_core(&mgr, None, "sqlite-src", "main", "sqlite-tgt", "main", None)
+        .await
+        .unwrap();
+    let plan2 = build_schema_sync_plan_core(
+        &mgr,
+        None,
+        true,
+        &snap2.diff_id,
+        vec!["table:categories".into()],
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Concurrent external mutation on target BEFORE deploy!
+    tgt.query("CREATE TABLE concurrent_drift (id INTEGER PRIMARY KEY)", 0)
+        .await
+        .unwrap();
+
+    let toctou_err = deploy_schema_sync_core(
+        &mgr,
+        None,
+        true,
+        &snap2.diff_id,
+        &plan2.plan_id,
+        &plan2.target_fingerprint,
+    )
+    .await
+    .expect_err("concurrent target drift must trigger FingerprintMismatch");
+    assert!(
+        matches!(toctou_err, DbError::FingerprintMismatch { .. }),
+        "expected DbError::FingerprintMismatch, got: {toctou_err:?}"
+    );
+}
