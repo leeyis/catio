@@ -1,6 +1,14 @@
 # DBX 上游基线与增量核对
 
-## 当前审查基线（2026-10-06 第二次核对）
+## 最新审查基线（2026-12-12 全景复核与边界定稿）
+
+- 通过 `git ls-remote https://github.com/t8y2/dbx HEAD` 与只读仓库核对，上游默认分支 `main` 已演进至 **`8ba21ed6bdca411355993c0f86ccbfd3c5fe2b92`**（commit 时间 `2026-12-12 11:36:03 +08:00`，对应 `v0.6.79+`，subject：`fix(grid): stop duplicating the ORDER BY column after sort`）。
+- 对应 Catio 审查基线为本地 `main@96b7fbd`。
+- 上游结构演进摘要：多 crate Rust workspace（22 crates）、`catalog.yaml` 扩展至 112 个 Profile（其中 **102 个纯数据库 Profile** + 10 个中间件/配置中心 Profile）、55 个专精 Java/Go Driver Agents、37 个 YAML 方言定义、822 个 Tauri 命令 + 70 个独立 Schema 命令、54 个 MCP 工具与独立 CLI。
+- **已确认对齐边界**：排除中间件与配置中心（Kafka/RocketMQ/RabbitMQ/Pulsar/MQTT/Nacos/Consul/ZooKeeper/etcd）；不复刻第三方沙箱插件市场与 SDK；集中资源优先攻克 **Phase 0–2**（DB-over-SSH 传输层与生产安全护栏 → DataGrid/SQL 编辑器/SQL 文件库/工作区 → 表结构设计器/原生 DDL/Schema Diff/Data Compare/流式导入导出与多对象迁移）。
+- 完整源码级 GAP 分析、纯数据库 57 vs 102 引擎矩阵与 Phase 0–2 工程蓝图见：[catio-vs-dbx-gap-2026-12-12.md](./catio-vs-dbx-gap-2026-12-12.md)。
+
+## 历史审查基线（2026-10-06 第二次核对）
 
 - 本轮界面 / 功能差距复核时，上游默认 main 已到 `f9ee05fd7da74d4a3b8691b87e369597e97aadf8`，commit 时间 `2026-10-06T21:59:37+08:00`，subject：`feat(explain): show JSON plans in a read-only editor with copy`。
 - 已以 `ls-remote` 核对并 fetch，新只读快照在 `.worktrees/dbx-review-f9ee05f`。上一实施快照 `8025519` 不移动、不将旧验收改称新版本验收。
