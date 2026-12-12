@@ -133,6 +133,93 @@ impl Driver for RqliteDriver {
         Ok(affected)
     }
 
+    async fn exec_checked_dml_batch(
+        &self,
+        statements: &[crate::db::driver::CheckedStatement],
+    ) -> Result<Vec<u64>, DbError> {
+        if statements.is_empty() {
+            return Ok(Vec::new());
+        }
+        const MAX_TRANSACTION_BYTES: usize = 8 * 1024 * 1024;
+        // Pack each DML statement followed by an in-transaction SQLite `changes()` guard
+        // using `json()` (which raises a SQLite error on malformed JSON and rolls back the
+        // entire `/db/execute?transaction` HTTP batch atomically before COMMIT).
+        let mut payload_stmts: Vec<String> = Vec::with_capacity(statements.len() * 2);
+        let mut stmt_result_indices: Vec<(usize, Option<usize>, Option<u64>)> =
+            Vec::with_capacity(statements.len());
+        for stmt in statements {
+            let dml_idx = payload_stmts.len();
+            payload_stmts.push(stmt.sql.clone());
+            let guard_idx = if let Some(expected) = stmt.expected_rows {
+                let idx = payload_stmts.len();
+                payload_stmts.push(format!(
+                    "SELECT json(CASE WHEN changes() = {expected} THEN '{{}}' ELSE 'CATIO_CONCURRENCY_CONFLICT' END)"
+                ));
+                Some(idx)
+            } else {
+                None
+            };
+            stmt_result_indices.push((dml_idx, guard_idx, stmt.expected_rows));
+        }
+
+        let body = serde_json::to_vec(&payload_stmts)
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        if body.len() > MAX_TRANSACTION_BYTES {
+            return Err(DbError::Unsupported(
+                "rqlite atomic batch exceeds 8 MiB; target unchanged".into(),
+            ));
+        }
+
+        let response = self
+            .http
+            .post("/db/execute?transaction")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                DbError::QueryFailed(format!(
+                    "rqlite transaction request failed; verify outcome before retry: {e}"
+                ))
+            })?;
+        let response = check_response_query(response).await?;
+        let response: RqliteResponse = response.json().await.map_err(|e| {
+            DbError::QueryFailed(format!("Invalid rqlite transaction receipt: {e}"))
+        })?;
+
+        let mut affected = Vec::with_capacity(statements.len());
+        for (row_index, (dml_idx, guard_idx, expected_rows)) in
+            stmt_result_indices.iter().enumerate()
+        {
+            let dml_res = response.results.get(*dml_idx).ok_or_else(|| {
+                DbError::QueryFailed(
+                    "Incomplete rqlite transaction receipt; verify outcome before retry".into(),
+                )
+            })?;
+            if let Some(error) = dml_res.error.as_deref().filter(|e| !e.is_empty()) {
+                return Err(DbError::QueryFailed(error.into()));
+            }
+            let actual = dml_res.rows_affected.unwrap_or(0);
+            if let (Some(g_idx), Some(expected)) = (guard_idx, expected_rows) {
+                let guard_failed = response
+                    .results
+                    .get(*g_idx)
+                    .and_then(|r| r.error.as_deref())
+                    .is_some_and(|e| !e.is_empty());
+                if guard_failed || actual != *expected {
+                    return Err(DbError::ConcurrencyConflict {
+                        row_index,
+                        detail: format!(
+                            "expected {expected} affected row(s), got {actual}; transaction rolled back"
+                        ),
+                    });
+                }
+            }
+            affected.push(actual);
+        }
+        Ok(affected)
+    }
+
     async fn test(&self) -> Result<String, DbError> {
         // Validate with SELECT 1 via /db/query
         let result = rqlite_query(&self.http, "SELECT 1 AS n").await
