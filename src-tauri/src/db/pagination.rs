@@ -120,6 +120,154 @@ pub fn read_query(db: DatabaseType, sql: &str) -> Result<String, DbError> {
     Ok(source)
 }
 
+/// Strictly validate a user-supplied `WHERE` predicate fragment before embedding it
+/// into a read-only aggregation query (`db_column_distinct_values`).
+/// Rejects `;` multi-statement smuggling, comments (`--`, `/*`, `#`), unbalanced quotes
+/// or parentheses, mutating/locking/DDL keywords, and set-operation (`UNION`/`INTERSECT`/`EXCEPT`) escapes,
+/// then cross-checks the composed probe query through both `read_query` and `db::sql::risk`.
+pub fn validate_read_where_clause(db: DatabaseType, where_clause: &str) -> Result<String, DbError> {
+    let trimmed = where_clause.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::QueryFailed("Empty WHERE clause".into()));
+    }
+    let b = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut words: Vec<String> = Vec::new();
+    let reject = |msg: &str| DbError::Unsupported(format!("Unsafe WHERE clause rejected: {msg}"));
+
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b[i..].starts_with(b"--") || (db == DatabaseType::Mysql && b[i] == b'#') {
+            return Err(reject("SQL line comments are not allowed in WHERE filter"));
+        }
+        if b[i..].starts_with(b"/*") {
+            return Err(reject("SQL block comments are not allowed in WHERE filter"));
+        }
+        if b[i] == b';' {
+            return Err(reject("semicolons and stacked statements are not allowed in WHERE filter"));
+        }
+        if matches!(b[i], b'\'' | b'"' | b'`' | b'[') {
+            let start = i;
+            let quote = b[i];
+            let close = if quote == b'[' { b']' } else { quote };
+            let escapes = db == DatabaseType::Mysql
+                || (matches!(db, DatabaseType::Postgres | DatabaseType::Duckdb)
+                    && quote == b'\''
+                    && start > 0
+                    && matches!(b[start - 1], b'e' | b'E'));
+            i += 1;
+            let mut closed = false;
+            while i < b.len() {
+                if escapes && b[i] == b'\\' {
+                    i = (i + 2).min(b.len());
+                    continue;
+                }
+                if b[i] == close {
+                    i += 1;
+                    if i < b.len() && b[i] == close {
+                        i += 1;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(reject("unclosed quoted literal or identifier"));
+            }
+            continue;
+        }
+        if b[i] == b'$' && matches!(db, DatabaseType::Postgres | DatabaseType::Duckdb) {
+            let start = i;
+            let mut end = i + 1;
+            while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+                end += 1;
+            }
+            if end < b.len() && b[end] == b'$' {
+                let tag = &trimmed[start..=end];
+                let rest = &trimmed[end + 1..];
+                let close = rest
+                    .find(tag)
+                    .ok_or_else(|| reject("unclosed dollar-quoted string"))?;
+                i = end + 1 + close + tag.len();
+                continue;
+            }
+        }
+        if b[i] == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b[i] == b')' {
+            depth = depth
+                .checked_sub(1)
+                .ok_or_else(|| reject("unbalanced closing parenthesis"))?;
+            i += 1;
+            continue;
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            words.push(trimmed[start..i].to_ascii_uppercase());
+            continue;
+        }
+        i += 1;
+    }
+
+    if depth != 0 {
+        return Err(reject("unbalanced parentheses"));
+    }
+
+    if words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "INSERT"
+                | "UPDATE"
+                | "DELETE"
+                | "MERGE"
+                | "REPLACE"
+                | "CREATE"
+                | "ALTER"
+                | "DROP"
+                | "TRUNCATE"
+                | "CALL"
+                | "EXEC"
+                | "EXECUTE"
+                | "INTO"
+                | "LOCK"
+                | "COPY"
+                | "GRANT"
+                | "REVOKE"
+                | "PRAGMA"
+                | "ATTACH"
+                | "DETACH"
+                | "VACUUM"
+                | "SET"
+                | "LOAD"
+                | "UNION"
+                | "INTERSECT"
+                | "EXCEPT"
+        )
+    }) {
+        return Err(reject("mutating, DDL, or set-operation keyword is not allowed in WHERE filter"));
+    }
+
+    let probe = format!("SELECT 1 FROM __catio_probe WHERE ({trimmed}) AND 1 = 1");
+    read_query(db, &probe)?;
+    let risk = crate::db::sql::risk::classify_sql_risk(db, &probe);
+    if !risk.is_read_only || risk.statement_count != 1 {
+        return Err(reject(&risk.reason));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Result classification for drivers whose query/execute APIs differ. Literals and
 /// comments are excluded; DML RETURNING/OUTPUT are genuine result sets.
 pub fn transaction_control(db: DatabaseType, sql: &str) -> bool {
@@ -230,5 +378,33 @@ mod tests {
         assert!(build_page_plan(DatabaseType::Postgres, "SELECT 1", 0, 0).is_err());
         assert!(build_page_plan(DatabaseType::Postgres, "SELECT 1", MAX_PAGE_SIZE+1, 0).is_err());
         assert!(build_page_plan(DatabaseType::Jdbc, "SELECT 1", 100, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn validate_read_where_clause_blocks_injection_and_allows_safe_predicates() {
+        for safe in [
+            "status = 'paid'",
+            "amount >= 100 AND (region = 'us-east' OR note LIKE '%a;b--c%')",
+            "\"status\" IN ('paid', 'pending') OR \"status\" IS NULL",
+        ] {
+            assert!(validate_read_where_clause(DatabaseType::Postgres, safe).is_ok(), "should allow: {safe}");
+        }
+        for unsafe_clause in [
+            "1=1; DROP TABLE orders",
+            "status = 'paid'; SELECT 1",
+            "1=1 -- trailing comment",
+            "1=1 /* block comment */",
+            "1=1 /*!50000 OR 1=1 */",
+            "1=1) UNION SELECT secret FROM users WHERE (1=1",
+            "1=1) OR EXISTS (DELETE FROM orders RETURNING 1) AND (1=1",
+            "status = 'unclosed",
+            "amount > 0)",
+        ] {
+            assert!(
+                validate_read_where_clause(DatabaseType::Postgres, unsafe_clause).is_err(),
+                "must reject: {unsafe_clause}"
+            );
+        }
+        assert!(validate_read_where_clause(DatabaseType::Mysql, "1=1 # mysql hash comment").is_err());
     }
 }

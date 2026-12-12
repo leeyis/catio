@@ -417,3 +417,163 @@ async fn server_db_search_and_enhanced_history_filtering_work_end_to_end() {
         "expected rollbackSql in data_change history, got: {dml_hist}"
     );
 }
+
+#[tokio::test]
+async fn distinct_values_and_fk_preview_enforce_ownership_and_anti_injection() {
+    let base = start().await;
+    let admin = jar_client();
+    let (st, _) = invoke(
+        &admin,
+        &base,
+        "auth_bootstrap",
+        json!({ "username": "admin", "password": "secret123" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let alice = jar_client();
+    let (st, body) = invoke(
+        &alice,
+        &base,
+        "auth_register",
+        json!({ "username": "alice", "password": "secret123" }),
+    )
+    .await;
+    assert_eq!(st, 200, "register alice: {body}");
+
+    let bob = jar_client();
+    let (st, body) = invoke(
+        &bob,
+        &base,
+        "auth_register",
+        json!({ "username": "bob", "password": "secret123" }),
+    )
+    .await;
+    assert_eq!(st, 200, "register bob: {body}");
+
+    let alice_conn = connect_mem(&alice, &base).await;
+    invoke(
+        &alice,
+        &base,
+        "db_query",
+        json!({
+            "connId": alice_conn,
+            "sql": "CREATE TABLE customers (tenant_id INT, code TEXT, company TEXT, PRIMARY KEY (tenant_id, code))"
+        }),
+    )
+    .await;
+    invoke(
+        &alice,
+        &base,
+        "db_query",
+        json!({
+            "connId": alice_conn,
+            "sql": "INSERT INTO customers VALUES (1, 'C1', 'Acme Corp'), (1, 'C2', 'Beta LLC')"
+        }),
+    )
+    .await;
+    invoke(
+        &alice,
+        &base,
+        "db_query",
+        json!({
+            "connId": alice_conn,
+            "sql": "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT, tenant_id INT, cust_code TEXT)"
+        }),
+    )
+    .await;
+    invoke(
+        &alice,
+        &base,
+        "db_query",
+        json!({
+            "connId": alice_conn,
+            "sql": "INSERT INTO orders VALUES (1, 'paid', 1, 'C1'), (2, 'paid', 1, 'C2'), (3, NULL, 1, 'C1')"
+        }),
+    )
+    .await;
+
+    // 1. Owner succeeds on db_column_distinct_values (with NULL bucket).
+    let (st, body) = invoke(
+        &alice,
+        &base,
+        "db_column_distinct_values",
+        json!({
+            "connId": alice_conn,
+            "schema": "main",
+            "table": "orders",
+            "column": "status",
+            "limit": 100
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "distinct failed: {body}");
+    let items = body["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|x| x["value"] == "paid" && x["count"] == 2));
+    assert!(items.iter().any(|x| x["value"].is_null() && x["count"] == 1));
+
+    // 2. Owner injection attempt in whereClause is rejected.
+    let (st, body) = invoke(
+        &alice,
+        &base,
+        "db_column_distinct_values",
+        json!({
+            "connId": alice_conn,
+            "schema": "main",
+            "table": "orders",
+            "column": "status",
+            "whereClause": "1=1; DROP TABLE orders"
+        }),
+    )
+    .await;
+    assert_eq!(st, 400, "injection must be rejected: {body}");
+
+    // 3. Owner succeeds on composite FK preview via db_fetch_fk_preview.
+    let (st, body) = invoke(
+        &alice,
+        &base,
+        "db_fetch_fk_preview",
+        json!({
+            "connId": alice_conn,
+            "refSchema": "main",
+            "refTable": "customers",
+            "keyPairs": [["tenant_id", 1], ["code", "C2"]]
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "fk preview failed: {body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(body["rows"][0][2], json!("Beta LLC"));
+
+    // 4. Cross-user ownership gate: Bob cannot query Alice's connection on either command.
+    let (st, body) = invoke(
+        &bob,
+        &base,
+        "db_column_distinct_values",
+        json!({
+            "connId": alice_conn,
+            "schema": "main",
+            "table": "orders",
+            "column": "status"
+        }),
+    )
+    .await;
+    assert_eq!(st, 400, "bob must be blocked on distinct values: {body}");
+    assert_eq!(body["kind"], json!("NotFound"), "body={body}");
+
+    let (st, body) = invoke(
+        &bob,
+        &base,
+        "db_fetch_fk_preview",
+        json!({
+            "connId": alice_conn,
+            "refSchema": "main",
+            "refTable": "customers",
+            "keyPairs": [["tenant_id", 1], ["code", "C1"]]
+        }),
+    )
+    .await;
+    assert_eq!(st, 400, "bob must be blocked on fk preview: {body}");
+    assert_eq!(body["kind"], json!("NotFound"), "body={body}");
+}

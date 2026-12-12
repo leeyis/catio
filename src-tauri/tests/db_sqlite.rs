@@ -208,3 +208,85 @@ async fn sqlite_dual_mode_search_data_structure_and_cancel() {
         .iter()
         .any(|it| it.object_name == "orders" && it.column_name.as_deref() == Some("customer_code")));
 }
+
+#[tokio::test]
+async fn sqlite_column_distinct_values_includes_null_caps_at_200_and_blocks_injection() {
+    use catio_lib::db::commands::column_distinct_values_core;
+    use catio_lib::db::dialect::MAX_DISTINCT_VALUES_LIMIT;
+
+    let drv = connect(&mem_args()).await.expect("connect");
+    drv.query("CREATE TABLE events (id INTEGER PRIMARY KEY, status TEXT, score INT)", 0)
+        .await
+        .unwrap();
+    drv.query(
+        "INSERT INTO events (id, status, score) VALUES (1, 'paid', 100), (2, 'paid', 200), (3, 'pending', 50), (4, NULL, 10), (5, NULL, 20)",
+        0,
+    )
+    .await
+    .unwrap();
+
+    // Includes NULL bucket with accurate counts and supports safe WHERE filter.
+    let res = column_distinct_values_core(drv.as_ref(), Some("main"), "events", "status", None, 50)
+        .await
+        .expect("distinct values");
+    assert!(!res.truncated);
+    assert_eq!(res.items.len(), 3);
+    assert!(res.items.iter().any(|b| b.value == serde_json::json!("paid") && b.count == 2));
+    assert!(res.items.iter().any(|b| b.value.is_null() && b.count == 2));
+    assert!(res.items.iter().any(|b| b.value == serde_json::json!("pending") && b.count == 1));
+
+    let filtered = column_distinct_values_core(
+        drv.as_ref(),
+        Some("main"),
+        "events",
+        "status",
+        Some("score >= 100"),
+        50,
+    )
+    .await
+    .expect("filtered distinct values");
+    assert_eq!(filtered.items.len(), 1);
+    assert_eq!(filtered.items[0].value, serde_json::json!("paid"));
+    assert_eq!(filtered.items[0].count, 2);
+
+    // Injection attempts must be rejected before executing any query.
+    for malicious in [
+        "1=1; DROP TABLE events",
+        "1=1 -- bypass",
+        "1=1 /* bypass */",
+        "1=1) UNION SELECT sql, 1 FROM sqlite_master WHERE (1=1",
+        "1=1; DELETE FROM events",
+    ] {
+        let err = column_distinct_values_core(
+            drv.as_ref(),
+            Some("main"),
+            "events",
+            "status",
+            Some(malicious),
+            50,
+        )
+        .await
+        .expect_err(&format!("must reject injection: {malicious}"));
+        let msg = err.to_string();
+        assert!(!msg.is_empty());
+    }
+    // Verify table remained untouched.
+    let check = drv.query("SELECT COUNT(*) FROM events", 1).await.unwrap();
+    assert_eq!(check.rows[0][0], serde_json::json!(5));
+
+    // Hard 200-item cap even when caller requests 500.
+    drv.query("CREATE TABLE high_card (tag TEXT)", 0).await.unwrap();
+    let mut vals = Vec::with_capacity(235);
+    for i in 0..235 {
+        vals.push(format!("('tag_{i:03}')"));
+    }
+    drv.query(&format!("INSERT INTO high_card (tag) VALUES {}", vals.join(",")), 0)
+        .await
+        .unwrap();
+    let capped = column_distinct_values_core(drv.as_ref(), Some("main"), "high_card", "tag", None, 500)
+        .await
+        .expect("capped distinct values");
+    assert_eq!(capped.limit, MAX_DISTINCT_VALUES_LIMIT);
+    assert_eq!(capped.items.len(), 200);
+    assert!(capped.truncated, "expected truncated=true when >200 distinct values exist");
+}

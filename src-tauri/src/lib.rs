@@ -331,7 +331,10 @@ pub fn run() {
             db::commands::db_sql_lib_search_content,
             db::commands::db_sql_lib_watch_dir,
             db::commands::db_search_data,
-            db::commands::db_search_structure
+            db::commands::db_search_structure,
+            // ── WU-06: DataGrid distinct values & foreign-key preview ────────
+            db::commands::db_column_distinct_values,
+            db::commands::db_fetch_fk_preview
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

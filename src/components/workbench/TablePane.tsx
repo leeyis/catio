@@ -8,7 +8,7 @@ import { DataGrid, StructureView, RedisKeyspaceView } from '../dbviews'
 import { useData } from '../../state/DataContext'
 import { tablePreview, tableStructure, dbErrMsg, type DbCapabilities } from '../../services/db'
 import { removeBinaryColumn, removeLargeValueColumn } from '../dbviews/binaryValue'
-import type { Connection, ResultColumn, BinaryCell, LargeValueCell, StructIndex } from '../../services/types'
+import type { Connection, ResultColumn, BinaryCell, LargeValueCell, StructIndex, StructFk } from '../../services/types'
 
 /** Initial page size for the live table preview (matches DataGrid's default). */
 const PREVIEW_PAGE = 100
@@ -34,7 +34,7 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
   const [structureSection, setStructureSection] = useState<StructureSection>('columns')
 
   // ---- Live table-data fetch(平移自 DbWorkbench,语义不变)----
-  const [live, setLive] = useState<{ columns: ResultColumn[]; rows: unknown[][]; binaryCells?: BinaryCell[]; largeValues?: LargeValueCell[]; indexes?: StructIndex[]; truncated?: boolean } | null>(null)
+  const [live, setLive] = useState<{ columns: ResultColumn[]; rows: unknown[][]; binaryCells?: BinaryCell[]; largeValues?: LargeValueCell[]; indexes?: StructIndex[]; fks?: StructFk[]; truncated?: boolean } | null>(null)
   const [liveErr, setLiveErr] = useState<string | null>(null)
   const [rowKeys, setRowKeys] = useState<string[] | null>(null)
   const [rowKeyColumn, setRowKeyColumn] = useState<string | null>(null)
@@ -58,6 +58,10 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
       .then(([res, struct]) => {
         if (cancelled) return
         const pkNames = new Set((struct?.columns ?? []).filter(c => c.key === 'PK' && supportsPk).map(c => c.name))
+        const fkNames = new Set<string>([
+          ...(struct?.columns ?? []).filter(c => c.key === 'FK').map(c => c.name),
+          ...(struct?.fks ?? []).map(f => f.col),
+        ])
         // 列名→注释与可空性映射（零额外请求,来自并行加载的 structure）。仅表预览使用;
         // 空注释不入表,避免给所有列硬塞空串而误触发结果区的注释切换按钮。
         const commentByName = new Map<string, string>()
@@ -87,9 +91,10 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
         const columns: ResultColumn[] = cols.map(c => {
           const comment = commentByName.get(c.name)
           const pk = pkNames.has(c.name) || undefined
+          const fk = fkNames.has(c.name) || undefined
           const nullable = nullableByName.get(c.name)
-          return (comment !== undefined || pk || nullable !== undefined)
-            ? { ...c, ...(pk ? { pk: true } : {}), ...(comment !== undefined ? { comment } : {}), ...(nullable !== undefined ? { nullable } : {}) }
+          return (comment !== undefined || pk || fk || nullable !== undefined)
+            ? { ...c, ...(pk ? { pk: true } : {}), ...(fk ? { fk: true } : {}), ...(comment !== undefined ? { comment } : {}), ...(nullable !== undefined ? { nullable } : {}) }
             : c
         })
         setLive({
@@ -98,6 +103,7 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
           binaryCells: removeBinaryColumn(res.binaryCells, hiddenIdx),
           largeValues: removeLargeValueColumn(res.largeValues, hiddenIdx),
           indexes: struct?.indexes ?? [],
+          fks: struct?.fks ?? [],
           truncated: res.truncated,
         })
         setRowKeys(keys)
@@ -168,7 +174,7 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
               largeValues={live?.largeValues}
               statusTones={D.statusTones} density={density} key={`${connId}.${schema ?? ''}.${table}`}
               writable={caps.writable && sqlDml} transactions={caps.transactions} connId={connId} table={table} schema={schema} engine={conn.engine}
-              rowKeys={rowKeys ?? undefined} keyColumn={rowKeyColumn ?? undefined} tableIndexes={live?.indexes}
+              rowKeys={rowKeys ?? undefined} keyColumn={rowKeyColumn ?? undefined} tableIndexes={live?.indexes} tableFks={live?.fks}
               loadColumnMetadata={sqlDml ? async () => (await tableStructure(connId, schema ?? '', table)).columns.map(c => ({
                 name: c.name, type: c.type, pk: c.key === 'PK' && supportsPk, fk: c.key === 'FK', nullable: c.nullable, comment: c.comment || undefined,
               })) : undefined}

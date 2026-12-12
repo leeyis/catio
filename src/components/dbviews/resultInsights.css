@@ -14,5 +14,8 @@
 .db-frequency-chart { padding:10px 0; }
 .db-frequency-row { display:grid; grid-template-columns:minmax(60px,180px) minmax(80px,1fr) 50px; gap:12px; align-items:center; margin-block:8px; }
 .db-frequency-row > span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-.db-frequency-row > div { height:18px; background:var(--surface-sunken); }
-.db-frequency-row i { display:block; height:100%; background:var(--accent-primary); }
+.db-frequency-row > div { height:18px; background:var(--surface-sunken); border-radius:4px; overflow:hidden; }
+.db-frequency-row i { display:block; height:100%; background:var(--accent-primary); border-radius:4px; }
+.db-stepped-chart { padding:8px 0; }
+.db-stepped-bar-track { height:12px; width:100%; background:var(--surface-sunken); border-radius:4px; overflow:hidden; }
+.db-stepped-bar-fill { height:100%; background:var(--accent-primary); border-radius:4px; }

@@ -114,3 +114,288 @@ export function filterRows(rows: unknown[][], rules: FilterRule[], columnLookup:
     return acc
   })
 }
+
+// ── WU-06: Dialect-safe bidirectional WHERE & ORDER BY synchronization ──────
+
+function dialectQuoteFamily(engine?: string): 'mysql' | 'mssql' | 'ansi' {
+  const e = (engine ?? '').toLowerCase()
+  if (e === 'mysql' || e === 'mariadb' || e === 'tidb' || e === 'clickhouse' || e === 'doris' || e === 'starrocks') {
+    return 'mysql'
+  }
+  if (e === 'sqlserver' || e === 'mssql') {
+    return 'mssql'
+  }
+  return 'ansi'
+}
+
+export function quoteSqlIdent(name: string, engine?: string): string {
+  const fam = dialectQuoteFamily(engine)
+  if (fam === 'mysql') return '`' + name.replace(/`/g, '``') + '`'
+  if (fam === 'mssql') return '[' + name.replace(/]/g, ']]') + ']'
+  return '"' + name.replace(/"/g, '""') + '"'
+}
+
+export function escapeSqlStringLiteral(raw: string, engine?: string): string {
+  const fam = dialectQuoteFamily(engine)
+  let escaped = raw.replace(/'/g, "''")
+  if (fam === 'mysql') {
+    escaped = escaped.replace(/\\/g, '\\\\')
+  }
+  return `'${escaped}'`
+}
+
+function sqlLiteralForFilterValue(value: unknown, engine?: string): string {
+  if (value === null || value === undefined) return 'NULL'
+  if (typeof value === 'boolean') {
+    return dialectQuoteFamily(engine) === 'mssql' ? (value ? '1' : '0') : (value ? 'TRUE' : 'FALSE')
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  const text = String(value)
+  if (isNumericLiteral(text)) return text
+  return escapeSqlStringLiteral(text, engine)
+}
+
+function buildRuleSql(rule: FilterRule, engine?: string): string {
+  const col = quoteSqlIdent(rule.columnName, engine)
+  switch (rule.mode) {
+    case 'is-null':
+      return `${col} IS NULL`
+    case 'is-not-null':
+      return `${col} IS NOT NULL`
+    case 'equals':
+      return `${col} = ${sqlLiteralForFilterValue(rule.rawValue, engine)}`
+    case 'not-equals':
+      return `${col} != ${sqlLiteralForFilterValue(rule.rawValue, engine)}`
+    case 'greater-than':
+      return `${col} > ${sqlLiteralForFilterValue(rule.rawValue, engine)}`
+    case 'less-than':
+      return `${col} < ${sqlLiteralForFilterValue(rule.rawValue, engine)}`
+    case 'like':
+      return `${col} LIKE ${escapeSqlStringLiteral(`%${rule.rawValue}%`, engine)}`
+    case 'not-like':
+      return `${col} NOT LIKE ${escapeSqlStringLiteral(`%${rule.rawValue}%`, engine)}`
+  }
+}
+
+export function buildDistinctPredicateSql(
+  columnName: string,
+  values: readonly unknown[],
+  engine?: string,
+): string {
+  if (values.length === 0) return ''
+  const col = quoteSqlIdent(columnName, engine)
+  const hasNull = values.some(v => v === null || v === undefined)
+  const nonNulls = values.filter(v => v !== null && v !== undefined)
+  const parts: string[] = []
+  if (nonNulls.length === 1) {
+    parts.push(`${col} = ${sqlLiteralForFilterValue(nonNulls[0], engine)}`)
+  } else if (nonNulls.length > 1) {
+    parts.push(`${col} IN (${nonNulls.map(v => sqlLiteralForFilterValue(v, engine)).join(', ')})`)
+  }
+  if (hasNull) {
+    parts.push(`${col} IS NULL`)
+  }
+  if (parts.length === 0) return ''
+  return parts.length === 1 ? parts[0] : `(${parts.join(' OR ')})`
+}
+
+/**
+ * Compile structured FilterRule[] (and optional per-column distinct IN filters)
+ * into a dialect-safe SQL WHERE fragment ready to populate `SqlClauseInput`.
+ */
+export function buildWhereFromRules(
+  rules: readonly FilterRule[],
+  engine?: string,
+  distinctFilters?: Record<string, readonly unknown[]>,
+): string {
+  const active = rules.filter(isRuleComplete)
+  let sql = ''
+  active.forEach((rule, idx) => {
+    const frag = buildRuleSql(rule, engine)
+    sql = idx === 0 ? frag : `${sql} ${rule.conjunction} ${frag}`
+  })
+  if (distinctFilters) {
+    for (const [colName, vals] of Object.entries(distinctFilters)) {
+      if (!vals || vals.length === 0) continue
+      const frag = buildDistinctPredicateSql(colName, vals, engine)
+      if (!frag) continue
+      sql = sql ? `${sql} AND ${frag}` : frag
+    }
+  }
+  return sql
+}
+
+function unquoteIdent(token: string): string | null {
+  const t = token.trim()
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+    return t.slice(1, -1).replace(/""/g, '"')
+  }
+  if (t.length >= 2 && t.startsWith('`') && t.endsWith('`')) {
+    return t.slice(1, -1).replace(/``/g, '`')
+  }
+  if (t.length >= 2 && t.startsWith('[') && t.endsWith(']')) {
+    return t.slice(1, -1).replace(/]]/g, ']')
+  }
+  if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(t)) return t
+  return null
+}
+
+function unquoteSqlLiteral(token: string): string | null {
+  const t = token.trim()
+  if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) {
+    return t.slice(1, -1).replace(/''/g, "'")
+  }
+  if (isNumericLiteral(t)) return t
+  return null
+}
+
+/**
+ * Split a simple top-level AND / OR chain outside single/double/backtick/bracket quotes and parens.
+ * Returns null if parentheses or unmatched quotes prevent safe round-trip parsing.
+ */
+function splitTopLevelConjunctions(sql: string): { conjunction: 'AND' | 'OR'; expr: string }[] | null {
+  const parts: { conjunction: 'AND' | 'OR'; expr: string }[] = []
+  let quote: string | null = null
+  let depth = 0
+  let start = 0
+  let nextConj: 'AND' | 'OR' = 'AND'
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]
+    if (quote) {
+      const close = quote === '[' ? ']' : quote
+      if (ch === close) {
+        if (sql[i + 1] === close) { i++; continue }
+        quote = null
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`' || ch === '[') {
+      quote = ch
+      continue
+    }
+    if (ch === '(') { depth++; continue }
+    if (ch === ')') {
+      if (depth === 0) return null
+      depth--
+      continue
+    }
+    if (depth === 0) {
+      const rest = sql.slice(i)
+      const m = /^(\s+)(AND|OR)(\s+)/i.exec(rest)
+      if (m) {
+        parts.push({ conjunction: nextConj, expr: sql.slice(start, i).trim() })
+        nextConj = m[2].toUpperCase() as 'AND' | 'OR'
+        i += m[0].length - 1
+        start = i + 1
+      }
+    }
+  }
+  if (quote !== null || depth !== 0) return null
+  const tail = sql.slice(start).trim()
+  if (tail) parts.push({ conjunction: nextConj, expr: tail })
+  return parts
+}
+
+const IDENT_PAT = `(?:"(?:[^"]|"")+"|\`(?:[^\`]|\`\`)+ \`|\\[(?:[^\\]]|\\]\\])+\\]|[A-Za-z_][A-Za-z0-9_$]*)`.replace(' `', '`')
+
+/**
+ * Best-effort parser from a structured SQL WHERE string back into `FilterRule[]`.
+ * Returns `[]` for blank input, `null` for complex/custom SQL expressions (never destroys user SQL).
+ */
+export function parseWhereToRules(whereSql: string, validColumns: readonly string[]): FilterRule[] | null {
+  const trimmed = whereSql.trim()
+  if (!trimmed) return []
+  const chunks = splitTopLevelConjunctions(trimmed)
+  if (!chunks || chunks.length === 0) return null
+
+  const colLookup = new Map<string, string>()
+  for (const c of validColumns) {
+    colLookup.set(c, c)
+    colLookup.set(c.toLowerCase(), c)
+  }
+
+  const rules: FilterRule[] = []
+  const nullRe = new RegExp(`^(${IDENT_PAT})\\s+IS\\s+(NOT\\s+)?NULL$`, 'i')
+  const likeRe = new RegExp(`^(${IDENT_PAT})\\s+(NOT\\s+)?(?:I?LIKE)\\s+('(?:[^']|'')*')$`, 'i')
+  const cmpRe = new RegExp(`^(${IDENT_PAT})\\s*(=|!=|<>|>|<)\\s*('(?:[^']|'')*'|[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?)$`, 'i')
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const { conjunction, expr } = chunks[idx]
+    if (!expr) return null
+    let m: RegExpExecArray | null
+
+    if ((m = nullRe.exec(expr))) {
+      const rawCol = unquoteIdent(m[1])
+      const col = rawCol ? (colLookup.get(rawCol) ?? colLookup.get(rawCol.toLowerCase())) : null
+      if (!col) return null
+      rules.push({
+        id: `parsed-${idx}`,
+        columnName: col,
+        mode: m[2] ? 'is-not-null' : 'is-null',
+        rawValue: '',
+        conjunction,
+      })
+      continue
+    }
+
+    if ((m = likeRe.exec(expr))) {
+      const rawCol = unquoteIdent(m[1])
+      const col = rawCol ? (colLookup.get(rawCol) ?? colLookup.get(rawCol.toLowerCase())) : null
+      const lit = unquoteSqlLiteral(m[3])
+      if (!col || lit === null) return null
+      const stripped = lit.startsWith('%') && lit.endsWith('%') && lit.length >= 2 ? lit.slice(1, -1) : lit
+      rules.push({
+        id: `parsed-${idx}`,
+        columnName: col,
+        mode: m[2] ? 'not-like' : 'like',
+        rawValue: stripped,
+        conjunction,
+      })
+      continue
+    }
+
+    if ((m = cmpRe.exec(expr))) {
+      const rawCol = unquoteIdent(m[1])
+      const col = rawCol ? (colLookup.get(rawCol) ?? colLookup.get(rawCol.toLowerCase())) : null
+      const lit = unquoteSqlLiteral(m[3])
+      if (!col || lit === null) return null
+      const op = m[2]
+      const mode: FilterMode =
+        op === '=' ? 'equals' : op === '!=' || op === '<>' ? 'not-equals' : op === '>' ? 'greater-than' : 'less-than'
+      rules.push({
+        id: `parsed-${idx}`,
+        columnName: col,
+        mode,
+        rawValue: lit,
+        conjunction,
+      })
+      continue
+    }
+
+    return null
+  }
+  return rules
+}
+
+export function buildOrderByClause(sortCol: string | null, sortDir: 'asc' | 'desc', engine?: string): string {
+  if (!sortCol) return ''
+  return `${quoteSqlIdent(sortCol, engine)} ${sortDir.toUpperCase()}`
+}
+
+export function parseOrderByClause(
+  orderBySql: string,
+  validColumns: readonly string[],
+): { column: string; dir: 'asc' | 'desc' } | null {
+  const trimmed = orderBySql.trim()
+  if (!trimmed) return null
+  const re = new RegExp(`^(${IDENT_PAT})(?:\\s+(ASC|DESC))?$`, 'i')
+  const m = re.exec(trimmed)
+  if (!m) return null
+  const rawCol = unquoteIdent(m[1])
+  if (!rawCol) return null
+  const exact = validColumns.find(c => c === rawCol) ?? validColumns.find(c => c.toLowerCase() === rawCol.toLowerCase())
+  if (!exact) return null
+  const dir = (m[2]?.toLowerCase() === 'desc' ? 'desc' : 'asc') as 'asc' | 'desc'
+  return { column: exact, dir }
+}

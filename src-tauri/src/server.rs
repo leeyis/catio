@@ -2218,6 +2218,49 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             )
         }
 
+        // ── WU-06: DataGrid distinct values & foreign-key inline preview ────────
+        "db_column_distinct_values" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema");
+            let table = require(&args, "table")?;
+            let column = require(&args, "column")?;
+            let where_clause = opt_str(&args, "whereClause");
+            let limit = u32_or(&args, "limit", crate::db::dialect::MAX_DISTINCT_VALUES_LIMIT);
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(
+                commands::column_distinct_values_core(
+                    drv.as_ref(),
+                    schema,
+                    table,
+                    column,
+                    where_clause,
+                    limit,
+                )
+                .await?,
+            )
+        }
+        "db_fetch_fk_preview" => {
+            let conn_id = require(&args, "connId")?;
+            let ref_schema = opt_str(&args, "refSchema");
+            let ref_table = require(&args, "refTable")?;
+            let key_pairs: Vec<(String, Value)> = from_arg(&args, "keyPairs")?;
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
+            let mut result = commands::fetch_fk_preview_core(
+                drv.as_ref(),
+                ref_schema,
+                ref_table,
+                &key_pairs,
+            )
+            .await?;
+            conns.externalize_large_values(
+                conn_id,
+                Some(actor.id),
+                &mut result,
+                crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD,
+            );
+            to_json_val(result)
+        }
+
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }

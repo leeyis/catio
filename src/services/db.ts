@@ -1469,3 +1469,55 @@ export async function searchDatabaseStructure(req: {
     ...(req.executionId ? { executionId: req.executionId } : {}),
   })
 }
+
+// ---- WU-06: DataGrid distinct values & foreign-key inline preview ----
+
+export interface DistinctValueBucket {
+  value: unknown
+  count: number
+}
+
+export interface ColumnDistinctValuesResult {
+  column: string
+  items: DistinctValueBucket[]
+  truncated: boolean
+  limit: number
+}
+
+export async function columnDistinctValues(
+  connId: string,
+  schema: string | undefined,
+  table: string,
+  column: string,
+  whereClause?: string,
+  limit = 200,
+): Promise<ColumnDistinctValuesResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Column distinct values require an active backend')
+  }
+  return rpc<ColumnDistinctValuesResult>('db_column_distinct_values', {
+    connId,
+    ...(schema ? { schema } : {}),
+    table,
+    column,
+    ...(whereClause && whereClause.trim() ? { whereClause: whereClause.trim() } : {}),
+    limit,
+  })
+}
+
+export async function fetchFkPreview(
+  connId: string,
+  refSchema: string | undefined,
+  refTable: string,
+  keyPairs: [string, unknown][],
+): Promise<QueryResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Foreign key preview requires an active backend')
+  }
+  return rpc<QueryResult>('db_fetch_fk_preview', {
+    connId,
+    ...(refSchema ? { refSchema } : {}),
+    refTable,
+    keyPairs,
+  })
+}

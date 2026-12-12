@@ -13,4 +13,38 @@ describe('database value inspector',()=>{
   it('bounds formatting expansion instead of allocating an unbounded indented value',()=>{const raw='['.repeat(100)+'0,'.repeat(15000)+'0'+']'.repeat(100);expect(formatJsonValue(raw)).toBeNull()})
   it('renders a localized copy action',()=>{show('text');expect(screen.getByRole('button',{name:'Copy'})).toHaveClass('btn-ghost');expect(screen.queryByText('dbviews.copy')).toBeNull()})
   it('does not reserialize primitives, malformed JSON or inputs beyond budget',()=>{expect(formatJsonValue('001')).toBeNull();expect(formatJsonValue('{"x":}')).toBeNull();expect(formatJsonValue(' '.repeat(1048577))).toBeNull()})
+  it('renders Hex byte inspector with offset, hex bytes, ASCII preview, and hex search highlighting',()=>{
+    show('0x89504e470d0a1a0a',true)
+    fireEvent.click(screen.getByTestId('value-mode-hex'))
+    expect(screen.getByTestId('dg-hex-viewer')).toBeInTheDocument()
+    const rows=screen.getByTestId('dg-hex-rows')
+    expect(rows).toHaveTextContent('00000000')
+    expect(rows).toHaveTextContent('89 50 4e 47 0d 0a 1a 0a')
+    expect(rows).toHaveTextContent('.PNG....')
+    const searchInput=screen.getByPlaceholderText(/Search hex/i)
+    fireEvent.change(searchInput,{target:{value:'89 50'}})
+    expect(rows.querySelector('[data-hex-match="true"]')).not.toBeNull()
+  })
+  it('renders structured JSON Diff comparing current value against another version',()=>{
+    render(
+      <LanguageProvider>
+        <DatabaseValueInspector
+          cell={{
+            label:'payload',
+            value:'{"status":"paid","amount":200,"extra":true}',
+            type:'JSONB',
+            binary:false,
+            binaryKnown:true,
+            compareOptions:[{id:'orig',label:'Original value',value:'{"status":"pending","amount":200,"removed":1}'}],
+          }}
+          onClose={()=>{}}
+        />
+      </LanguageProvider>
+    )
+    fireEvent.click(screen.getByTestId('value-mode-json-diff'))
+    const diff=screen.getByTestId('dg-json-diff')
+    expect(diff.querySelector('[data-json-diff-kind="added"]')).toHaveTextContent('$.extra')
+    expect(diff.querySelector('[data-json-diff-kind="removed"]')).toHaveTextContent('$.removed')
+    expect(diff.querySelector('[data-json-diff-kind="changed"]')).toHaveTextContent('$.status')
+  })
 })

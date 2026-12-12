@@ -175,6 +175,114 @@ pub fn build_table_select_sql_for_profile(
     sql
 }
 
+/// Hard upper bound for distinct column value buckets returned to the DataGrid filter popover.
+pub const MAX_DISTINCT_VALUES_LIMIT: u32 = 200;
+
+/// Build a dialect-safe, injection-checked SQL query returning distinct values and counts
+/// (including the `NULL` bucket) for `column` in `schema.table`, capped at `MAX_DISTINCT_VALUES_LIMIT` (200).
+/// Requests `effective_limit + 1` rows so the caller can detect truncation accurately.
+pub fn build_column_distinct_values_sql(
+    db: DatabaseType,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    column: &str,
+    where_clause: Option<&str>,
+    limit: u32,
+) -> Result<(String, u32), crate::db::DbError> {
+    use crate::db::DbError;
+    if matches!(
+        db,
+        DatabaseType::Mongodb | DatabaseType::Redis | DatabaseType::Elasticsearch
+    ) {
+        return Err(DbError::Unsupported(
+            "Column distinct values require a SQL engine".into(),
+        ));
+    }
+    if table.trim().is_empty() || column.trim().is_empty() {
+        return Err(DbError::QueryFailed(
+            "Table and column names are required".into(),
+        ));
+    }
+    let effective_limit = if limit == 0 {
+        MAX_DISTINCT_VALUES_LIMIT
+    } else {
+        limit.min(MAX_DISTINCT_VALUES_LIMIT)
+    };
+    let fetch_limit = effective_limit + 1;
+    let safe_where = match where_clause.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(raw) => Some(crate::db::pagination::validate_read_where_clause(db, raw)?),
+        None => None,
+    };
+    let qualified = qualified_table(db, has_schemas, schema, table);
+    let col = quote_ident(db, column);
+    let mut base = format!(
+        "SELECT {col} AS __catio_val, COUNT(*) AS __catio_cnt FROM {qualified}"
+    );
+    if let Some(w) = safe_where {
+        base.push_str(&format!(" WHERE ({w})"));
+    }
+    base.push_str(&format!(" GROUP BY {col} ORDER BY COUNT(*) DESC, {col} ASC"));
+
+    let sql = if db == DatabaseType::Jdbc {
+        base
+    } else {
+        paginate(db, &base, fetch_limit, 0)
+    };
+    Ok((sql, effective_limit))
+}
+
+/// Build a dialect-safe single-row SELECT query to preview a referenced foreign-key row.
+/// Supports single and composite foreign keys via `key_pairs` (`[(ref_column, value)]`).
+pub fn build_fk_preview_sql(
+    db: DatabaseType,
+    has_schemas: bool,
+    ref_schema: Option<&str>,
+    ref_table: &str,
+    key_pairs: &[(String, serde_json::Value)],
+) -> Result<String, crate::db::DbError> {
+    use crate::db::DbError;
+    if matches!(
+        db,
+        DatabaseType::Mongodb | DatabaseType::Redis | DatabaseType::Elasticsearch
+    ) {
+        return Err(DbError::Unsupported(
+            "Foreign key preview requires a SQL engine".into(),
+        ));
+    }
+    if ref_table.trim().is_empty() {
+        return Err(DbError::QueryFailed("Referenced table is required".into()));
+    }
+    if key_pairs.is_empty() {
+        return Err(DbError::QueryFailed(
+            "At least one foreign-key column/value pair is required".into(),
+        ));
+    }
+    let mut predicates = Vec::with_capacity(key_pairs.len());
+    for (col, val) in key_pairs {
+        if col.trim().is_empty() {
+            return Err(DbError::QueryFailed(
+                "Foreign-key column name cannot be empty".into(),
+            ));
+        }
+        let quoted_col = quote_ident(db, col);
+        if val.is_null() {
+            predicates.push(format!("{quoted_col} IS NULL"));
+        } else {
+            let literal = crate::db::dml::value_to_sql_for(db, val);
+            predicates.push(format!("{quoted_col} = {literal}"));
+        }
+    }
+    let qualified = qualified_table(db, has_schemas, ref_schema, ref_table);
+    let where_part = predicates.join(" AND ");
+    let sql = match db {
+        DatabaseType::Sqlserver => format!("SELECT TOP (1) * FROM {qualified} WHERE {where_part}"),
+        DatabaseType::Jdbc => format!("SELECT * FROM {qualified} WHERE {where_part}"),
+        _ => format!("SELECT * FROM {qualified} WHERE {where_part} LIMIT 1"),
+    };
+    Ok(sql)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +418,122 @@ mod tests {
             verified_unique_key_candidates(&st),
             vec![vec!["org_id".to_string(), "code".to_string()]]
         );
+    }
+
+    // ── WU-06: Distinct values & FK preview SQL builders ─────────────────────
+    #[test]
+    fn distinct_values_sql_caps_limit_quotes_ident_and_rejects_injection() {
+        let (sql, eff) = build_column_distinct_values_sql(
+            DatabaseType::Postgres,
+            true,
+            Some("public"),
+            "orders",
+            "status",
+            Some("amount > 10"),
+            500,
+        )
+        .unwrap();
+        assert_eq!(eff, MAX_DISTINCT_VALUES_LIMIT);
+        assert!(sql.contains(r#"SELECT "status" AS __catio_val, COUNT(*) AS __catio_cnt FROM "public"."orders" WHERE (amount > 10) GROUP BY "status""#), "{sql}");
+        assert!(sql.contains("LIMIT 201 OFFSET 0"), "{sql}");
+
+        let (mysql_sql, mysql_eff) = build_column_distinct_values_sql(
+            DatabaseType::Mysql,
+            true,
+            Some("shop"),
+            "orders",
+            "weird`col",
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(mysql_eff, MAX_DISTINCT_VALUES_LIMIT);
+        assert!(mysql_sql.contains("`weird``col`"), "{mysql_sql}");
+
+        let (mssql_sql, _) = build_column_distinct_values_sql(
+            DatabaseType::Sqlserver,
+            true,
+            Some("dbo"),
+            "orders",
+            "status",
+            None,
+            25,
+        )
+        .unwrap();
+        assert!(mssql_sql.contains("FETCH NEXT 26 ROWS ONLY"), "{mssql_sql}");
+
+        for bad_where in [
+            "1=1; DROP TABLE orders",
+            "1=1 -- comment",
+            "1=1 UNION SELECT 1",
+            "1=1 /* comment */",
+            "1=1; UPDATE orders SET status='x'",
+        ] {
+            assert!(
+                build_column_distinct_values_sql(
+                    DatabaseType::Postgres,
+                    true,
+                    Some("public"),
+                    "orders",
+                    "status",
+                    Some(bad_where),
+                    50,
+                )
+                .is_err(),
+                "must reject injection in where_clause: {bad_where}"
+            );
+        }
+
+        assert!(build_column_distinct_values_sql(
+            DatabaseType::Redis,
+            false,
+            None,
+            "k",
+            "v",
+            None,
+            20,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fk_preview_sql_supports_composite_keys_and_dialect_escaping() {
+        let sql = build_fk_preview_sql(
+            DatabaseType::Postgres,
+            true,
+            Some("public"),
+            "customers",
+            &[
+                ("tenant_id".to_string(), serde_json::json!(7)),
+                ("code".to_string(), serde_json::json!("O'Brien")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            r#"SELECT * FROM "public"."customers" WHERE "tenant_id" = 7 AND "code" = 'O''Brien' LIMIT 1"#
+        );
+
+        let mssql = build_fk_preview_sql(
+            DatabaseType::Sqlserver,
+            true,
+            Some("dbo"),
+            "customers",
+            &[("id".to_string(), serde_json::json!(42))],
+        )
+        .unwrap();
+        assert_eq!(mssql, "SELECT TOP (1) * FROM [dbo].[customers] WHERE [id] = 42");
+
+        let jdbc = build_fk_preview_sql(
+            DatabaseType::Jdbc,
+            true,
+            Some("HR"),
+            "EMPLOYEES",
+            &[("EMP_ID".to_string(), serde_json::json!(99))],
+        )
+        .unwrap();
+        assert_eq!(jdbc, r#"SELECT * FROM "HR"."EMPLOYEES" WHERE "EMP_ID" = 99"#);
+
+        assert!(build_fk_preview_sql(DatabaseType::Sqlite, true, Some("main"), "t", &[]).is_err());
     }
 }

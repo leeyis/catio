@@ -7,10 +7,16 @@ import { previewDml, applyEdits, queryPage, tablePreview, tableQuery, exportFile
 import { useWriteGuard } from './WriteUnlockModal'
 import { isServer } from '../../services/transport'
 import { validBinaryHex, removeBinaryColumn, removeLargeValueColumn, formatByteSize } from './binaryValue'
-import type { ResultColumn, BinaryCell, LargeValueCell, LargeValueRef, StructIndex } from '../../services/types'
+import type { ResultColumn, BinaryCell, LargeValueCell, LargeValueRef, StructIndex, StructFk } from '../../services/types'
 import { computeVerticalWindow, computeHorizontalWindow } from './gridVirtualizer'
 import { reduceCellSelection, reduceRowSelection, isCellInRange, normalizeRange, cellsInRange, type GridSelection } from './gridSelection'
-import { filterRows, filterModeNeedsValue, type FilterRule, type FilterMode } from './gridFilter'
+import { filterRows, filterModeNeedsValue, buildWhereFromRules, parseWhereToRules, buildOrderByClause, parseOrderByClause, type FilterRule, type FilterMode } from './gridFilter'
+import { computeSelectionMetrics, formatMetricValue, loadPreferredMetric, savePreferredMetric, resolveDisplayMetricKey, SELECTION_METRIC_KEYS, type SelectionMetricKey } from './gridSelectionMetrics'
+import { applyColumnOrder, clearColumnLayout, formatCellValue, loadColumnLayout, sameValueColumnNames, saveColumnLayout, type ColumnFormatConfig } from './columnFormatter'
+import { DataGridDistinctPopover } from './DataGridDistinctPopover'
+import { ForeignKeyPreviewPopover, resolveFkTargetForColumn, type ParsedFkTarget } from './ForeignKeyPreviewPopover'
+import { DataGridColumnFinder } from './DataGridColumnFinder'
+import { tryParseStructuredJson, type JsonCompareOption } from './DataGridJsonDiff'
 import { buildInsertSql, buildUpdateSql, copyDialectFor } from './copySql'
 import { buildMarkdownTable } from './markdownTable'
 import { parseGridPaste } from './gridPasteParser'
@@ -24,8 +30,8 @@ import { copyTextToClipboard } from '../../services/clipboard'
 import { supportsServerFilter } from './serverFilter'
 import { SqlClauseInput } from './SqlClauseInput'
 import { TableImportDialog } from './TableImportDialog'
-import { DatabaseValueInspector,type InspectedDatabaseValue } from './DatabaseValueInspector'
-import { DatabaseRecordInspector } from './DatabaseRecordInspector'
+import { DatabaseValueInspector, type InspectedDatabaseValue } from './DatabaseValueInspector'
+import { DatabaseRecordInspector, type DataGridDrawerTab } from './DatabaseRecordInspector'
 import '../workbench/databaseWorkspace.css'
 import { useReportDatabaseWork } from '../../state/databaseDraftWork'
 
@@ -84,6 +90,10 @@ export interface DataGridProps {
   loadError?: string
   /** Optional table index metadata (from tableStructure) for verified unique-index virtual row IDs. */
   tableIndexes?: StructIndex[]
+  /** Optional table foreign-key metadata (from tableStructure) for inline FK row previews. */
+  tableFks?: StructFk[]
+  /** Optional callback to open a referenced table tab from an inline FK preview card. */
+  onNavigateToTable?: (target: { schema?: string; table: string; whereClause: string }) => void
   /** Optional JOIN / ad-hoc SELECT query editability analysis for per-base-table writeback. */
   queryEditability?: QueryEditabilityAnalysis | null
 }
@@ -118,7 +128,7 @@ function colIcon(col: ResultColumn): string {
   return 'type'
 }
 
-export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues, density = 'comfortable', writable = true, transactions, connId, table = connId ? '' : 'orders', schema, engine, sql, defaultNamespace, querySessionId, livePreview, loadColumnMetadata, onRefresh, truncated, loadError, resultLabel, rowKeys, keyColumn, tableIndexes, queryEditability }: DataGridProps) {
+export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues, density = 'comfortable', writable = true, transactions, connId, table = connId ? '' : 'orders', schema, engine, sql, defaultNamespace, querySessionId, livePreview, loadColumnMetadata, onRefresh, truncated, loadError, resultLabel, rowKeys, keyColumn, tableIndexes, tableFks, onNavigateToTable, queryEditability }: DataGridProps) {
   const { t } = useTranslation()
   const writeGuard = useWriteGuard()
   const [serverColumns, setServerColumns] = useState<ResultColumn[] | null>(null)
@@ -193,11 +203,55 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   const [condPreview, setCondPreview] = useState<ConditionalUpdateResult | null>(null)
   const [condBusy, setCondBusy] = useState(false)
   const [condErr, setCondErr] = useState<string | null>(null)
+  // WU-06: Column layout persistence, formatters, freeze first col, hide same cols,
+  // auto-refresh interval, distinct value filter, FK preview, 9-metric selection pill,
+  // duplicate/NULL highlights, and 3-tab inspector drawer (Record | Columns | Hex / JSON).
+  const [columnOrder, setColumnOrder] = useState<string[]>([])
+  const [columnFormatters, setColumnFormatters] = useState<Record<string, ColumnFormatConfig>>({})
+  const [freezeFirst, setFreezeFirst] = useState(false)
+  const [hideSameCols, setHideSameCols] = useState(false)
+  const layoutDirtyRef = useRef(false)
+  const [autoRefreshSec, setAutoRefreshSec] = useState<0 | 5 | 15 | 30>(0)
+  const [autoRefreshMenuOpen, setAutoRefreshMenuOpen] = useState(false)
+  const autoRefreshMenuRef = useRef<HTMLDivElement>(null)
+  const [distinctFilters, setDistinctFilters] = useState<Record<string, unknown[]>>({})
+  const [distinctPopover, setDistinctPopover] = useState<{
+    column: string
+    columnIndex: number
+    anchorRect: { left: number; top: number; bottom: number; right: number }
+  } | null>(null)
+  const [fkPopover, setFkPopover] = useState<{
+    target: ParsedFkTarget
+    anchorRect: { left: number; top: number; bottom: number; right: number }
+  } | null>(null)
+  const [preferredMetric, setPreferredMetric] = useState<SelectionMetricKey>(() => loadPreferredMetric())
+  const [metricsPopoverOpen, setMetricsPopoverOpen] = useState(false)
+  const [metricsAnchor, setMetricsAnchor] = useState<{ left: number; top: number; bottom: number; right: number } | null>(null)
+  const [highlightDuplicates, setHighlightDuplicates] = useState(false)
+  const [highlightNulls, setHighlightNulls] = useState(false)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [drawerTab, setDrawerTab] = useState<DataGridDrawerTab>('record')
   useEffect(() => {
     pageRequest.current++
     setKeyMetadataUnavailable(false); setServerColumns(null); setServerRows(null); setServerBinaryCells(undefined); setServerLargeValues(undefined); setServerRowKeys(null); setPage(1); setRefreshing(false)
     setEdits({}); setNewRows([]); setDeleted(new Set()); setEditing(null); setPreview(null)
     setPageError(null); setSelectedVirtualKeyId(null); setFindOpen(false); setFindQuery('')
+    setDistinctFilters({}); setDistinctPopover(null); setFkPopover(null); setAutoRefreshSec(0)
+    setHighlightDuplicates(false); setHighlightNulls(false); setDrawerOpen(false); setDrawerTab('record'); setDetailIdx(null); setCellViewer(null)
+    setHideSameCols(false); layoutDirtyRef.current = false
+    const saved = loadColumnLayout(connId, schema, table)
+    if (saved) {
+      setHiddenCols(new Set(saved.hidden))
+      setColumnOrder(saved.order)
+      setColWidths(saved.widths)
+      setColumnFormatters(saved.formatters)
+      setFreezeFirst(!!saved.freezeFirst)
+    } else {
+      setHiddenCols(new Set())
+      setColumnOrder([])
+      setColumnFormatters({})
+      setFreezeFirst(false)
+    }
     setScrollPos({ top: 0, left: 0 })
     if (scrollRef.current) { scrollRef.current.scrollTop = 0; scrollRef.current.scrollLeft = 0 }
     return () => { pageRequest.current++ }
@@ -300,15 +354,46 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
 
   // The pk column(s) of the result — needed to safely key UPDATEs. Empty → not editable per-row.
   const pkCols = useMemo(() => columns.filter(c => c.pk).map(c => c.name), [columns])
+  const fkColSet = useMemo(() => {
+    const s = new Set<string>()
+    for (const c of columns) {
+      if (c.fk) s.add(c.name)
+    }
+    for (const fk of tableFks ?? []) {
+      if (fk.col) s.add(fk.col)
+    }
+    return s
+  }, [columns, tableFks])
   // 是否存在任一非空注释 → 决定切换按钮显隐。仅表预览会填 comment,故 SQL 查询结果无此按钮。
   const hasComments = useMemo(() => columns.some(c => !!c.comment), [columns])
-  // 列显隐计算:全部列名 → 可见列名(剔除 hiddenCols,且至少留一列)→ 渲染用的可见列对象。
+  // 列顺序 + 显隐计算:先按用户保存的列顺序排列,再剔除隐藏列与(可选)相同值列,至少留一列。
+  const orderedColumns = useMemo(() => applyColumnOrder(columns, columnOrder), [columns, columnOrder])
   const colNames = useMemo(() => columns.map(c => c.name), [columns])
-  const visibleNames = useMemo(() => visibleColumnNames(colNames, hiddenCols), [colNames, hiddenCols])
+  const orderedColNames = useMemo(() => orderedColumns.map(c => c.name), [orderedColumns])
+  const sameColNames = useMemo(() => sameValueColumnNames(colNames, serverRows ?? rows), [colNames, serverRows, rows])
+  const effectiveHiddenCols = useMemo(() => {
+    if (!hideSameCols || sameColNames.length === 0) return hiddenCols
+    const next = new Set(hiddenCols)
+    for (const name of sameColNames) next.add(name)
+    return next
+  }, [hiddenCols, hideSameCols, sameColNames])
+  const visibleNames = useMemo(() => visibleColumnNames(orderedColNames, effectiveHiddenCols), [orderedColNames, effectiveHiddenCols])
   const visibleColumns = useMemo(() => {
     const set = new Set(visibleNames)
-    return columns.filter(c => set.has(c.name))
-  }, [columns, visibleNames])
+    return orderedColumns.filter(c => set.has(c.name))
+  }, [orderedColumns, visibleNames])
+
+  // Persist per-(connId, schema, table) column layout whenever user customizes it.
+  useEffect(() => {
+    if (!layoutDirtyRef.current || !connId || !table) return
+    saveColumnLayout(connId, schema, table, {
+      hidden: [...hiddenCols],
+      order: columnOrder,
+      widths: colWidths,
+      formatters: columnFormatters,
+      freezeFirst,
+    })
+  }, [connId, schema, table, hiddenCols, columnOrder, colWidths, columnFormatters, freezeFirst])
   // 表头展示文案:注释模式优先显示该列注释,无注释的列回退到英文名;否则始终英文名。
   function headLabel(col: ResultColumn): string { return commentMode && col.comment ? col.comment : col.name }
   // Active per-row keys for the no-PK (ctid / _rowid_ / ROWID) path: server page keys take precedence
@@ -421,9 +506,14 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     return (name: string) => (map.has(name) ? map.get(name)! : -1)
   }, [columns])
 
+  const hasActiveDistinct = useMemo(
+    () => Object.values(distinctFilters).some(vals => vals.length > 0),
+    [distinctFilters],
+  )
+
   // Client-side text filter: keep rows where ANY cell's string value contains the
   // (case-insensitive) filter text. Then apply the column-level structured rules
-  // (8 operators + AND/OR) on top. Empty / closed filter + no rules → all rows.
+  // (8 operators + AND/OR) and per-column distinct value filters on top.
   const filtered = useMemo(() => {
     const q = filterOpen ? filterText.trim().toLowerCase() : ''
     let out = tagged
@@ -437,8 +527,22 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       const kept = new Set(filterRows(out.map(e => e.row), filterRules, colIndexOf))
       out = out.filter(e => kept.has(e.row))
     }
+    if (hasActiveDistinct && !(connId && livePreview && supportsServerFilter(engine))) {
+      for (const [colName, vals] of Object.entries(distinctFilters)) {
+        if (!vals || vals.length === 0) continue
+        const ci = colIndexOf(colName)
+        if (ci < 0) continue
+        const allowNull = vals.some(v => v === null || v === undefined)
+        const allowStrs = new Set(vals.filter(v => v !== null && v !== undefined).map(v => cellText(v)))
+        out = out.filter(({ row }) => {
+          const v = row[ci]
+          if (v === null || v === undefined) return allowNull
+          return allowStrs.has(cellText(v))
+        })
+      }
+    }
     return out
-  }, [tagged, filterOpen, filterText, filterRules, colIndexOf])
+  }, [tagged, filterOpen, filterText, filterRules, colIndexOf, hasActiveDistinct, distinctFilters, connId, livePreview, engine])
 
   const sorted = useMemo(() => {
     if (!sortCol || sortColIdx < 0) return filtered
@@ -459,26 +563,103 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     () => filterRules.some(r => r.columnName && (!filterModeNeedsValue(r.mode) || r.rawValue.trim().length > 0)),
     [filterRules],
   )
-  const filterActive = filterOpen && (filterText.trim().length > 0 || hasActiveRules)
+  const filterActive = (filterOpen && (filterText.trim().length > 0 || hasActiveRules)) || hasActiveDistinct
   const pageRows = (serverRows || filterActive || scrollMode === 'infinite') ? sorted : sorted.slice((page - 1) * PAGE, page * PAGE)
   const pages = serverRows ? page + (serverTruncated ? 1 : 0) : Math.max(1, Math.ceil(filtered.length / PAGE) + (truncated && connId && (livePreview || sql) ? 1 : 0))
   const showTruncated = serverRows ? serverTruncated : !!truncated
 
-  // ---- 行明细查看 ----
+  // Duplicate values per column across currently rendered page rows (computed lazily only when enabled).
+  const duplicateValuesByCol = useMemo(() => {
+    if (!highlightDuplicates) return null
+    const result = new Map<number, Set<string>>()
+    for (let ci = 0; ci < columns.length; ci++) {
+      const col = columns[ci]
+      const counts = new Map<string, number>()
+      for (const entry of pageRows) {
+        const k = cellKey(entry.origIdx, col.name)
+        const v = edits[k] !== undefined ? edits[k] : entry.row[ci]
+        if (v === null || v === undefined || v === '') continue
+        const s = cellText(v)
+        counts.set(s, (counts.get(s) ?? 0) + 1)
+      }
+      const dups = new Set<string>()
+      for (const [s, cnt] of counts) {
+        if (cnt > 1) dups.add(s)
+      }
+      if (dups.size > 0) result.set(ci, dups)
+    }
+    return result
+  }, [highlightDuplicates, columns, pageRows, edits])
+
+  // ---- 行明细查看 & 三页签右侧检查器抽屉 (记录 | 列查找 | Hex / JSON) ----
   // 当前展开行的数据(按 pageRows 显示下标取)与显示行号；上一条/下一条仅在当前页内移动。
-  const detailEntry = detailIdx != null ? pageRows[detailIdx] : null
-  const detailNumber = detailIdx != null ? (page - 1) * PAGE + detailIdx + 1 : 0
-  function showRecord(index:number|null) {
+  const effectiveDetailIdx = detailIdx != null ? detailIdx : Math.max(0, pageRows.findIndex(entry => entry.origIdx === sel.r))
+  const detailEntry = pageRows[effectiveDetailIdx] ?? pageRows[0] ?? null
+  const detailNumber = detailEntry ? (page - 1) * PAGE + Math.max(0, pageRows.indexOf(detailEntry)) + 1 : 0
+  function showRecord(index: number | null) {
     setDetailIdx(index)
-    if(index!==null&&pageRows[index]) {
-      const c=Math.max(0,Math.min(sel.c,columns.length-1))
-      setSel({r:pageRows[index].origIdx,c})
-      setGridSel({anchor:{r:index,c},focus:{r:index,c},rows:new Set()});lastRowRef.current=index
+    if (index !== null && pageRows[index]) {
+      const c = Math.max(0, Math.min(sel.c, columns.length - 1))
+      setSel({ r: pageRows[index].origIdx, c })
+      setGridSel({ anchor: { r: index, c }, focus: { r: index, c }, rows: new Set() })
+      lastRowRef.current = index
+      setDrawerTab('record')
+      setDrawerOpen(true)
+    } else if (index === null) {
+      setDrawerOpen(false)
+      setCellViewer(null)
     }
   }
-  function detailPrev() { if(detailIdx!==null&&detailIdx>0)showRecord(detailIdx-1) }
-  function detailNext() { if(detailIdx!==null&&detailIdx<pageRows.length-1)showRecord(detailIdx+1) }
-  useEffect(()=>{if(detailIdx!==null){const index=pageRows.findIndex(entry=>entry.origIdx===sel.r);setDetailIdx(index>=0?index:null)}},[sel.r,pageRows,detailIdx])
+  function closeDrawer() {
+    setDrawerOpen(false)
+    setDetailIdx(null)
+    setCellViewer(null)
+  }
+  function buildJsonCompareOptions(origIdx: number, colName: string, ci: number): JsonCompareOption[] {
+    const opts: JsonCompareOption[] = []
+    const origVal = originalCellValue(origIdx, colName)
+    const k = cellKey(origIdx, colName)
+    if (edits[k] !== undefined && tryParseStructuredJson(origVal) !== undefined) {
+      opts.push({ id: 'original', label: t('gridPro.jsonDiffOriginal'), value: origVal })
+    }
+    for (let r = 0; r < pageRows.length && opts.length < 8; r++) {
+      const entry = pageRows[r]
+      if (entry.origIdx === origIdx) continue
+      const ek = cellKey(entry.origIdx, colName)
+      const val = edits[ek] !== undefined ? edits[ek] : entry.row[ci]
+      if (tryParseStructuredJson(val) !== undefined) {
+        opts.push({
+          id: `row-${entry.origIdx}`,
+          label: t('gridPro.jsonDiffRowPrefix', { row: (page - 1) * PAGE + r + 1 }),
+          value: val,
+        })
+      }
+    }
+    return opts
+  }
+  function openInspectInDrawer(cell: InspectedDatabaseValue, origIdx?: number, ci?: number) {
+    const targetOrig = origIdx ?? sel.r
+    const targetCi = ci ?? colIndexOf(cell.label)
+    const compareOptions =
+      cell.compareOptions ??
+      (!cell.binary && targetCi >= 0 ? buildJsonCompareOptions(targetOrig, cell.label, targetCi) : [])
+    setCellViewer({ ...cell, compareOptions })
+    setDrawerTab('inspect')
+    setDrawerOpen(true)
+  }
+  function openColumnFinderDrawer() {
+    setColMenuOpen(false)
+    setDrawerTab('cols')
+    setDrawerOpen(true)
+  }
+  function detailPrev() { if (effectiveDetailIdx > 0) showRecord(effectiveDetailIdx - 1) }
+  function detailNext() { if (effectiveDetailIdx < pageRows.length - 1) showRecord(effectiveDetailIdx + 1) }
+  useEffect(() => {
+    if (detailIdx !== null) {
+      const index = pageRows.findIndex(entry => entry.origIdx === sel.r)
+      setDetailIdx(index >= 0 ? index : null)
+    }
+  }, [sel.r, pageRows, detailIdx])
   // Fetch one server page. Prefer the dialect-correct tablePreview (schema/table)
   // when the parent opts in via `livePreview`; else fall back to the raw-SQL queryPage.
   const fetchPage = useMemo(() => {
@@ -626,9 +807,24 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     else { setDetailIdx(null); setPage(next) }
   }
 
-  async function submitServerFilter() {
+  async function submitServerFilter(overrideWhere?: string, overrideOrder?: string) {
     if (!(connId && livePreview) || refreshing || !mayReplaceRows()) return
-    const w = whereInput.trim(), o = orderInput.trim()
+    const w = (overrideWhere !== undefined ? overrideWhere : whereInput).trim()
+    const o = (overrideOrder !== undefined ? overrideOrder : orderInput).trim()
+    // Bidirectional sync: WHERE -> FilterRule[] (only when cleanly parseable) and ORDER BY -> sortCol/sortDir
+    const parsedRules = parseWhereToRules(w, colNames)
+    if (parsedRules !== null) {
+      setFilterRules(parsedRules)
+    }
+    if (!o) {
+      setSortCol(null)
+    } else {
+      const parsedOrder = parseOrderByClause(o, colNames)
+      if (parsedOrder) {
+        setSortCol(parsedOrder.column)
+        setSortDir(parsedOrder.dir)
+      }
+    }
     const fetcher = (w || o)
       ? (limit: number, offset: number) => tableQuery(connId, schema, table, w || undefined, o || undefined, limit, offset)
       : (limit: number, offset: number) => tablePreview(connId, schema, table, limit, offset)
@@ -643,18 +839,37 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   }
 
   function toggleSort(name: string) {
-    if (sortCol === name) { setSortDir(d => d === 'asc' ? 'desc' : 'asc') }
-    else { setSortCol(name); setSortDir('asc') }
+    let nextCol: string | null = name
+    let nextDir: 'asc' | 'desc' = 'asc'
+    if (sortCol === name) {
+      if (sortDir === 'asc') {
+        nextDir = 'desc'
+      } else {
+        nextCol = null
+        nextDir = 'asc'
+      }
+    }
+    setSortCol(nextCol)
+    setSortDir(nextDir)
+    setOrderInput(buildOrderByClause(nextCol, nextDir, engine))
   }
 
-  // --- 列显隐 -------------------------------------------------------------
+  function clearSort() {
+    setSortCol(null)
+    setSortDir('asc')
+    setOrderInput('')
+  }
+
+  // --- 列显隐、顺序、冻结、格式化与布局持久化 ------------------------------
   // 当前已加载行中整列为空(null/undefined)的列名,供「隐藏空列」一键操作。
   const nullColNames = useMemo(() => allNullColumnNames(colNames, baseRows), [colNames, baseRows])
   function toggleColumn(name: string) {
+    layoutDirtyRef.current = true
     setHiddenCols(prev => toggleColumnVisibility(colNames, prev, name))
   }
   // 一键隐藏全部空列:逐列切换以复用「至少留一列可见」的防御。
   function hideNullColumns() {
+    layoutDirtyRef.current = true
     setHiddenCols(prev => {
       let next = prev
       for (const name of nullColNames) {
@@ -663,9 +878,68 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       return next
     })
   }
-  function resetColumns() { setHiddenCols(showAllColumns()) }
+  function resetColumns() {
+    layoutDirtyRef.current = true
+    setHiddenCols(showAllColumns())
+    setHideSameCols(false)
+  }
+  function resetFullColumnLayout() {
+    layoutDirtyRef.current = false
+    clearColumnLayout(connId, schema, table)
+    setHiddenCols(showAllColumns())
+    setHideSameCols(false)
+    setColumnOrder([])
+    setColumnFormatters({})
+    setFreezeFirst(false)
+    const fresh: Record<string, number> = {}
+    for (const c of columns) fresh[c.name] = heuristicWidth(c.name, c.type)
+    setColWidths(fresh)
+    setColMenuOpen(false)
+  }
+  function moveColumnOrder(columnName: string, delta: -1 | 1) {
+    layoutDirtyRef.current = true
+    setColumnOrder(prev => {
+      const base = applyColumnOrder(columns, prev).map(c => c.name)
+      const idx = base.indexOf(columnName)
+      const nextIdx = idx + delta
+      if (idx < 0 || nextIdx < 0 || nextIdx >= base.length) return prev
+      const copy = [...base]
+      const [item] = copy.splice(idx, 1)
+      copy.splice(nextIdx, 0, item)
+      return copy
+    })
+  }
+  function setColumnFormatter(columnName: string, config: ColumnFormatConfig | null) {
+    layoutDirtyRef.current = true
+    setColumnFormatters(prev => {
+      const next = { ...prev }
+      if (!config || config.kind === 'raw') delete next[columnName]
+      else next[columnName] = config
+      return next
+    })
+  }
+  function locateColumnInGrid(columnName: string) {
+    const ci = colIndexOf(columnName)
+    if (ci >= 0) setSel(prev => ({ ...prev, c: ci }))
+    if (hiddenCols.has(columnName)) toggleColumn(columnName)
+    const vIdx = visibleColumns.findIndex(c => c.name === columnName)
+    if (vIdx >= 0 && scrollRef.current) {
+      let leftOffset = 0
+      for (let i = 0; i < vIdx; i++) {
+        const c = visibleColumns[i]
+        leftOffset += colWidths[c.name] ?? heuristicWidth(c.name, c.type)
+      }
+      scrollRef.current.scrollLeft = Math.max(0, leftOffset - 24)
+      setScrollPos(prev => ({ ...prev, left: Math.max(0, leftOffset - 24) }))
+    }
+  }
 
-  // --- 列级结构化筛选规则管理 ----------------------------------------------
+  // --- 列级结构化筛选规则管理 (与 WHERE 双向同步) --------------------------
+  function syncWhereDraft(nextRules: FilterRule[], nextDistinct: Record<string, unknown[]> = distinctFilters) {
+    const built = buildWhereFromRules(nextRules, engine, nextDistinct)
+    setWhereInput(built)
+    return built
+  }
   function addFilterRule() {
     const id = `r${filterRuleSeq.current++}`
     setFilterRules(rs => [
@@ -674,18 +948,64 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     ])
   }
   function updateFilterRule(id: string, patch: Partial<FilterRule>) {
-    setFilterRules(rs => rs.map(r => {
-      if (r.id !== id) return r
-      const next = { ...r, ...patch }
-      // 切到无需值的操作符(is-null/is-not-null)时清空已填的值。
-      if (patch.mode && !filterModeNeedsValue(next.mode)) next.rawValue = ''
-      return next
-    }))
+    setFilterRules(rs => {
+      const updated = rs.map(r => {
+        if (r.id !== id) return r
+        const next = { ...r, ...patch }
+        // 切到无需值的操作符(is-null/is-not-null)时清空已填的值。
+        if (patch.mode && !filterModeNeedsValue(next.mode)) next.rawValue = ''
+        return next
+      })
+      syncWhereDraft(updated)
+      return updated
+    })
   }
   function removeFilterRule(id: string) {
-    setFilterRules(rs => rs.filter(r => r.id !== id))
+    setFilterRules(rs => {
+      const updated = rs.filter(r => r.id !== id)
+      syncWhereDraft(updated)
+      return updated
+    })
   }
-  function clearFilterRules() { setFilterRules([]) }
+  function clearFilterRules() {
+    setFilterRules([])
+    setDistinctFilters({})
+    syncWhereDraft([], {})
+  }
+  function applyDistinctFilter(columnName: string, values: unknown[]) {
+    const nextDistinct = { ...distinctFilters }
+    if (values.length === 0) delete nextDistinct[columnName]
+    else nextDistinct[columnName] = values
+    setDistinctFilters(nextDistinct)
+    const nextWhere = syncWhereDraft(filterRules, nextDistinct)
+    if (connId && livePreview && supportsServerFilter(engine) && pendingTotal === 0 && !editing && !refreshing && !applying) {
+      void submitServerFilter(nextWhere, orderInput)
+    }
+  }
+  function ctxFilterByValue() {
+    const colIdx = ctxMenu?.col ?? sel.c
+    const col = columns[colIdx]
+    setCtxMenu(null)
+    if (!col) return
+    const entry = tagged.find(e => e.origIdx === sel.r)
+    if (!entry) return
+    const k = cellKey(sel.r, col.name)
+    const raw = edits[k] !== undefined ? edits[k] : entry.row[colIdx]
+    const rule: FilterRule = {
+      id: `r${filterRuleSeq.current++}`,
+      columnName: col.name,
+      mode: raw === null || raw === undefined ? 'is-null' : 'equals',
+      rawValue: raw === null || raw === undefined ? '' : cellText(raw),
+      conjunction: 'AND',
+    }
+    const nextRules = [rule]
+    setFilterRules(nextRules)
+    setFilterOpen(true)
+    const nextWhere = syncWhereDraft(nextRules)
+    if (connId && livePreview && supportsServerFilter(engine) && pendingTotal === 0 && !editing && !refreshing && !applying) {
+      void submitServerFilter(nextWhere, orderInput)
+    }
+  }
   // 操作符下拉项:值 → i18n key。
   const filterModeOptions: { value: FilterMode; labelKey: string }[] = [
     { value: 'equals', labelKey: 'dbviews.filterModeEquals' },
@@ -705,6 +1025,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     if (fetchPage) await loadPage(fetchPage, page, PAGE)
     else onRefresh?.()
   }
+  const refreshRef = useRef(refresh)
+  refreshRef.current = refresh
 
   // CSV-escape a single value: empty for null/undefined; quote+double-quote when the
   // value contains a comma, quote, or newline.
@@ -877,7 +1199,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     if (rIdx >= 0) {
       const lv = largeValueMap.get(`${rIdx}:${cIdx}`)
       if (lv) {
-        setCellViewer({
+        openInspectInDrawer({
           label: columns[cIdx]?.name ?? _col,
           value: val,
           type: columns[cIdx]?.type ?? '',
@@ -885,7 +1207,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           binaryKnown: true,
           connId,
           largeValue: lv,
-        })
+        }, rIdx, cIdx)
         setPageError(t('dbviews.largeValueReadOnlyEdit'))
         return
       }
@@ -981,6 +1303,9 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   }
   // 单元格左键：在保留原单选（setSel by origIdx）之外，更新矩形选择（按显示下标 ri）。
   function onCellSelect(ri: number, ci: number, origIdx: number, e: React.MouseEvent) {
+    if (e.shiftKey) {
+      try { window.getSelection()?.removeAllRanges() } catch { /* ignore */ }
+    }
     setSel({ r: origIdx, c: ci })
     setGridSel(prev => reduceCellSelection(prev, ri, ci, { shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey }))
     lastRowRef.current = ri
@@ -1369,18 +1694,19 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     }
   }
 
-  // Close the sort/export dropdowns on an outside click.
+  // Close the sort/export/col/auto-refresh/metrics dropdowns on an outside click.
   useEffect(() => {
-    if (!sortMenuOpen && !exportMenuOpen && !colMenuOpen) return
+    if (!sortMenuOpen && !exportMenuOpen && !colMenuOpen && !autoRefreshMenuOpen && !metricsPopoverOpen) return
     function onDocClick(e: MouseEvent) {
       const tgt = e.target as Node
       if (sortMenuOpen && sortMenuRef.current && !sortMenuRef.current.contains(tgt)) setSortMenuOpen(false)
       if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(tgt)) setExportMenuOpen(false)
       if (colMenuOpen && colMenuRef.current && !colMenuRef.current.contains(tgt)) setColMenuOpen(false)
+      if (autoRefreshMenuOpen && autoRefreshMenuRef.current && !autoRefreshMenuRef.current.contains(tgt)) setAutoRefreshMenuOpen(false)
     }
     document.addEventListener('mousedown', onDocClick)
     return () => document.removeEventListener('mousedown', onDocClick)
-  }, [sortMenuOpen, exportMenuOpen, colMenuOpen])
+  }, [sortMenuOpen, exportMenuOpen, colMenuOpen, autoRefreshMenuOpen, metricsPopoverOpen])
 
   // Footer counters. "edited" = existing rows with at least one changed cell that
   // are NOT also marked for deletion; "new" = pending insert rows; "deleted" =
@@ -1395,6 +1721,66 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   const newCount = newRows.length
   const deletedCount = deleted.size
   const pendingTotal = editedCount + newCount + deletedCount
+
+  // WU-06: Auto-refresh timer (automatically pauses whenever dirty drafts, active editor, or in-flight request exist).
+  const autoRefreshPaused = pendingTotal > 0 || !!editing || refreshing || applying
+  useEffect(() => {
+    if (autoRefreshSec <= 0 || autoRefreshPaused) return
+    const timer = setInterval(() => {
+      void refreshRef.current()
+    }, autoRefreshSec * 1000)
+    return () => clearInterval(timer)
+  }, [autoRefreshSec, autoRefreshPaused])
+
+  // WU-06: Multi-cell 9-metric selection statistics (hidden for single cell; shown when > 1 cell selected).
+  const selectionMetrics = useMemo(() => {
+    const vals: unknown[] = []
+    let rowCountSel = 0
+    if (gridSel.rows.size > 0) {
+      const sortedRows = [...gridSel.rows].sort((a, b) => a - b)
+      rowCountSel = sortedRows.length
+      for (const r of sortedRows) {
+        const entry = pageRows[r]
+        if (!entry) continue
+        for (const col of visibleColumns) {
+          const ci = colIndexOf(col.name)
+          const k = cellKey(entry.origIdx, col.name)
+          vals.push(edits[k] !== undefined ? edits[k] : entry.row[ci])
+        }
+      }
+    } else if (gridSel.anchor && gridSel.focus) {
+      const { r0, r1, c0, c1 } = normalizeRange(gridSel.anchor, gridSel.focus)
+      rowCountSel = r1 - r0 + 1
+      for (let r = r0; r <= r1; r++) {
+        const entry = pageRows[r]
+        if (!entry) continue
+        for (let c = c0; c <= c1; c++) {
+          const col = columns[c]
+          if (!col || effectiveHiddenCols.has(col.name)) continue
+          const k = cellKey(entry.origIdx, col.name)
+          vals.push(edits[k] !== undefined ? edits[k] : entry.row[c])
+        }
+      }
+    }
+    if (vals.length <= 1) return null
+    return computeSelectionMetrics(vals, rowCountSel)
+  }, [gridSel, pageRows, visibleColumns, columns, colIndexOf, edits, effectiveHiddenCols])
+
+  useEffect(() => {
+    if (!selectionMetrics && metricsPopoverOpen) setMetricsPopoverOpen(false)
+  }, [selectionMetrics, metricsPopoverOpen])
+
+  const metricLabelKey: Record<SelectionMetricKey, string> = {
+    sum: 'gridPro.metricsSum',
+    average: 'gridPro.metricsAverage',
+    median: 'gridPro.metricsMedian',
+    min: 'gridPro.metricsMin',
+    max: 'gridPro.metricsMax',
+    count: 'gridPro.metricsCount',
+    distinct: 'gridPro.metricsDistinct',
+    cells: 'gridPro.metricsCells',
+    rows: 'gridPro.metricsRows',
+  }
   // Kept for the in-toolbar "unsaved edits" chip wording (cell-level count).
   useReportDatabaseWork('grid',pendingTotal>0||editing!==null,applying)
   const editCount = pendingTotal
@@ -1467,6 +1853,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     const startW = colWidths[name] ?? heuristicWidth(name, colObj?.type)
     function onMove(ev: MouseEvent) {
       const w = Math.max(60, startW + (ev.clientX - startX))
+      layoutDirtyRef.current = true
       setColWidths(prev => ({ ...prev, [name]: w }))
     }
     function onUp() {
@@ -1702,7 +2089,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           )}
         </div>
         <div className="row gap6">
-          <button className="btn btn-ghost sm" data-testid="db-record-toggle" aria-pressed={detailIdx!==null} disabled={!pageRows.length} onClick={()=>showRecord(detailIdx!==null?null:Math.max(0,pageRows.findIndex(entry=>entry.origIdx===sel.r)))}><Icon name="panel-right" size={14}/>{t('dbviews.workspace.record')}</button>
+          <button className="btn btn-ghost sm" data-testid="db-record-toggle" aria-pressed={drawerOpen && drawerTab === 'record'} disabled={!pageRows.length} onClick={() => { if (drawerOpen && drawerTab === 'record') closeDrawer(); else showRecord(Math.max(0, pageRows.findIndex(entry => entry.origIdx === sel.r))) }}><Icon name="panel-right" size={14}/>{t('dbviews.workspace.record')}</button>
           {/* edit actions as compact icons w/ hover tooltips (新增行/删除行/撤销/保存) */}
           {(canEdit || canInsert) && (
             <>
@@ -1736,16 +2123,51 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                     </button>
                   )
                 })}
+                {sortCol && (
+                  <>
+                    <div style={{ height: 1, background: 'var(--border-hairline)', margin: '4px 0' }} />
+                    <button className="row" onClick={() => { clearSort(); setSortMenuOpen(false) }}
+                      style={{ width: '100%', justifyContent: 'flex-start', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: 'transparent', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 12.5, textAlign: 'left' }}>
+                      <Icon name="x" size={13} />
+                      <span>{t('gridPro.clearSort')}</span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
-          {/* 列显隐：眼睛图标下拉,逐列勾选 + 隐藏空列 + 显示全部列 */}
+          {/* 列显隐与布局：眼睛图标下拉（冻结首列 / 隐藏相同列 / 隐藏空列 / 列查找 / 重置布局 / 逐列勾选） */}
           <div ref={colMenuRef} style={{ position: 'relative' }}>
-            <button className="icon-btn bare" title={t('dbviews.columnVisibility')} data-active={colMenuOpen || hiddenCols.size > 0 ? '1' : undefined}
-              onClick={() => { setColMenuOpen(o => !o); setSortMenuOpen(false); setExportMenuOpen(false) }}><Icon name="eye" size={15} /></button>
+            <button className="icon-btn bare" title={t('dbviews.columnVisibility')} data-active={colMenuOpen || hiddenCols.size > 0 || hideSameCols || freezeFirst ? '1' : undefined}
+              onClick={() => { setColMenuOpen(o => !o); setSortMenuOpen(false); setExportMenuOpen(false); setAutoRefreshMenuOpen(false) }}><Icon name="eye" size={15} /></button>
             {colMenuOpen && (
-              <div className="pop-in" style={{ position: 'absolute', top: 'calc(100% + 6px)', right: 0, zIndex: 60, minWidth: 200, maxHeight: 360, overflow: 'auto', background: 'var(--surface-card)', border: '1px solid var(--border-hairline)', borderRadius: 10, boxShadow: 'var(--shadow-window)', padding: 4 }}>
-                {columns.map(col => {
+              <div className="pop-in" data-testid="dg-col-menu" style={{ position: 'absolute', top: 'calc(100% + 6px)', right: 0, zIndex: 60, minWidth: 220, maxHeight: 380, overflow: 'auto', background: 'var(--surface-card)', border: '1px solid var(--border-hairline)', borderRadius: 10, boxShadow: 'var(--shadow-window)', padding: 4 }}>
+                <button className="row" data-testid="dg-freeze-first-btn"
+                  onClick={() => { layoutDirtyRef.current = true; setFreezeFirst(f => !f) }}
+                  style={{ width: '100%', justifyContent: 'space-between', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: freezeFirst ? 'var(--accent-soft)' : 'transparent', color: freezeFirst ? 'var(--accent-primary)' : 'var(--text-secondary)', cursor: 'pointer', fontSize: 12.5, textAlign: 'left' }}>
+                  <span className="row gap8"><Icon name="pin" size={13} style={{ flex: 'none' }} />{freezeFirst ? t('gridPro.unfreezeFirstCol') : t('gridPro.freezeFirstCol')}</span>
+                  {freezeFirst && <Icon name="check" size={12} />}
+                </button>
+                <button className="row" data-testid="dg-hide-same-cols-btn" disabled={sameColNames.length === 0 && !hideSameCols}
+                  onClick={() => setHideSameCols(v => !v)}
+                  style={{ width: '100%', justifyContent: 'space-between', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: hideSameCols ? 'var(--accent-soft)' : 'transparent', color: sameColNames.length === 0 && !hideSameCols ? 'var(--text-faint)' : hideSameCols ? 'var(--accent-primary)' : 'var(--text-secondary)', cursor: sameColNames.length === 0 && !hideSameCols ? 'default' : 'pointer', fontSize: 12.5, textAlign: 'left' }}>
+                  <span className="row gap8"><Icon name="eye-off" size={13} style={{ flex: 'none' }} />{hideSameCols ? t('gridPro.showSameCols') : t('gridPro.hideSameCols')}</span>
+                  {hideSameCols && <Icon name="check" size={12} />}
+                </button>
+                <button className="row" disabled={nullColNames.length === 0}
+                  onClick={() => { hideNullColumns() }}
+                  style={{ width: '100%', justifyContent: 'flex-start', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: 'transparent', color: nullColNames.length === 0 ? 'var(--text-faint)' : 'var(--text-secondary)', cursor: nullColNames.length === 0 ? 'default' : 'pointer', fontSize: 12.5, textAlign: 'left' }}>
+                  <Icon name="eye-off" size={13} style={{ flex: 'none' }} />
+                  {nullColNames.length === 0 ? t('dbviews.noNullColumns') : t('dbviews.hideNullColumns')}
+                </button>
+                <button className="row" data-testid="dg-open-col-finder-btn"
+                  onClick={openColumnFinderDrawer}
+                  style={{ width: '100%', justifyContent: 'flex-start', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: 'transparent', color: 'var(--text-secondary)', cursor: 'pointer', fontSize: 12.5, textAlign: 'left' }}>
+                  <Icon name="search" size={13} style={{ flex: 'none' }} />
+                  {t('gridPro.openColumnFinder')}
+                </button>
+                <div style={{ height: 1, background: 'var(--border-hairline)', margin: '4px 0' }} />
+                {orderedColumns.map(col => {
                   const isVisible = !hiddenCols.has(col.name)
                   return (
                     <button key={col.name} role="menuitemcheckbox" aria-checked={isVisible} className="row"
@@ -1756,26 +2178,66 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                     </button>
                   )
                 })}
-                <div style={{ height: 1, background: 'var(--border-hairline)', margin: '4px 0' }} />
-                <button className="row" disabled={nullColNames.length === 0}
-                  onClick={() => { hideNullColumns() }}
-                  style={{ width: '100%', justifyContent: 'flex-start', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: 'transparent', color: nullColNames.length === 0 ? 'var(--text-faint)' : 'var(--text-secondary)', cursor: nullColNames.length === 0 ? 'default' : 'pointer', fontSize: 12.5, textAlign: 'left' }}>
-                  <Icon name="eye-off" size={13} style={{ flex: 'none' }} />
-                  {nullColNames.length === 0 ? t('dbviews.noNullColumns') : t('dbviews.hideNullColumns')}
-                </button>
-                {hiddenCols.size > 0 && (
-                  <button className="row" onClick={() => { resetColumns(); setColMenuOpen(false) }}
-                    style={{ width: '100%', justifyContent: 'flex-start', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: 'transparent', color: 'var(--accent-primary)', cursor: 'pointer', fontSize: 12.5, textAlign: 'left' }}>
-                    <Icon name="eye" size={13} style={{ flex: 'none' }} />
-                    {t('dbviews.showAllColumns')}
-                  </button>
+                {(hiddenCols.size > 0 || hideSameCols || columnOrder.length > 0 || Object.keys(columnFormatters).length > 0 || freezeFirst) && (
+                  <>
+                    <div style={{ height: 1, background: 'var(--border-hairline)', margin: '4px 0' }} />
+                    {hiddenCols.size > 0 && (
+                      <button className="row" onClick={() => { resetColumns(); setColMenuOpen(false) }}
+                        style={{ width: '100%', justifyContent: 'flex-start', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: 'transparent', color: 'var(--accent-primary)', cursor: 'pointer', fontSize: 12.5, textAlign: 'left' }}>
+                        <Icon name="eye" size={13} style={{ flex: 'none' }} />
+                        {t('dbviews.showAllColumns')}
+                      </button>
+                    )}
+                    <button className="row" data-testid="dg-reset-layout-btn" onClick={resetFullColumnLayout}
+                      style={{ width: '100%', justifyContent: 'flex-start', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: 'transparent', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 12.5, textAlign: 'left' }}>
+                      <Icon name="rotate-ccw" size={13} style={{ flex: 'none' }} />
+                      {t('gridPro.resetColumnLayout')}
+                    </button>
+                  </>
                 )}
               </div>
             )}
           </div>
-          <button className="icon-btn bare" title={t('dbviews.refresh')} disabled={refreshing || pendingTotal > 0 || !!editing || applying} onClick={refresh}>
-            <Icon name="refresh-cw" size={15} style={refreshing ? { animation: 'spin 0.8s linear infinite' } : undefined} />
-          </button>
+          {/* 自动刷新间隔拆分按钮 (关闭 / 5s / 15s / 30s；存在草稿/编辑态/请求中自动暂停) */}
+          <div ref={autoRefreshMenuRef} className="db-auto-refresh-group" style={{ position: 'relative' }}>
+            <button className="icon-btn bare" title={t('dbviews.refresh')} disabled={refreshing || pendingTotal > 0 || !!editing || applying} onClick={refresh}>
+              <Icon name="refresh-cw" size={15} style={refreshing ? { animation: 'spin 0.8s linear infinite' } : undefined} />
+            </button>
+            <button
+              type="button"
+              id="btn-autorefresh-menu"
+              data-testid="dg-autorefresh-btn"
+              className="icon-btn bare"
+              title={autoRefreshSec > 0 && autoRefreshPaused ? t('gridPro.autoRefreshPaused') : t('gridPro.autoRefreshTitle')}
+              data-active={autoRefreshSec > 0 ? '1' : undefined}
+              data-paused={autoRefreshSec > 0 && autoRefreshPaused ? 'true' : undefined}
+              onClick={() => { setAutoRefreshMenuOpen(o => !o); setSortMenuOpen(false); setColMenuOpen(false); setExportMenuOpen(false) }}
+            >
+              <Icon name="chevron-down" size={11} />
+            </button>
+            {autoRefreshMenuOpen && (
+              <div className="pop-in" data-testid="dg-autorefresh-menu" style={{ position: 'absolute', top: 'calc(100% + 6px)', right: 0, zIndex: 60, minWidth: 185, background: 'var(--surface-card)', border: '1px solid var(--border-hairline)', borderRadius: 10, boxShadow: 'var(--shadow-window)', padding: 4 }}>
+                {([0, 5, 15, 30] as const).map(sec => (
+                  <button
+                    key={sec}
+                    type="button"
+                    data-testid={`dg-autorefresh-opt-${sec}`}
+                    className="row"
+                    onClick={() => { setAutoRefreshSec(sec); setAutoRefreshMenuOpen(false) }}
+                    style={{ width: '100%', justifyContent: 'space-between', gap: 8, padding: '6px 10px', borderRadius: 7, border: 'none', background: autoRefreshSec === sec ? 'var(--accent-soft)' : 'transparent', color: autoRefreshSec === sec ? 'var(--accent-primary)' : 'var(--text-secondary)', cursor: 'pointer', fontSize: 12.5, textAlign: 'left' }}
+                  >
+                    <span>{sec === 0 ? t('gridPro.autoRefreshOff') : t('gridPro.autoRefreshEvery', { sec })}</span>
+                    {autoRefreshSec === sec && <Icon name="check" size={12} />}
+                  </button>
+                ))}
+                {autoRefreshSec > 0 && autoRefreshPaused && (
+                  <div style={{ padding: '4px 10px', fontSize: 11, color: 'var(--text-tertiary)', borderTop: '1px solid var(--border-hairline)', marginTop: 4 }}>
+                    {t('gridPro.autoRefreshPaused')}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <div style={{ width: 1, height: 18, background: 'var(--border-hairline)' }} />
           {livePreview && writable && connId && table && (
             <Btn size="sm" variant="secondary" icon="upload" disabled={pendingTotal > 0 || refreshing || applying} onClick={() => setImportOpen(true)}>{t('dbviews.import')}</Btn>
@@ -1819,7 +2281,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
             <span style={{fontSize:11,fontWeight:700,color:'var(--text-faint)',flex:'none'}}>ORDER BY</span>
             <SqlClauseInput mode="order" value={orderInput} onChange={setOrderInput} columns={colNames} engine={engine} onSubmit={submitServerFilter} submitDisabled={pendingTotal>0||refreshing||applying}/>
           </div>
-          <Btn size="sm" variant="secondary" icon="search" disabled={pendingTotal > 0 || refreshing || applying} onClick={submitServerFilter}>{t('dbviews.applyServerFilter')}</Btn>
+          <Btn size="sm" variant="secondary" icon="search" disabled={pendingTotal > 0 || refreshing || applying} onClick={() => void submitServerFilter()}>{t('dbviews.applyServerFilter')}</Btn>
         </div>
       )}
 
@@ -1885,7 +2347,15 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                 style={{ width: 'auto', padding: '3px 8px', gap: 5, fontSize: 12, color: 'var(--accent-primary)' }}>
                 <Icon name="plus" size={13} /> {t('dbviews.filterAddRule')}
               </button>
-              {filterRules.length > 0 && (
+              {livePreview && connId && supportsServerFilter(engine) && filterRules.length > 0 && (
+                <button className="icon-btn bare" data-testid="dg-sync-filter-where"
+                  disabled={pendingTotal > 0 || refreshing || applying}
+                  onClick={() => { const w = syncWhereDraft(filterRules); void submitServerFilter(w, orderInput) }}
+                  style={{ width: 'auto', padding: '3px 8px', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
+                  <Icon name="search" size={12} /> {t('gridPro.syncFilterToWhere')}
+                </button>
+              )}
+              {(filterRules.length > 0 || hasActiveDistinct) && (
                 <button className="icon-btn bare" onClick={clearFilterRules}
                   style={{ width: 'auto', padding: '3px 8px', gap: 5, fontSize: 12, color: 'var(--text-tertiary)' }}>
                   {t('dbviews.filterClearRules')}
@@ -1934,18 +2404,57 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           <div data-grid-header style={{ display: 'grid', gridTemplateColumns: gridTemplate, position: 'sticky', top: 0, zIndex: 4, background: 'var(--surface-subtle)', borderBottom: '1px solid var(--border-hairline-alt)' }}>
             <div data-testid="grid-header-rownum" style={{ ...thStyle, justifyContent: 'center', color: 'var(--text-faint)', position: 'sticky', left: 0, zIndex: 5, background: 'var(--surface-subtle)' }}>#</div>
             {hWindow.leftSpacerWidth > 0 && <div aria-hidden="true" />}
-            {renderedColumns.map((col, visibleIdx) => (
-              <div key={col.name} data-col-index={hWindow.startCol + visibleIdx} style={{ ...thStyle, position: 'relative' }} onClick={() => toggleSort(col.name)} className="gridhead">
-                <Icon name={col.icon ?? colIcon(col)} size={12} style={{ color: col.pk ? 'var(--signal-amber)' : 'var(--text-faint)' }} />
-                <span className="ell" style={{ color: 'var(--text-secondary)', fontWeight: 600 }}
-                  title={commentMode && col.comment ? col.comment : col.sourceName !== undefined ? t('dbviews.originalColumn', { name: col.sourceName || '""' }) : undefined}>{headLabel(col)}</span>
-                {col.pk && <span style={{ fontSize: 9, color: 'var(--signal-amber)', fontWeight: 700 }}>PK</span>}
-                {sortCol === col.name && <Icon name={sortDir === 'asc' ? 'chevron-up' : 'chevron-down'} size={12} style={{ color: 'var(--accent-primary)', marginLeft: 'auto' }} />}
-                {/* 列宽拖动手柄：列右缘，stopPropagation 避免触发排序 */}
-                <span title={t('dbviews.resizeColumnHint')} onMouseDown={e => startResize(e, col.name)} onClick={e => e.stopPropagation()}
-                  style={{ position: 'absolute', top: 0, right: 0, width: 5, height: '100%', cursor: 'col-resize', zIndex: 1 }} />
-              </div>
-            ))}
+            {renderedColumns.map((col, visibleIdx) => {
+              const isFrozen = freezeFirst && hWindow.startCol === 0 && visibleIdx === 0
+              const hasDistinct = (distinctFilters[col.name]?.length ?? 0) > 0
+              const ci = colIndexOf(col.name)
+              return (
+                <div
+                  key={col.name}
+                  data-col-index={hWindow.startCol + visibleIdx}
+                  data-frozen={isFrozen ? 'true' : undefined}
+                  style={{
+                    ...thStyle,
+                    position: isFrozen ? 'sticky' : 'relative',
+                    left: isFrozen ? 46 : undefined,
+                    zIndex: isFrozen ? 5 : undefined,
+                    background: isFrozen ? 'var(--surface-subtle)' : undefined,
+                    boxShadow: isFrozen ? '1px 0 0 var(--border-hairline-alt)' : undefined,
+                  }}
+                  onClick={() => toggleSort(col.name)}
+                  className="gridhead"
+                >
+                  <Icon name={col.icon ?? colIcon(col)} size={12} style={{ color: col.pk ? 'var(--signal-amber)' : 'var(--text-faint)', flex: 'none' }} />
+                  <span className="ell" style={{ color: 'var(--text-secondary)', fontWeight: 600 }}
+                    title={commentMode && col.comment ? col.comment : col.sourceName !== undefined ? t('dbviews.originalColumn', { name: col.sourceName || '""' }) : undefined}>{headLabel(col)}</span>
+                  {col.pk && <span style={{ fontSize: 9, color: 'var(--signal-amber)', fontWeight: 700, flex: 'none' }}>PK</span>}
+                  {fkColSet.has(col.name) && <span style={{ fontSize: 9, color: 'var(--text-tertiary)', fontWeight: 600, flex: 'none' }}>FK</span>}
+                  {sortCol === col.name && <Icon name={sortDir === 'asc' ? 'chevron-up' : 'chevron-down'} size={12} style={{ color: 'var(--accent-primary)', marginLeft: 'auto', flex: 'none' }} />}
+                  <button
+                    type="button"
+                    className="icon-btn bare db-col-distinct-btn"
+                    data-testid={`col-distinct-btn-${col.name}`}
+                    data-active={hasDistinct ? '1' : undefined}
+                    title={t('gridPro.distinctFilterTitle')}
+                    style={{ marginLeft: sortCol === col.name ? 0 : 'auto', color: hasDistinct ? 'var(--accent-primary)' : undefined }}
+                    onClick={e => {
+                      e.stopPropagation()
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      setDistinctPopover({
+                        column: col.name,
+                        columnIndex: ci,
+                        anchorRect: { left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right },
+                      })
+                    }}
+                  >
+                    <Icon name="filter" size={10} />
+                  </button>
+                  {/* 列宽拖动手柄：列右缘，stopPropagation 避免触发排序 */}
+                  <span title={t('dbviews.resizeColumnHint')} onMouseDown={e => startResize(e, col.name)} onClick={e => e.stopPropagation()}
+                    style={{ position: 'absolute', top: 0, right: 0, width: 5, height: '100%', cursor: 'col-resize', zIndex: 1 }} />
+                </div>
+              )
+            })}
             {hWindow.rightSpacerWidth > 0 && <div aria-hidden="true" />}
             {showActionCol && <div style={{ ...thStyle, justifyContent: 'center', borderRight: 'none' }} />}
           </div>
@@ -1987,18 +2496,60 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                   const inMultiSel = inRange || gridSel.rows.has(ri)
                   const isFindHit = findMatchSet.has(k)
                   const isEditing = editing && editing.r === origIdx && editing.c === ci
+                  const isFrozen = freezeFirst && hWindow.startCol === 0 && visibleIdx === 0
+                  const isFkCol = fkColSet.has(col.name)
+                  const isBinary = isBinaryCell(origIdx, ci)
+                  const isNullVal = val === null || val === undefined
+                  const isNullHighlighted = highlightNulls && isNullVal
+                  const isDupHighlighted = !isNullVal && !!duplicateValuesByCol?.get(ci)?.has(cellText(val))
+                  const colFmt = columnFormatters[col.name]
+                  const renderedText = isNullVal
+                    ? ''
+                    : colFmt && colFmt.kind !== 'raw'
+                      ? formatCellValue(val, colFmt, isBinary)
+                      : !connId && col.name === 'total_cents'
+                        ? Number(val).toLocaleString()
+                        : cellText(val)
+                  const frozenBg = ri % 2 ? 'var(--surface-subtle)' : 'var(--surface-card)'
+                  const cellBg = isEditing
+                    ? 'var(--surface-card)'
+                    : isFindHit
+                      ? 'color-mix(in srgb, var(--signal-amber) 20%, var(--surface-card))'
+                      : isEdited
+                        ? 'color-mix(in srgb, var(--signal-amber) 9%, var(--surface-card))'
+                        : isSel
+                          ? 'var(--accent-soft-alt)'
+                          : inMultiSel
+                            ? 'var(--accent-soft)'
+                            : isDupHighlighted
+                              ? 'color-mix(in srgb, var(--accent-primary) 12%, transparent)'
+                              : isNullHighlighted
+                                ? 'color-mix(in srgb, var(--signal-amber) 10%, transparent)'
+                                : isFrozen
+                                  ? frozenBg
+                                  : 'transparent'
+                  const cellShadow = [
+                    isSel && !isEditing ? 'inset 0 0 0 1.5px var(--accent-primary)' : '',
+                    isFrozen ? '1px 0 0 var(--border-hairline-alt)' : '',
+                  ].filter(Boolean).join(', ') || 'none'
                   return (
-                    <div key={col.name} data-col-index={hWindow.startCol + visibleIdx} data-cell-type={lv?.isBinary || isBinaryCell(origIdx, ci) ? 'binary' : undefined}
+                    <div key={col.name} data-col-index={hWindow.startCol + visibleIdx} data-cell-type={lv?.isBinary || isBinary ? 'binary' : undefined}
                       data-find-hit={isFindHit ? 'true' : undefined}
+                      data-frozen={isFrozen ? 'true' : undefined}
+                      data-dup-hit={isDupHighlighted ? 'true' : undefined}
+                      data-null-hit={isNullHighlighted ? 'true' : undefined}
                       className={isEdited && !isEditing ? 'db-grid-cell-edited' : undefined}
                       onClick={e => onCellSelect(ri, ci, origIdx, e)}
                       onContextMenu={e => onCellContext(ri, ci, origIdx, e)}
                       onDoubleClick={() => startEdit(origIdx, ci, origIdx, col.name, val)}
                       style={{
                         ...tdStyle,
+                        position: isFrozen ? 'sticky' : isEdited && !isEditing ? 'relative' : undefined,
+                        left: isFrozen ? 46 : undefined,
+                        zIndex: isFrozen ? 2 : undefined,
                         cursor: lv ? 'pointer' : isColumnEditable(ci) ? 'cell' : 'default',
-                        background: isEditing ? 'var(--surface-card)' : isFindHit ? 'color-mix(in srgb, var(--signal-amber) 20%, transparent)' : isEdited ? 'color-mix(in srgb, var(--signal-amber) 9%, transparent)' : isSel ? 'var(--accent-soft-alt)' : inMultiSel ? 'var(--accent-soft)' : 'transparent',
-                        boxShadow: isSel && !isEditing ? 'inset 0 0 0 1.5px var(--accent-primary)' : 'none',
+                        background: cellBg,
+                        boxShadow: cellShadow,
                         color: 'var(--text-primary)',
                       }}>
                       {isEditing ? (
@@ -2021,8 +2572,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                           />
                         ) : (
                           <input autoFocus step="any" type="text"
-                            aria-label={isBinaryCell(origIdx, ci) ? t('dbviews.binaryEditorLabel') : undefined}
-                            placeholder={isBinaryCell(origIdx, ci) ? '0x00ff' : undefined}
+                            aria-label={isBinary ? t('dbviews.binaryEditorLabel') : undefined}
+                            placeholder={isBinary ? '0x00ff' : undefined}
                             value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
                             onBlur={() => commitEdit(origIdx, col.name)}
                             onKeyDown={e => { if (e.key === 'Enter') commitEdit(origIdx, col.name); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
@@ -2038,7 +2589,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                           onClick={(e) => {
                             e.stopPropagation()
                             onCellSelect(ri, ci, origIdx, e)
-                            setCellViewer({
+                            openInspectInDrawer({
                               label: col.name,
                               value: val,
                               type: col.type,
@@ -2046,19 +2597,44 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                               binaryKnown: true,
                               connId,
                               largeValue: lv,
-                            })
+                            }, origIdx, ci)
                           }}
                         >
                           {lv.isBinary ? 'BYTEA' : 'TEXT'} · {formatByteSize(lv.byteLength)}
                         </button>
-                      ) : val === null ? (
+                      ) : isNullVal ? (
                         <span style={{ color: 'var(--text-faint)', fontStyle: 'italic' }}>NULL</span>
+                      ) : isFkCol ? (
+                        <span className="db-fk-cell">
+                          <span className="ell" title={colFmt && colFmt.kind !== 'raw' ? cellText(val) : undefined}>{renderedText}</span>
+                          <button
+                            type="button"
+                            className="db-fk-jump-btn"
+                            data-testid={`fk-jump-${origIdx}-${col.name}`}
+                            title={t('gridPro.fkJumpButton')}
+                            onClick={e => {
+                              e.stopPropagation()
+                              const rect = e.currentTarget.getBoundingClientRect()
+                              const rowVals = columns.map((c, idx) => {
+                                const rk = cellKey(origIdx, c.name)
+                                return edits[rk] !== undefined ? edits[rk] : row[idx]
+                              })
+                              const target = resolveFkTargetForColumn(col.name, val, tableFks, columns, rowVals, schema)
+                              setFkPopover({
+                                target,
+                                anchorRect: { left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right },
+                              })
+                            }}
+                          >
+                            <Icon name="arrow-up-right" size={11} />
+                          </button>
+                        </span>
                       ) : !connId && col.name === 'total_cents' ? (
-                        <span className="ell" style={{ color: 'var(--text-primary)', fontWeight: 500, marginLeft: 'auto' }}>{Number(val).toLocaleString()}</span>
+                        <span className="ell" style={{ color: 'var(--text-primary)', fontWeight: 500, marginLeft: 'auto' }}>{renderedText}</span>
                       ) : (
-                        <span className="ell" style={{ color: col.name === 'id' ? 'var(--text-secondary)' : 'var(--text-primary)' }}>{cellText(val)}</span>
+                        <span className="ell" title={colFmt && colFmt.kind !== 'raw' ? cellText(val) : undefined} style={{ color: col.name === 'id' ? 'var(--text-secondary)' : 'var(--text-primary)' }}>{renderedText}</span>
                       )}
-                      {!isEditing && !lv && isBinaryCell(origIdx, ci) && val != null && <span title={t('dbviews.binaryEditorLabel')} style={{ fontSize: 9, color: 'var(--accent-primary)', marginLeft: 'auto' }}>HEX</span>}
+                      {!isEditing && !lv && isBinary && !isNullVal && <span title={t('dbviews.binaryEditorLabel')} style={{ fontSize: 9, color: 'var(--accent-primary)', marginLeft: 'auto' }}>HEX</span>}
                       {isEdited && !isEditing && (
                         <button className="icon-btn bare cell-revert" style={{ width: 18, height: 18, marginLeft: 'auto', flex: 'none' }}
                           title={t('dbviews.revertCell')}
@@ -2136,26 +2712,126 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         </div>
       </div>
 
-      {detailEntry&&<DatabaseRecordInspector number={detailNumber} canPrev={detailIdx!==null&&detailIdx>0} canNext={detailIdx!==null&&detailIdx<pageRows.length-1}
-        onPrev={detailPrev} onNext={detailNext} onClose={()=>setDetailIdx(null)} onInspect={setCellViewer}
-        cells={columns.map((col,ci)=>{const k=cellKey(detailEntry.origIdx,col.name);const lv=edits[k]===undefined?largeValueMap.get(`${detailEntry.origIdx}:${ci}`):undefined;return {label:col.name,type:col.type,value:edits[k]!==undefined?edits[k]:detailEntry.row[ci],binary:lv?lv.isBinary:isBinaryCell(detailEntry.origIdx,ci),binaryKnown:binaryMetadataKnown||!!lv,connId,largeValue:lv}})}/>}
+      {drawerOpen && (
+        <DatabaseRecordInspector
+          number={detailNumber}
+          canPrev={effectiveDetailIdx > 0}
+          canNext={effectiveDetailIdx < pageRows.length - 1}
+          onPrev={detailPrev}
+          onNext={detailNext}
+          onClose={closeDrawer}
+          onInspect={cell => openInspectInDrawer(cell, detailEntry?.origIdx)}
+          drawerTab={drawerTab}
+          onDrawerTabChange={nextTab => {
+            setDrawerTab(nextTab)
+            if (nextTab === 'record' && detailIdx === null && pageRows.length > 0) {
+              setDetailIdx(Math.max(0, pageRows.findIndex(e => e.origIdx === sel.r)))
+            } else if (nextTab === 'inspect' && !cellViewer && selCell) {
+              openInspectInDrawer({
+                label: selCell.label,
+                value: selCell.raw,
+                type: selCell.type,
+                binary: selCell.binary,
+                binaryKnown: binaryMetadataKnown || !!selCell.largeValue,
+                connId,
+                largeValue: selCell.largeValue,
+              }, sel.r, sel.c)
+            }
+          }}
+          cells={
+            detailEntry
+              ? columns.map((col, ci) => {
+                  const k = cellKey(detailEntry.origIdx, col.name)
+                  const lv = edits[k] === undefined ? largeValueMap.get(`${detailEntry.origIdx}:${ci}`) : undefined
+                  return {
+                    label: col.name,
+                    type: col.type,
+                    value: edits[k] !== undefined ? edits[k] : detailEntry.row[ci],
+                    binary: lv ? lv.isBinary : isBinaryCell(detailEntry.origIdx, ci),
+                    binaryKnown: binaryMetadataKnown || !!lv,
+                    connId,
+                    largeValue: lv,
+                  }
+                })
+              : []
+          }
+          columnFinderNode={
+            <DataGridColumnFinder
+              columns={orderedColumns}
+              hiddenCols={hiddenCols}
+              formatters={columnFormatters}
+              onToggleVisibility={toggleColumn}
+              onLocateColumn={locateColumnInGrid}
+              onMoveColumn={moveColumnOrder}
+              onFormatterChange={setColumnFormatter}
+              onResetLayout={resetFullColumnLayout}
+            />
+          }
+          inspectNode={
+            cellViewer ? (
+              <DatabaseValueInspector embedded cell={cellViewer} onClose={closeDrawer} />
+            ) : selCell ? (
+              <DatabaseValueInspector
+                embedded
+                cell={{
+                  label: selCell.label,
+                  value: selCell.raw,
+                  type: selCell.type,
+                  binary: selCell.binary,
+                  binaryKnown: binaryMetadataKnown || !!selCell.largeValue,
+                  connId,
+                  largeValue: selCell.largeValue,
+                  compareOptions: !selCell.binary ? buildJsonCompareOptions(sel.r, selCell.label, sel.c) : [],
+                }}
+                onClose={closeDrawer}
+              />
+            ) : null
+          }
+        />
+      )}
       </div>
       {/* status bar / pagination */}
       <div className="row db-grid-status" style={{ justifyContent: 'space-between', padding: '7px 12px', borderTop: '1px solid var(--border-hairline)', fontSize: 11.5, color: 'var(--text-tertiary)' }}>
         <div className="row gap10">
           <span>R{sel.r + 1} · C{sel.c + 1}</span>
           <span className="metadot" />
-          <span className="row gap6" style={{ minWidth: 0, maxWidth: 520 }}>
+          <span className="row gap6" style={{ minWidth: 0, maxWidth: 420 }}>
             <span style={{ flex: 'none' }}>{t('dbviews.cell')}:</span>
             <span className="mono ell" style={{ color: 'var(--text-secondary)', minWidth: 0 }}>{selCell ? (clip(selCell.full, 120) || '—') : '—'}</span>
             {selCell && (
-              <button className="icon-btn bare" title={t('dbviews.viewFull')} style={{ width: 18, height: 18, flex: 'none' }}
-                onClick={() => setCellViewer({label:selCell.label,value:selCell.raw,type:selCell.type,binary:selCell.binary,binaryKnown:binaryMetadataKnown||!!selCell.largeValue,connId,largeValue:selCell.largeValue})}>
+              <button className="icon-btn bare" data-testid="dg-status-inspect-btn" title={t('dbviews.viewFull')} style={{ width: 18, height: 18, flex: 'none' }}
+                onClick={() => openInspectInDrawer({ label: selCell.label, value: selCell.raw, type: selCell.type, binary: selCell.binary, binaryKnown: binaryMetadataKnown || !!selCell.largeValue, connId, largeValue: selCell.largeValue }, sel.r, sel.c)}>
                 <Icon name="external-link" size={12} />
               </button>
             )}
           </span>
           {showTruncated && <span className="chip" style={{ background: 'color-mix(in srgb, var(--signal-amber) 14%, transparent)', color: 'var(--signal-amber)', fontWeight: 600 }}>{t('dbviews.truncated')}</span>}
+          {selectionMetrics && (() => {
+            const activeKey = resolveDisplayMetricKey(selectionMetrics, preferredMetric)
+            const activeVal = formatMetricValue(selectionMetrics, activeKey)
+            return (
+              <button
+                type="button"
+                id="dg-metrics-pill"
+                data-testid="dg-metrics-pill"
+                className="db-metrics-pill mono"
+                onClick={e => {
+                  e.stopPropagation()
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  setMetricsAnchor({ left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right })
+                  setMetricsPopoverOpen(o => !o)
+                }}
+              >
+                <span>{t(metricLabelKey[activeKey])}: {activeVal}</span>
+                <Icon name="chevron-down" size={11} />
+              </button>
+            )
+          })()}
+          {autoRefreshSec > 0 && (
+            <span className="chip mono" data-testid="dg-autorefresh-badge" style={{ background: 'var(--surface-sunken)', color: autoRefreshPaused ? 'var(--text-tertiary)' : 'var(--accent-primary)' }}>
+              {autoRefreshPaused ? t('gridPro.autoRefreshPaused') : t('gridPro.autoRefreshActive', { sec: autoRefreshSec })}
+            </span>
+          )}
           {applyMsg && <span style={{ color: 'var(--signal-green)' }}>{applyMsg}</span>}
           {copied && <span style={{ color: 'var(--signal-green)' }}>{t('dbviews.cellCopied')}</span>}
           {loadError && <span className="row gap6" style={{ color: 'var(--danger-fg)' }}><Icon name="alert-triangle" size={12} /> {t('dbviews.loadError', { message: loadError })}</span>}
@@ -2244,19 +2920,130 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         </div>
       )}
 
-      {cellViewer&&<DatabaseValueInspector cell={cellViewer} onClose={()=>setCellViewer(null)}/> }
+      {/* 9-metric selection statistics popover (WU-06) */}
+      {metricsPopoverOpen && selectionMetrics && metricsAnchor && (() => {
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+        const popW = 248
+        const popH = 304
+        const left = Math.max(8, Math.min(metricsAnchor.left, vw - popW - 12))
+        const top = Math.max(8, metricsAnchor.top - popH - 6)
+        return (
+          <div style={{ position: 'fixed', inset: 0, zIndex: 82 }} onMouseDown={() => setMetricsPopoverOpen(false)}>
+            <div
+              id="pop-metrics"
+              data-testid="pop-metrics"
+              role="dialog"
+              aria-label={t('gridPro.metricsPopoverLabel')}
+              className="pop-in col"
+              onMouseDown={e => e.stopPropagation()}
+              style={{
+                position: 'fixed',
+                left,
+                top,
+                width: popW,
+                background: 'var(--surface-card)',
+                border: '1px solid var(--border-hairline-alt)',
+                borderRadius: 10,
+                boxShadow: 'var(--shadow-window)',
+                padding: 4,
+                gap: 1,
+                zIndex: 83,
+              }}
+            >
+              {SELECTION_METRIC_KEYS.map(key => {
+                const val = formatMetricValue(selectionMetrics, key)
+                const isPref = preferredMetric === key
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    data-testid={`dg-metric-row-${key}`}
+                    className="row"
+                    title={t('gridPro.metricsClickToCopy')}
+                    onClick={() => {
+                      setPreferredMetric(key)
+                      savePreferredMetric(key)
+                      if (val !== '—') void copyValue(val)
+                      setMetricsPopoverOpen(false)
+                    }}
+                    style={{
+                      width: '100%',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '6px 10px',
+                      borderRadius: 6,
+                      border: 'none',
+                      background: isPref ? 'var(--accent-soft)' : 'transparent',
+                      color: isPref ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                      cursor: 'pointer',
+                      fontSize: 12,
+                      textAlign: 'left',
+                    }}
+                  >
+                    <span>{t(metricLabelKey[key])}</span>
+                    <span className="mono" style={{ color: 'var(--text-primary)', fontWeight: 550 }}>{val}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )
+      })()}
 
-      {/* 右键上下文菜单：复制 / 删除选中行 / 批量编辑。点击空白处或选项后关闭。 */}
-      {ctxMenu && (
+      {/* Column distinct-values filter popover (WU-06) */}
+      {distinctPopover && (
+        <DataGridDistinctPopover
+          column={distinctPopover.column}
+          columnIndex={distinctPopover.columnIndex}
+          anchorRect={distinctPopover.anchorRect}
+          connId={connId}
+          schema={schema}
+          table={table}
+          serverEnabled={!!(connId && livePreview && supportsServerFilter(engine))}
+          whereClause={(() => {
+            const others = { ...distinctFilters }
+            delete others[distinctPopover.column]
+            const built = buildWhereFromRules(filterRules, engine, others)
+            return (built || (Object.keys(distinctFilters).length === 0 ? serverWhere.trim() : '')) || undefined
+          })()}
+          localRows={baseRows}
+          selectedValues={distinctFilters[distinctPopover.column] ?? []}
+          onApply={vals => applyDistinctFilter(distinctPopover.column, vals)}
+          onClose={() => setDistinctPopover(null)}
+        />
+      )}
+
+      {/* Foreign-key inline row preview popover #pop-fk (WU-06) */}
+      {fkPopover && (
+        <ForeignKeyPreviewPopover
+          connId={connId}
+          engine={engine}
+          target={fkPopover.target}
+          anchorRect={fkPopover.anchorRect}
+          onOpenTable={onNavigateToTable}
+          onClose={() => setFkPopover(null)}
+        />
+      )}
+
+      {/* 右键上下文菜单：复制 / 筛选 / 高亮 / 删除选中行 / 批量编辑。点击空白处或选项后关闭。 */}
+      {ctxMenu && (() => {
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+        const menuLeft = Math.max(8, Math.min(ctxMenu.x, vw - 220))
+        const menuTop = Math.max(8, Math.min(ctxMenu.y, vh - 380))
+        return (
         <div onClick={() => setCtxMenu(null)} onContextMenu={e => { e.preventDefault(); setCtxMenu(null) }}
           style={{ position: 'fixed', inset: 0, zIndex: 80 }}>
           <div role="menu" onClick={e => e.stopPropagation()} className="pop-in"
-            style={{ position: 'fixed', top: ctxMenu.y, left: ctxMenu.x, minWidth: 180, background: 'var(--surface-card)', border: '1px solid var(--border-hairline)', borderRadius: 10, boxShadow: 'var(--shadow-window)', padding: 4 }}>
+            style={{ position: 'fixed', top: menuTop, left: menuLeft, minWidth: 196, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto', background: 'var(--surface-card)', border: '1px solid var(--border-hairline)', borderRadius: 10, boxShadow: 'var(--shadow-window)', padding: 4 }}>
             {([
               { key: 'copy', icon: 'copy', label: t('dbviews.ctxCopy'), onClick: ctxCopy, show: true, danger: false },
               { key: 'copy-insert', icon: 'file-code', label: t('dbviews.ctxCopyInsert', { count: selectedOrigIdxs().length }), onClick: () => ctxCopySql('insert'), show: !!table && !resultLabel && selectedOrigIdxs().length > 0, danger: false },
               { key: 'copy-update', icon: 'file-code', label: t('dbviews.ctxCopyUpdate', { count: selectedOrigIdxs().length }), onClick: () => ctxCopySql('update'), show: canEdit && !resultLabel && selectedOrigIdxs().every(index => rowPk(index, baseRows[index] ?? []).length > 0) && selectedOrigIdxs().length > 0, danger: false },
               { key: 'copy-extractor', icon: 'sliders', label: t('gridEdit.ctxCopyExtractor'), onClick: () => { setCtxMenu(null); setExtractorOpen(true) }, show: pageRows.length > 0, danger: false },
+              { key: 'filter-by-value', icon: 'filter', label: t('gridPro.ctxFilterByValue'), onClick: ctxFilterByValue, show: sel.r >= 0 && !!columns[ctxMenu.col], danger: false },
+              { key: 'highlight-duplicates', icon: 'layers', label: `${highlightDuplicates ? '✓ ' : ''}${t('gridPro.ctxHighlightDuplicates')}`, onClick: () => { setHighlightDuplicates(v => !v); setCtxMenu(null) }, show: pageRows.length > 0, danger: false },
+              { key: 'highlight-nulls', icon: 'eye', label: `${highlightNulls ? '✓ ' : ''}${t('gridPro.ctxHighlightNulls')}`, onClick: () => { setHighlightNulls(v => !v); setCtxMenu(null) }, show: pageRows.length > 0, danger: false },
               { key: 'find-replace', icon: 'search', label: t('gridEdit.ctxFindReplace'), onClick: () => { setCtxMenu(null); setFindOpen(true) }, show: true, danger: false },
               { key: 'paste-new-rows', icon: 'plus', label: t('gridEdit.ctxPasteNewRows'), onClick: () => { void pasteFromClipboardMenu() }, show: canInsert, danger: false },
               { key: 'revert-cell', icon: 'rotate-ccw', label: t('gridEdit.ctxRevertCell'), onClick: () => { const col = columns[ctxMenu.col]; if (col && sel.r >= 0) revertCell(sel.r, col.name); setCtxMenu(null) }, show: sel.r >= 0 && !!columns[ctxMenu.col] && edits[cellKey(sel.r, columns[ctxMenu.col].name)] !== undefined, danger: false },
@@ -2274,7 +3061,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
             ))}
           </div>
         </div>
-      )}
+        )
+      })()}
 
       {/* 批量编辑对话框：把同一个值写入选中的所有单元格（作为 pending edits）。 */}
       {bulkOpen && (

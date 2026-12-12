@@ -7,6 +7,8 @@ import { isTauri } from '../../services/transport'
 import type { LargeValueRef } from '../../services/types'
 import { base64ToBytes, formatByteSize, formatHexDump } from './binaryValue'
 import { rawValueText, formatJsonValue } from './valueInspector'
+import { DataGridHexViewer } from './DataGridHexViewer'
+import { DataGridJsonDiff, tryParseStructuredJson, type JsonCompareOption } from './DataGridJsonDiff'
 
 const LARGE_VALUE_CHUNK_SIZE = 64 * 1024
 
@@ -18,6 +20,7 @@ export interface InspectedDatabaseValue {
   binaryKnown: boolean
   connId?: string
   largeValue?: LargeValueRef
+  compareOptions?: JsonCompareOption[]
 }
 
 function mergeByteChunks(chunks: Uint8Array[]): Uint8Array {
@@ -49,10 +52,20 @@ function defaultDownloadFilename(label: string, mimeHint: string): string {
   return `${safeBase}.${extMap[mime] ?? 'bin'}`
 }
 
-export function DatabaseValueInspector({ cell, onClose }: { cell: InspectedDatabaseValue; onClose: () => void }) {
+type InspectViewMode = 'raw' | 'formatted' | 'hex' | 'json-diff'
+
+export function DatabaseValueInspector({
+  cell,
+  onClose,
+  embedded = false,
+}: {
+  cell: InspectedDatabaseValue
+  onClose: () => void
+  embedded?: boolean
+}) {
   const { t } = useTranslation()
   const root = useRef<HTMLElement>(null)
-  const [pretty, setPretty] = useState(false)
+  const [viewMode, setViewMode] = useState<InspectViewMode>('raw')
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState(false)
 
@@ -70,15 +83,16 @@ export function DatabaseValueInspector({ cell, onClose }: { cell: InspectedDatab
   const lvConnId = cell.connId
 
   useEffect(() => {
+    if (embedded) return
     const before = document.activeElement as HTMLElement | null
     root.current?.querySelector<HTMLButtonElement>('button')?.focus()
     return () => {
       if (before?.isConnected) before.focus()
     }
-  }, [])
+  }, [embedded])
 
   useEffect(() => {
-    setPretty(false)
+    setViewMode('raw')
     setCopied(false)
     setError(false)
     setChunks([])
@@ -163,19 +177,21 @@ export function DatabaseValueInspector({ cell, onClose }: { cell: InspectedDatab
     }
   }
 
+  const mergedBytes = useMemo(() => (chunks.length > 0 ? mergeByteChunks(chunks) : null), [chunks])
+
   const streamedRaw = useMemo(() => {
     if (!lv) return null
-    if (chunks.length === 0) return rawValueText(cell.value)
-    const merged = mergeByteChunks(chunks)
+    if (!mergedBytes) return rawValueText(cell.value)
     if (lv.isBinary) {
-      return formatHexDump(merged, 0)
+      return formatHexDump(mergedBytes, 0)
     }
-    return new TextDecoder('utf-8', { fatal: false }).decode(merged)
-  }, [lv, chunks, cell.value])
+    return new TextDecoder('utf-8', { fatal: false }).decode(mergedBytes)
+  }, [lv, mergedBytes, cell.value])
 
   const raw = useMemo(() => (streamedRaw !== null ? streamedRaw : rawValueText(cell.value)), [streamedRaw, cell.value])
   const isBinary = lv ? lv.isBinary : cell.binary
   const formatted = useMemo(() => (!isBinary && cell.value != null ? formatJsonValue(raw) : null), [raw, isBinary, cell.value])
+  const hasJsonObject = useMemo(() => !isBinary && tryParseStructuredJson(raw) !== undefined, [raw, isBinary])
 
   const length = lv
     ? lv.byteLength
@@ -185,42 +201,18 @@ export function DatabaseValueInspector({ cell, onClose }: { cell: InspectedDatab
         ? (raw.length - 2) / 2
         : raw.length
 
-  return (
-    <aside
-      ref={root}
-      role="complementary"
-      aria-label={t('dbviews.cellContent')}
-      className="col"
-      onKeyDown={(event) => {
-        event.stopPropagation()
-        if (event.key === 'Escape') {
-          event.preventDefault()
-          event.stopPropagation()
-          onClose()
-        }
-      }}
-      style={{
-        position: 'absolute',
-        right: 0,
-        top: 0,
-        bottom: 0,
-        zIndex: 65,
-        width: 420,
-        maxWidth: '95%',
-        background: 'var(--surface-card)',
-        borderLeft: '1px solid var(--border-hairline-alt)',
-        boxShadow: 'var(--shadow-dropdown)',
-        minHeight: 0,
-      }}
-    >
-      <div className="row gap8" style={{ padding: '12px 14px', borderBottom: '1px solid var(--border-hairline)' }}>
-        <Icon name="panel-right" size={16} />
-        <strong className="ell" style={{ fontSize: 13 }}>{t('dbviews.cellContent')}</strong>
-        <button className="icon-btn bare" aria-label={t('shell.close')} onClick={onClose} style={{ marginLeft: 'auto' }}>
-          <Icon name="x" size={15} />
-        </button>
-      </div>
-      <div className="col" style={{ padding: '12px 14px', gap: 6, fontSize: 12 }}>
+  const body = (
+    <>
+      {!embedded && (
+        <div className="row gap8" style={{ padding: '12px 14px', borderBottom: '1px solid var(--border-hairline)' }}>
+          <Icon name="panel-right" size={16} />
+          <strong className="ell" style={{ fontSize: 13 }}>{t('dbviews.cellContent')}</strong>
+          <button className="icon-btn bare" aria-label={t('shell.close')} onClick={onClose} style={{ marginLeft: 'auto' }}>
+            <Icon name="x" size={15} />
+          </button>
+        </div>
+      )}
+      <div className="col" style={{ padding: '10px 12px', gap: 5, fontSize: 12 }}>
         <strong className="mono" style={{ overflowWrap: 'anywhere' }}>{cell.label}</strong>
         <span>{t('dbviews.valueType')}: <span className="mono">{cell.type || '—'}</span></span>
         <div className="row gap6" style={{ flexWrap: 'wrap' }}>
@@ -251,19 +243,28 @@ export function DatabaseValueInspector({ cell, onClose }: { cell: InspectedDatab
           </span>
         )}
       </div>
-      <div className="row gap6" style={{ padding: '0 14px 10px', flexWrap: 'wrap' }}>
-        <button className="btn btn-secondary sm" aria-pressed={!pretty} onClick={() => setPretty(false)}>
+      <div className="row gap6" style={{ padding: '0 12px 10px', flexWrap: 'wrap' }}>
+        <button type="button" className="btn btn-secondary sm" aria-pressed={viewMode === 'raw'} onClick={() => setViewMode('raw')}>
           {t('dbviews.valueRaw')}
         </button>
         {formatted !== null && (
-          <button className="btn btn-secondary sm" aria-pressed={pretty} onClick={() => setPretty(true)}>
+          <button type="button" className="btn btn-secondary sm" aria-pressed={viewMode === 'formatted'} onClick={() => setViewMode('formatted')}>
             {t('dbviews.valueFormatted')}
           </button>
         )}
+        <button type="button" className="btn btn-secondary sm" data-testid="value-mode-hex" aria-pressed={viewMode === 'hex'} onClick={() => setViewMode('hex')}>
+          Hex
+        </button>
+        {hasJsonObject && (
+          <button type="button" className="btn btn-secondary sm" data-testid="value-mode-json-diff" aria-pressed={viewMode === 'json-diff'} onClick={() => setViewMode('json-diff')}>
+            JSON Diff
+          </button>
+        )}
         <button
+          type="button"
           className="btn btn-ghost sm"
           onClick={() => {
-            void copyTextToClipboard(pretty ? formatted ?? raw : raw).then((ok) => {
+            void copyTextToClipboard(viewMode === 'formatted' ? formatted ?? raw : raw).then((ok) => {
               setCopied(ok)
               setError(!ok)
             })
@@ -274,6 +275,7 @@ export function DatabaseValueInspector({ cell, onClose }: { cell: InspectedDatab
         </button>
         {lv && lvConnId && hasMore && (
           <button
+            type="button"
             className="btn btn-secondary sm"
             data-testid="large-value-load-more"
             disabled={loadingChunk}
@@ -285,6 +287,7 @@ export function DatabaseValueInspector({ cell, onClose }: { cell: InspectedDatab
         )}
         {lv && lvConnId && (
           <button
+            type="button"
             className="btn btn-secondary sm"
             data-testid="large-value-download"
             disabled={downloading}
@@ -296,37 +299,95 @@ export function DatabaseValueInspector({ cell, onClose }: { cell: InspectedDatab
         )}
       </div>
       {error && (
-        <div role="alert" style={{ padding: '4px 14px', color: 'var(--danger-fg)', fontSize: 12 }}>
+        <div role="alert" style={{ padding: '4px 12px', color: 'var(--danger-fg)', fontSize: 12 }}>
           {t('dbviews.copyFailed')}
         </div>
       )}
       {chunkErr && (
-        <div role="alert" style={{ padding: '4px 14px', color: 'var(--danger-fg)', fontSize: 12 }}>
+        <div role="alert" style={{ padding: '4px 12px', color: 'var(--danger-fg)', fontSize: 12 }}>
           {chunkErr}
         </div>
       )}
       {downloadNote && (
-        <div style={{ padding: '4px 14px', color: 'var(--text-secondary)', fontSize: 11.5 }}>
+        <div style={{ padding: '4px 12px', color: 'var(--text-secondary)', fontSize: 11.5 }}>
           {downloadNote}
         </div>
       )}
-      <pre
-        className="mono grow scrollon"
-        data-testid="db-value-content"
-        style={{
-          margin: 0,
-          padding: 14,
-          fontSize: 12,
-          lineHeight: 1.6,
-          overflow: 'auto',
-          whiteSpace: isBinary && lv ? 'pre' : 'pre-wrap',
-          overflowWrap: isBinary && lv ? 'normal' : 'anywhere',
-          color: 'var(--text-primary)',
-          background: 'var(--surface-subtle)',
-        }}
-      >
-        {pretty ? formatted : raw}
-      </pre>
+      {viewMode === 'hex' ? (
+        <div className="grow scrollon" style={{ padding: '0 12px 12px', minHeight: 0, overflow: 'auto' }}>
+          <DataGridHexViewer
+            bytes={mergedBytes}
+            rawValue={cell.value}
+            isBinary={isBinary}
+            totalBytes={lv ? lv.byteLength : undefined}
+          />
+        </div>
+      ) : viewMode === 'json-diff' ? (
+        <div className="grow scrollon" style={{ padding: '0 12px 12px', minHeight: 0, overflow: 'auto' }}>
+          <DataGridJsonDiff
+            value={raw}
+            compareOptions={cell.compareOptions ?? []}
+          />
+        </div>
+      ) : (
+        <pre
+          className="mono grow scrollon"
+          data-testid="db-value-content"
+          style={{
+            margin: 0,
+            padding: 12,
+            fontSize: 12,
+            lineHeight: 1.6,
+            overflow: 'auto',
+            whiteSpace: isBinary && lv ? 'pre' : 'pre-wrap',
+            overflowWrap: isBinary && lv ? 'normal' : 'anywhere',
+            color: 'var(--text-primary)',
+            background: 'var(--surface-subtle)',
+          }}
+        >
+          {viewMode === 'formatted' ? formatted : raw}
+        </pre>
+      )}
+    </>
+  )
+
+  if (embedded) {
+    return (
+      <div className="col grow" data-testid="dg-inspect-embedded" style={{ minHeight: 0, overflow: 'hidden' }}>
+        {body}
+      </div>
+    )
+  }
+
+  return (
+    <aside
+      ref={root}
+      role="complementary"
+      aria-label={t('dbviews.cellContent')}
+      className="col"
+      onKeyDown={(event) => {
+        event.stopPropagation()
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          onClose()
+        }
+      }}
+      style={{
+        position: 'absolute',
+        right: 0,
+        top: 0,
+        bottom: 0,
+        zIndex: 65,
+        width: 420,
+        maxWidth: '95%',
+        background: 'var(--surface-card)',
+        borderLeft: '1px solid var(--border-hairline-alt)',
+        boxShadow: 'var(--shadow-dropdown)',
+        minHeight: 0,
+      }}
+    >
+      {body}
     </aside>
   )
 }

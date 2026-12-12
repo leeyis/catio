@@ -714,6 +714,35 @@ function createRpcHandler() {
         }
       case 'db_cancel_metadata':
         return null
+      case 'db_column_distinct_values': {
+        const col = String(args.column || 'status')
+        return {
+          column: col,
+          items: [
+            { value: 'paid', count: 42 },
+            { value: 'pending', count: 28 },
+            { value: 'shipped', count: 19 },
+            { value: 'refunded', count: 11 },
+            { value: null, count: 3 },
+          ],
+          truncated: false,
+          limit: Math.min(200, Math.max(1, Number(args.limit || 200))),
+        }
+      }
+      case 'db_fetch_fk_preview': {
+        const pairs = Array.isArray(args.keyPairs) ? args.keyPairs : []
+        const firstVal = pairs[0]?.[1] ?? 100
+        return {
+          columns: [
+            { name: 'id', type: 'bigint', pk: true },
+            { name: 'company', type: 'text' },
+            { name: 'tier', type: 'text' },
+            { name: 'region', type: 'text' },
+          ],
+          rows: [[firstVal, 'Acme Cloud Corp', 'enterprise', 'us-east-1']],
+          truncated: false,
+        }
+      }
       default:
         return null
     }
@@ -1669,6 +1698,160 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
         await page.locator('[data-testid="dg-extractor-modal"] button:has(svg[data-icon="x"])').first().click()
         await page.waitForSelector('[data-testid="dg-extractor-modal"]', { state: 'hidden', timeout: 5000 })
       }
+
+      // WU-06: 9-metric selection pill (#dg-metrics-pill / #pop-metrics), FK preview (#pop-fk),
+      // distinct values popover (#pop-distinct), auto-refresh split menu, and 3-tab drawer (#dg-drawer)
+      const assertInViewport = async (selector, label) => {
+        const err = await page.evaluate((sel) => {
+          const el = document.querySelector(sel)
+          if (!el) return `missing element ${sel}`
+          const r = el.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0) return `${sel} has zero dimensions`
+          if (r.left < -1 || r.top < -1 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1) {
+            return `${sel} overflows viewport (${Math.round(r.left)},${Math.round(r.top)}..${Math.round(r.right)},${Math.round(r.bottom)} vs ${window.innerWidth}x${window.innerHeight})`
+          }
+          return null
+        }, selector)
+        if (err) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-grid:${label}] ${err}`)
+        }
+      }
+
+      // ① Single cell hides #dg-metrics-pill; multi-cell range shows it with 9 metrics inside viewport
+      const amountCell0 = page.locator('[data-testid="grid-row"][data-row-index="0"] [data-col-index="3"]').first()
+      const amountCell3 = page.locator('[data-testid="grid-row"][data-row-index="3"] [data-col-index="3"]').first()
+      await amountCell0.click()
+      if ((await page.locator('#dg-metrics-pill').count()) !== 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu06-metrics] #dg-metrics-pill must be hidden for single-cell selection`)
+      }
+      await amountCell3.click({ modifiers: ['Shift'] })
+      await page.waitForSelector('#dg-metrics-pill', { state: 'visible', timeout: 5000 })
+      await page.locator('#dg-metrics-pill').click()
+      await page.waitForSelector('#pop-metrics', { state: 'visible', timeout: 5000 })
+      const metricRowCount = await page.locator('#pop-metrics [data-testid^="dg-metric-row-"]').count()
+      if (metricRowCount !== 9) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu06-metrics] expected 9 metrics in #pop-metrics, got ${metricRowCount}`)
+      }
+      await assertInViewport('#pop-metrics', 'wu06-pop-metrics')
+      const wu06MetricsInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...wu06MetricsInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu06-metrics-inv] ${f}`))
+      agg.selectArrowsMissing += wu06MetricsInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += wu06MetricsInv.metrics.fallbackIcons
+      agg.leftStripes += wu06MetricsInv.metrics.leftStripes
+      agg.wcagFailures += wu06MetricsInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu06-${mode}-${theme}-metrics.png`), animations: 'disabled' })
+      }
+      await page.locator('[data-testid="dg-metric-row-median"]').click()
+      await page.waitForSelector('#pop-metrics', { state: 'hidden', timeout: 5000 })
+
+      // ② FK cell text click only selects (does NOT open #pop-fk); trailing ↗ opens #pop-fk within viewport
+      const fkTextSpan = page.locator('[data-testid="grid-row"][data-row-index="0"] [data-col-index="1"] .db-fk-cell > span').first()
+      await fkTextSpan.click()
+      if ((await page.locator('[data-testid="pop-fk"]').count()) !== 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu06-fk] clicking FK cell text must NOT open #pop-fk`)
+      }
+      await page.locator('[data-testid="fk-jump-0-customer_id"]').click()
+      await page.waitForSelector('[data-testid="pop-fk"]', { state: 'visible', timeout: 5000 })
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="pop-fk"]')?.textContent || '').includes('Acme Cloud Corp'),
+        null,
+        { timeout: 5000 },
+      )
+      await assertInViewport('[data-testid="pop-fk"]', 'wu06-pop-fk')
+      const wu06FkInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...wu06FkInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu06-fk-inv] ${f}`))
+      agg.selectArrowsMissing += wu06FkInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += wu06FkInv.metrics.fallbackIcons
+      agg.leftStripes += wu06FkInv.metrics.leftStripes
+      agg.wcagFailures += wu06FkInv.metrics.wcagFailures
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu06-${mode}-${theme}-fk-preview.png`), animations: 'disabled' })
+      }
+      await page.locator('[data-testid="pop-fk"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="pop-fk"]', { state: 'hidden', timeout: 5000 })
+
+      // ③ Column distinct values popover within viewport + custom checkboxes + NULL bucket
+      await page.locator('[data-testid="col-distinct-btn-status"]').click({ force: true })
+      await page.waitForSelector('[data-testid="dg-distinct-popover"]', { state: 'visible', timeout: 5000 })
+      await page.waitForFunction(
+        () => {
+          const text = document.querySelector('[data-testid="dg-distinct-popover"]')?.textContent || ''
+          return text.includes('paid') && text.includes('NULL')
+        },
+        null,
+        { timeout: 5000 },
+      )
+      await assertInViewport('[data-testid="dg-distinct-popover"]', 'wu06-pop-distinct')
+      const wu06DistinctInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...wu06DistinctInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu06-distinct-inv] ${f}`))
+      agg.selectArrowsMissing += wu06DistinctInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += wu06DistinctInv.metrics.fallbackIcons
+      agg.leftStripes += wu06DistinctInv.metrics.leftStripes
+      agg.wcagFailures += wu06DistinctInv.metrics.wcagFailures
+      await page.locator('[data-testid="dg-distinct-popover"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="dg-distinct-popover"]', { state: 'hidden', timeout: 5000 })
+
+      // ④ Auto-refresh split dropdown stays inside viewport
+      await page.locator('#btn-autorefresh-menu').click()
+      await page.waitForSelector('[data-testid="dg-autorefresh-menu"]', { state: 'visible', timeout: 5000 })
+      await assertInViewport('[data-testid="dg-autorefresh-menu"]', 'wu06-autorefresh-menu')
+      await page.locator('#btn-autorefresh-menu').click()
+      await page.waitForSelector('[data-testid="dg-autorefresh-menu"]', { state: 'hidden', timeout: 5000 })
+
+      // ⑤ 3-tab right drawer (#dg-drawer): Record (with prev/next) | Columns (finder + formatter select) | Hex / JSON
+      await page.locator('[data-testid="db-record-toggle"]').click()
+      await page.waitForSelector('[data-testid="dg-drawer"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="dg-drawer-tab-cols"]').click()
+      await page.waitForSelector('[data-testid="dg-column-finder"]', { state: 'visible', timeout: 5000 })
+      const wu06ColsInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...wu06ColsInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu06-drawer-cols] ${f}`))
+      agg.selectArrowsMissing += wu06ColsInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += wu06ColsInv.metrics.fallbackIcons
+      agg.leftStripes += wu06ColsInv.metrics.leftStripes
+      agg.wcagFailures += wu06ColsInv.metrics.wcagFailures
+
+      await page.locator('[data-testid="dg-drawer-tab-inspect"]').click()
+      await page.waitForSelector('[data-testid="value-mode-hex"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="value-mode-hex"]').click()
+      await page.waitForSelector('[data-testid="dg-hex-rows"]', { state: 'visible', timeout: 5000 })
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu06-${mode}-${theme}-drawer.png`), animations: 'disabled' })
+      }
+      await page.locator('[data-testid="dg-drawer"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="dg-drawer"]', { state: 'hidden', timeout: 5000 })
     }
 
     if (screenshotsDir && viewport.width === 1440 && !runWave0Conn && !runWave0Ro && !runWave1Grid) {
@@ -2050,7 +2233,79 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       await page.waitForSelector('#modal-multidb', { state: 'hidden', timeout: 5000 })
     }
 
-    // Step 3c (wave1-workspace · WU-08): Verify Explorer Objects | SQL Library toggle,
+    // Step 3c (wave1-grid / WU-06): Verify ResultInsights X/Y multi-series monochrome stepped charts (zero rainbow colors)
+    if (runWave1Grid) {
+      if ((await page.locator('[data-testid="sql-result-tab-2"]').count()) === 0) {
+        const cmContent = page.locator('.db-sql-console .cm-content').first()
+        await cmContent.click()
+        await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A')
+        await page.keyboard.insertText('SELECT region, COUNT(*) AS order_count, SUM(amount) AS total_amount FROM public.orders GROUP BY region;')
+        await page.locator('[data-testid="sql-run"]').click()
+        await page.waitForSelector('[data-testid="sql-result-tab-2"]', { timeout: 5000 })
+      }
+      await page.locator('[data-testid="sql-result-tab-2"]').click()
+      await page.locator('.db-output-nav button:has(svg[data-icon="bar-chart-2"])').first().click()
+      await page.waitForSelector('.db-result-insights', { state: 'visible', timeout: 5000 })
+      // Switch to chart view (3rd tab inside .db-result-insights > nav)
+      await page.locator('.db-result-insights > nav button').nth(2).click()
+      await page.waitForSelector('[data-testid="insights-chart-type-bar"]', { state: 'visible', timeout: 5000 })
+
+      const checkMonochromeChart = async (chartType, testId) => {
+        await page.locator(`[data-testid="insights-chart-type-${chartType}"]`).click()
+        await page.waitForSelector(`[data-testid="${testId}"]`, { state: 'visible', timeout: 5000 })
+        const chartErrs = await page.evaluate((tid) => {
+          const errs = []
+          const root = document.querySelector(`[data-testid="${tid}"]`)
+          if (!root) return [`missing [data-testid="${tid}"]`]
+          if (root.getAttribute('data-chart-monochrome') !== 'true') {
+            errs.push(`${tid} missing data-chart-monochrome="true"`)
+          }
+          const hexRe = /#[0-9a-fA-F]{3,8}\b/
+          const nodes = [root, ...root.querySelectorAll('*')]
+          for (const node of nodes) {
+            for (const attr of ['fill', 'stroke']) {
+              const v = node.getAttribute(attr)
+              if (v && hexRe.test(v)) {
+                errs.push(`${tid} contains forbidden hardcoded hex ${attr}="${v}"`)
+              }
+            }
+            const inlineStyle = node.getAttribute('style') || ''
+            if (hexRe.test(inlineStyle)) {
+              errs.push(`${tid} contains forbidden hardcoded hex in inline style: ${inlineStyle}`)
+            }
+          }
+          return errs
+        }, testId)
+        allFailures.push(...chartErrs.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu06-insights-${chartType}] ${f}`))
+      }
+
+      await checkMonochromeChart('bar', 'insights-bar-chart')
+      await checkMonochromeChart('line', 'insights-line-chart')
+      await checkMonochromeChart('pie', 'insights-pie-chart')
+      await page.locator('[data-testid="insights-chart-type-bar"]').click()
+      await page.waitForSelector('[data-testid="insights-bar-chart"]', { state: 'visible', timeout: 5000 })
+
+      const wu06InsightsInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...wu06InsightsInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-grid:wu06-insights-inv] ${f}`))
+      agg.selectArrowsMissing += wu06InsightsInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += wu06InsightsInv.metrics.fallbackIcons
+      agg.leftStripes += wu06InsightsInv.metrics.leftStripes
+      agg.wcagFailures += wu06InsightsInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu06-${mode}-${theme}-insights.png`), animations: 'disabled' })
+      }
+    }
+
+    // Step 3d (wave1-workspace · WU-08): Verify Explorer Objects | SQL Library toggle,
     // Schema menu -> Dual-mode Full-DB Search modal, unified Ctrl+K / Ctrl+Shift+P Command
     // Palette (keyboard nav + ESC + New Connection first item), 6-tool Import modal + Encrypted
     // Backup section, and full-screen SettingsView auto-restore workspace toggle.

@@ -18,6 +18,8 @@ const downloadLargeValue = vi.fn()
 const releaseLargeValue = vi.fn()
 const analyzeQueryEditability = vi.fn()
 const executeConditionalUpdate = vi.fn()
+const columnDistinctValues = vi.fn()
+const fetchFkPreview = vi.fn()
 vi.mock('../../services/db', () => ({
   previewDml: (...a: unknown[]) => previewDml(...a),
   applyEdits: (...a: unknown[]) => applyEdits(...a),
@@ -31,6 +33,8 @@ vi.mock('../../services/db', () => ({
   releaseLargeValue: (...a: unknown[]) => releaseLargeValue(...a),
   analyzeQueryEditability: (...a: unknown[]) => analyzeQueryEditability(...a),
   executeConditionalUpdate: (...a: unknown[]) => executeConditionalUpdate(...a),
+  columnDistinctValues: (...a: unknown[]) => columnDistinctValues(...a),
+  fetchFkPreview: (...a: unknown[]) => fetchFkPreview(...a),
   dbErrMsg: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }))
 
@@ -42,6 +46,7 @@ const wrap = (ui: React.ReactNode) => render(<LanguageProvider>{ui}</LanguagePro
 describe('DataGrid generic rows', () => {
   beforeAll(async () => { await i18n.changeLanguage('en'); Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true }) })
   beforeEach(() => {
+    localStorage.clear()
     previewDml.mockReset()
     applyEdits.mockReset()
     queryPage.mockReset()
@@ -50,6 +55,8 @@ describe('DataGrid generic rows', () => {
     exportFile.mockReset()
     analyzeQueryEditability.mockReset()
     executeConditionalUpdate.mockReset()
+    columnDistinctValues.mockReset()
+    fetchFkPreview.mockReset()
   })
 
   it('renders columns and indexed row values', () => {
@@ -1163,6 +1170,246 @@ describe('DataGrid generic rows', () => {
 
       fireEvent.click(screen.getByText(/Execute batch update/i))
       await waitFor(() => expect(executeConditionalUpdate).toHaveBeenCalledWith('c1', expect.objectContaining({ dryRun: false, table: 'orders' })))
+    })
+  })
+
+  describe('WU-06 DataGrid pro features', () => {
+    it('hides metrics pill on single-cell selection, reveals 9 metrics on multi-cell selection, and copies + remembers default metric', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined)
+      Object.assign(navigator, { clipboard: { writeText } })
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'amount', type: 'numeric' },
+      ]
+      const rows: unknown[][] = [
+        [1, 10.5],
+        [2, 20.25],
+        [3, 30.25],
+      ]
+      wrap(<DataGrid columns={columns} rows={rows} />)
+      const grid = screen.getByTestId('grid-scroll-container')
+
+      // Single-cell selection hides #dg-metrics-pill
+      fireEvent.click(within(grid).getByText('10.5'))
+      expect(screen.queryByTestId('dg-metrics-pill')).toBeNull()
+
+      // Multi-cell Shift+click shows #dg-metrics-pill with Sum = 61
+      fireEvent.click(within(grid).getByText('30.25'), { shiftKey: true })
+      const pill = screen.getByTestId('dg-metrics-pill')
+      expect(pill).toHaveTextContent('Sum: 61')
+
+      // Expand 9-metric popover & verify all 9 rows exist
+      fireEvent.click(pill)
+      const pop = screen.getByTestId('pop-metrics')
+      for (const k of ['sum', 'average', 'median', 'min', 'max', 'count', 'distinct', 'cells', 'rows']) {
+        expect(within(pop).getByTestId(`dg-metric-row-${k}`)).toBeInTheDocument()
+      }
+      expect(within(pop).getByTestId('dg-metric-row-median')).toHaveTextContent('20.25')
+
+      // Click Median -> copies value and remembers Median as default label
+      fireEvent.click(within(pop).getByTestId('dg-metric-row-median'))
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('20.25'))
+      expect(screen.getByTestId('dg-metrics-pill')).toHaveTextContent('Median: 20.25')
+    })
+
+    it('auto-refreshes on interval and automatically pauses while dirty drafts or active editing exist', async () => {
+      vi.useFakeTimers()
+      try {
+        const columns: ResultColumn[] = [
+          { name: 'id', type: 'int', pk: true },
+          { name: 'status', type: 'text' },
+        ]
+        const rows: unknown[][] = [[1, 'paid']]
+        tablePreview.mockResolvedValue({ columns, rows, truncated: false })
+        wrap(<DataGrid columns={columns} rows={rows} writable connId="c1" table="orders" livePreview />)
+
+        // Enable 5s auto-refresh
+        fireEvent.click(screen.getByTestId('dg-autorefresh-btn'))
+        fireEvent.click(screen.getByTestId('dg-autorefresh-opt-5'))
+        expect(screen.getByTestId('dg-autorefresh-badge')).toHaveTextContent('Auto: 5s')
+
+        // Advance 5s -> triggers refresh once
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(tablePreview).toHaveBeenCalledTimes(1)
+
+        // Create a dirty cell edit -> auto-refresh pauses and badge shows Paused
+        fireEvent.doubleClick(screen.getByText('paid'))
+        const inp = screen.getByDisplayValue('paid')
+        fireEvent.change(inp, { target: { value: 'shipped' } })
+        fireEvent.keyDown(inp, { key: 'Enter' })
+        expect(screen.getByTestId('dg-autorefresh-badge')).toHaveTextContent(/Paused/i)
+
+        await vi.advanceTimersByTimeAsync(15000)
+        expect(tablePreview).toHaveBeenCalledTimes(1)
+
+        // Discard draft -> auto-refresh resumes cleanly
+        fireEvent.click(screen.getByTitle('Discard changes'))
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(tablePreview).toHaveBeenCalledTimes(2)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('FK cell text click selects without jumping, while trailing arrow button opens #pop-fk and navigates on action', async () => {
+      fetchFkPreview.mockResolvedValue({
+        columns: [
+          { name: 'id', type: 'bigint', pk: true },
+          { name: 'company', type: 'text' },
+          { name: 'tier', type: 'text' },
+        ],
+        rows: [[42, 'Acme Cloud', 'enterprise']],
+      })
+      const onNavigate = vi.fn()
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'bigint', pk: true },
+        { name: 'customer_id', type: 'bigint', fk: true },
+      ]
+      const rows: unknown[][] = [[1001, 42]]
+      wrap(
+        <DataGrid
+          columns={columns}
+          rows={rows}
+          connId="c1"
+          schema="public"
+          table="orders"
+          engine="postgres"
+          livePreview
+          tableFks={[{ col: 'customer_id', ref: 'public.customers.id', onDelete: 'RESTRICT', onUpdate: 'NO ACTION', name: 'fk_orders_customer' }]}
+          onNavigateToTable={onNavigate}
+        />,
+      )
+
+      // Clicking the FK text selects the cell without opening popover or jumping
+      const grid = screen.getByTestId('grid-scroll-container')
+      fireEvent.click(within(grid).getByText('42'))
+      expect(fetchFkPreview).not.toHaveBeenCalled()
+      expect(screen.queryByTestId('pop-fk')).toBeNull()
+      expect(onNavigate).not.toHaveBeenCalled()
+
+      // Clicking trailing arrow opens #pop-fk and fetches referenced row
+      fireEvent.click(screen.getByTestId('fk-jump-0-customer_id'))
+      await waitFor(() =>
+        expect(fetchFkPreview).toHaveBeenCalledWith('c1', 'public', 'customers', [['id', 42]]),
+      )
+      const pop = await screen.findByTestId('pop-fk')
+      expect(within(pop).getByText('Acme Cloud')).toBeInTheDocument()
+      expect(within(pop).getByText('enterprise')).toBeInTheDocument()
+
+      // Clicking Open referenced table invokes callback with target table + predicate
+      fireEvent.click(within(pop).getByTestId('fk-open-target-btn'))
+      expect(onNavigate).toHaveBeenCalledWith({
+        schema: 'public',
+        table: 'customers',
+        whereClause: '"id" = 42',
+      })
+    })
+
+    it('synchronizes Filter/Sort bidirectionally with WHERE/ORDER BY and supports Distinct popover + Filter by value + highlights', async () => {
+      columnDistinctValues.mockResolvedValue({
+        column: 'status',
+        items: [
+          { value: 'paid', count: 2 },
+          { value: null, count: 1 },
+        ],
+        truncated: false,
+        limit: 200,
+      })
+      tableQuery.mockResolvedValue({
+        columns: [
+          { name: 'id', type: 'int', pk: true },
+          { name: 'status', type: 'text' },
+        ],
+        rows: [[1, 'paid']],
+      })
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'status', type: 'text' },
+      ]
+      const rows: unknown[][] = [
+        [1, 'paid'],
+        [2, 'paid'],
+        [3, null],
+      ]
+      wrap(<DataGrid columns={columns} rows={rows} connId="c1" schema="public" table="orders" engine="postgres" livePreview />)
+
+      // Column header sort -> syncs ORDER BY input (ASC -> DESC -> cleared)
+      const orderInput = screen.getByPlaceholderText('ORDER BY') as HTMLInputElement
+      const header = document.querySelector('[data-grid-header]') as HTMLElement
+      fireEvent.click(within(header).getByText('status'))
+      expect(orderInput.value).toBe('"status" ASC')
+      fireEvent.click(within(header).getByText('status'))
+      expect(orderInput.value).toBe('"status" DESC')
+      fireEvent.click(within(header).getByText('status'))
+      expect(orderInput.value).toBe('')
+
+      // Distinct value popover loads server distinct values (incl. NULL), applies to WHERE + tableQuery
+      fireEvent.click(screen.getByTestId('col-distinct-btn-status'))
+      const distinctPop = await screen.findByTestId('dg-distinct-popover')
+      expect(columnDistinctValues).toHaveBeenCalledWith('c1', 'public', 'orders', 'status', undefined, 200)
+      const paidCheckbox = within(distinctPop).getByLabelText(/paid/i)
+      fireEvent.click(paidCheckbox)
+      fireEvent.click(within(distinctPop).getByTestId('dg-distinct-apply'))
+      const whereInput = screen.getByPlaceholderText('WHERE') as HTMLInputElement
+      expect(whereInput.value).toBe(`"status" = 'paid'`)
+      await waitFor(() => expect(tableQuery).toHaveBeenCalledWith('c1', 'public', 'orders', `"status" = 'paid'`, undefined, 100, 0))
+    })
+
+    it('supports highlight duplicates/NULL, hide identical columns, freeze first column, column layout persistence, and 3-tab drawer', () => {
+      const columns: ResultColumn[] = [
+        { name: 'id', type: 'int', pk: true },
+        { name: 'currency', type: 'text' },
+        { name: 'status', type: 'text' },
+        { name: 'ts', type: 'bigint' },
+        { name: 'note', type: 'text' },
+      ]
+      const rows: unknown[][] = [
+        [1, 'USD', 'paid', 1768465845, null],
+        [2, 'USD', 'paid', 1768465845, 'ok'],
+      ]
+      const first = wrap(<DataGrid columns={columns} rows={rows} connId="c-layout" schema="public" table="orders" />)
+
+      // Context menu -> highlight duplicates & highlight NULLs
+      const grid = screen.getByTestId('grid-scroll-container')
+      fireEvent.contextMenu(within(grid).getAllByText('paid')[0])
+      fireEvent.click(within(screen.getByRole('menu')).getByText(/Highlight duplicate values/i))
+      expect(grid.querySelectorAll('[data-dup-hit="true"]').length).toBeGreaterThanOrEqual(2)
+
+      fireEvent.contextMenu(within(grid).getAllByText('paid')[0])
+      fireEvent.click(within(screen.getByRole('menu')).getByText(/Highlight NULL values/i))
+      expect(grid.querySelectorAll('[data-null-hit="true"]').length).toBe(1)
+
+      // Eye dropdown -> hide identical columns & freeze first column
+      fireEvent.click(screen.getByTitle('Column visibility'))
+      fireEvent.click(screen.getByTestId('dg-hide-same-cols-btn'))
+      const header = document.querySelector('[data-grid-header]') as HTMLElement
+      expect(within(header).queryByText('currency')).toBeNull()
+      fireEvent.click(screen.getByTestId('dg-freeze-first-btn'))
+      expect(header.querySelector('[data-frozen="true"]')).not.toBeNull()
+
+      // Open Column Finder tab in 3-tab drawer, then switch to Record & Hex/JSON tabs
+      fireEvent.click(screen.getByTestId('dg-open-col-finder-btn'))
+      expect(screen.getByTestId('dg-drawer')).toBeInTheDocument()
+      expect(screen.getByTestId('dg-column-finder')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByTestId('dg-drawer-tab-record'))
+      expect(screen.getByText('Row detail[1]')).toBeInTheDocument()
+      expect(screen.getByTitle('Next')).toBeEnabled()
+
+      fireEvent.click(screen.getByTestId('dg-drawer-tab-inspect'))
+      expect(screen.getByTestId('dg-inspect-embedded')).toBeInTheDocument()
+
+      // Status-bar external-link button opens Hex / JSON drawer tab even when closed
+      fireEvent.click(within(screen.getByTestId('dg-drawer')).getByLabelText('Close'))
+      expect(screen.queryByTestId('dg-drawer')).toBeNull()
+      fireEvent.click(screen.getByTestId('dg-status-inspect-btn'))
+      expect(screen.getByTestId('dg-inspect-embedded')).toBeInTheDocument()
+
+      // Remount same (connId, schema, table) -> freezeFirst layout restored from localStorage
+      first.unmount()
+      wrap(<DataGrid columns={columns} rows={rows} connId="c-layout" schema="public" table="orders" />)
+      const header2 = document.querySelector('[data-grid-header]') as HTMLElement
+      expect(header2.querySelector('[data-frozen="true"]')).not.toBeNull()
     })
   })
 })

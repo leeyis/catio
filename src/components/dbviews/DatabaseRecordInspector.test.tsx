@@ -30,3 +30,63 @@ it('bounds the preview but passes the original value to the full-value inspector
   expect(screen.getByText('Preview shortened; open the full value to inspect it.')).toBeInTheDocument()
   fireEvent.click(screen.getByTitle('View full content'));expect(inspect).toHaveBeenCalledWith(expect.objectContaining({value}))
 })
+it('supports 3-tab drawer switching while preserving prev/next row navigation and input key isolation',()=>{
+  const prev=vi.fn(),next=vi.fn(),onTab=vi.fn()
+  const ui=render(
+    <DatabaseRecordInspector
+      number={2}
+      cells={[cell('id',101),cell('status','paid')]}
+      canPrev
+      canNext
+      onPrev={prev}
+      onNext={next}
+      onClose={()=>{}}
+      onInspect={()=>{}}
+      drawerTab="record"
+      onDrawerTabChange={onTab}
+      columnFinderNode={<div><input aria-label="Search column" /><span>ColumnFinderBody</span></div>}
+      inspectNode={<div>InspectHexJsonBody</div>}
+    />
+  )
+  expect(screen.getByTestId('dg-drawer')).toBeInTheDocument()
+  expect(screen.getByTitle('Previous')).toBeEnabled()
+  expect(screen.getByTitle('Next')).toBeEnabled()
+  fireEvent.click(screen.getByTitle('Previous'));expect(prev).toHaveBeenCalledOnce()
+  fireEvent.click(screen.getByTestId('dg-drawer-tab-cols'));expect(onTab).toHaveBeenCalledWith('cols')
+  ui.rerender(
+    <DatabaseRecordInspector
+      number={2}
+      cells={[cell('id',101)]}
+      canPrev
+      canNext
+      onPrev={prev}
+      onNext={next}
+      onClose={()=>{}}
+      onInspect={()=>{}}
+      drawerTab="cols"
+      onDrawerTabChange={onTab}
+      columnFinderNode={<div><input aria-label="Search column" /><span>ColumnFinderBody</span></div>}
+      inspectNode={<div>InspectHexJsonBody</div>}
+    />
+  )
+  expect(screen.getByText('ColumnFinderBody')).toBeInTheDocument()
+  fireEvent.keyDown(screen.getByLabelText('Search column'),{key:'ArrowDown'})
+  expect(next).not.toHaveBeenCalled()
+  ui.rerender(
+    <DatabaseRecordInspector
+      number={2}
+      cells={[cell('id',101)]}
+      canPrev
+      canNext
+      onPrev={prev}
+      onNext={next}
+      onClose={()=>{}}
+      onInspect={()=>{}}
+      drawerTab="inspect"
+      onDrawerTabChange={onTab}
+      columnFinderNode={<div>ColumnFinderBody</div>}
+      inspectNode={<div>InspectHexJsonBody</div>}
+    />
+  )
+  expect(screen.getByText('InspectHexJsonBody')).toBeInTheDocument()
+})

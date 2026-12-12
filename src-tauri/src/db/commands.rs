@@ -1813,3 +1813,141 @@ pub async fn db_search_structure(
     )
     .await
 }
+
+// ── WU-06: Column distinct values & foreign-key inline row preview ───────────
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DistinctValueBucket {
+    pub value: serde_json::Value,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnDistinctValuesResult {
+    pub column: String,
+    pub items: Vec<DistinctValueBucket>,
+    pub truncated: bool,
+    pub limit: u32,
+}
+
+/// Core implementation for `db_column_distinct_values`, shared by Tauri desktop,
+/// Web server (`server.rs`), and integration tests.
+pub async fn column_distinct_values_core(
+    drv: &dyn crate::db::driver::Driver,
+    schema: Option<&str>,
+    table: &str,
+    column: &str,
+    where_clause: Option<&str>,
+    limit: u32,
+) -> Result<ColumnDistinctValuesResult, DbError> {
+    let has_schemas = schema.is_some_and(|s| !s.trim().is_empty());
+    let (sql, effective_limit) = crate::db::dialect::build_column_distinct_values_sql(
+        drv.db_type(),
+        has_schemas,
+        schema,
+        table,
+        column,
+        where_clause,
+        limit,
+    )?;
+    let res = drv.query(&sql, effective_limit + 1).await?;
+    let mut items = Vec::with_capacity(res.rows.len().min(effective_limit as usize));
+    for row in res.rows.iter().take(effective_limit as usize) {
+        let value = row.first().cloned().unwrap_or(serde_json::Value::Null);
+        let count = row
+            .get(1)
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                    .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .unwrap_or(0);
+        items.push(DistinctValueBucket { value, count });
+    }
+    let truncated = res.truncated || res.rows.len() > effective_limit as usize;
+    Ok(ColumnDistinctValuesResult {
+        column: column.to_string(),
+        items,
+        truncated,
+        limit: effective_limit,
+    })
+}
+
+/// Core implementation for `db_fetch_fk_preview` (single or composite FK keys).
+/// Callers at UI RPC exits must run `ConnManager::externalize_large_values` on the result.
+pub async fn fetch_fk_preview_core(
+    drv: &dyn crate::db::driver::Driver,
+    ref_schema: Option<&str>,
+    ref_table: &str,
+    key_pairs: &[(String, serde_json::Value)],
+) -> Result<QueryResult, DbError> {
+    let has_schemas = ref_schema.is_some_and(|s| !s.trim().is_empty());
+    let sql = crate::db::dialect::build_fk_preview_sql(
+        drv.db_type(),
+        has_schemas,
+        ref_schema,
+        ref_table,
+        key_pairs,
+    )?;
+    let mut res = drv.query(&sql, 1).await?;
+    if res.rows.len() > 1 {
+        res.rows.truncate(1);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn db_column_distinct_values(
+    conn_id: String,
+    schema: Option<String>,
+    table: String,
+    column: String,
+    where_clause: Option<String>,
+    limit: Option<u32>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<ColumnDistinctValuesResult, DbError> {
+    let drv = mgr
+        .get(&conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+    column_distinct_values_core(
+        drv.as_ref(),
+        schema.as_deref(),
+        &table,
+        &column,
+        where_clause.as_deref(),
+        limit.unwrap_or(crate::db::dialect::MAX_DISTINCT_VALUES_LIMIT),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn db_fetch_fk_preview(
+    conn_id: String,
+    ref_schema: Option<String>,
+    ref_table: String,
+    key_pairs: Vec<(String, serde_json::Value)>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<QueryResult, DbError> {
+    let drv = mgr
+        .get(&conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+    let mut res = fetch_fk_preview_core(
+        drv.as_ref(),
+        ref_schema.as_deref(),
+        &ref_table,
+        &key_pairs,
+    )
+    .await?;
+    mgr.externalize_large_values(
+        &conn_id,
+        None,
+        &mut res,
+        crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD,
+    );
+    Ok(res)
+}

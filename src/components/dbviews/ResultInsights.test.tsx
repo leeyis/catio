@@ -28,3 +28,51 @@ it('shows scope, renders transposed typed values and switches to an accessible f
   expect(within(chart).getByText('"0xff"')).toBeInTheDocument()
   expect(screen.getByText(/1 binary, complex/)).toBeInTheDocument()
 })
+it('renders multi-series monochrome stepped bar, line, and pie charts without rainbow hex colors', () => {
+  const analytics: QueryResult = {
+    columns: [
+      { name: 'region', type: 'text' },
+      { name: 'gmv', type: 'numeric' },
+      { name: 'orders', type: 'int' },
+    ],
+    rows: [
+      ['us-east', 1200, 12],
+      ['us-east', 800, 8],
+      ['eu-west', 950, 10],
+      ['ap-east', 600, 6],
+    ],
+  }
+  const { container } = render(<ResultInsights result={analytics} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Distribution' }))
+
+  // Bar chart with multi-Y series
+  fireEvent.click(screen.getByTestId('insights-chart-type-bar'))
+  const barChart = screen.getByTestId('insights-bar-chart')
+  expect(barChart).toHaveAttribute('data-chart-monochrome', 'true')
+  expect(within(barChart).getByText('us-east')).toBeInTheDocument()
+  const seriesBars = barChart.querySelectorAll('.db-stepped-bar-fill')
+  expect(seriesBars.length).toBeGreaterThanOrEqual(6)
+
+  // Line chart
+  fireEvent.click(screen.getByTestId('insights-chart-type-line'))
+  const lineChart = screen.getByTestId('insights-line-chart')
+  expect(lineChart).toHaveAttribute('data-chart-monochrome', 'true')
+  const paths = [...lineChart.querySelectorAll('path')]
+  expect(paths.length).toBeGreaterThanOrEqual(2)
+  for (const p of paths) {
+    expect(p.getAttribute('stroke')).toBe('var(--accent-primary)')
+  }
+
+  // Pie chart
+  fireEvent.click(screen.getByTestId('insights-chart-type-pie'))
+  const pieChart = screen.getByTestId('insights-pie-chart')
+  expect(pieChart).toHaveAttribute('data-chart-monochrome', 'true')
+  const slices = [...pieChart.querySelectorAll('path')]
+  expect(slices.length).toBe(3)
+  for (const s of slices) {
+    expect(s.getAttribute('fill')).toBe('var(--accent-primary)')
+  }
+
+  // Ensure zero hardcoded rainbow hex colors in rendered chart subtree
+  expect(container.innerHTML).not.toMatch(/#[0-9a-fA-F]{3,6}\b/)
+})

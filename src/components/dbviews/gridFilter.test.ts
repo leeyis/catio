@@ -3,6 +3,10 @@ import {
   filterModeNeedsValue,
   evalRule,
   filterRows,
+  buildWhereFromRules,
+  parseWhereToRules,
+  buildOrderByClause,
+  parseOrderByClause,
   type FilterRule,
   type FilterMode,
 } from './gridFilter'
@@ -148,5 +152,63 @@ describe('filterRows — AND/OR combination', () => {
       [2, 'bob', 50],
       [4, 'dave', 50],
     ])
+  })
+})
+
+describe('bidirectional WHERE / ORDER BY SQL sync & dialect escaping', () => {
+  it('compiles all 8 operators + AND/OR with dialect-safe identifier and string escaping', () => {
+    const rules: FilterRule[] = [
+      rule('name', 'equals', "O'Brien", 'AND'),
+      rule('score', 'greater-than', '80', 'AND'),
+      rule('name', 'like', 'ali', 'OR'),
+      rule('name', 'is-not-null', '', 'AND'),
+    ]
+    const pgSql = buildWhereFromRules(rules, 'postgres')
+    expect(pgSql).toBe(
+      `"name" = 'O''Brien' AND "score" > 80 OR "name" LIKE '%ali%' AND "name" IS NOT NULL`,
+    )
+    const mysqlSql = buildWhereFromRules([rule('name', 'not-equals', 'bob')], 'mysql')
+    expect(mysqlSql).toBe("`name` != 'bob'")
+    const mssqlSql = buildWhereFromRules([rule('score', 'less-than', '10')], 'sqlserver')
+    expect(mssqlSql).toBe('[score] < 10')
+  })
+
+  it('includes distinct-value IN / IS NULL filters in generated WHERE SQL', () => {
+    const sql = buildWhereFromRules(
+      [rule('score', 'greater-than', '50')],
+      'postgres',
+      { name: ['alice', null, "O'Brien"] },
+    )
+    expect(sql).toBe(`"score" > 50 AND ("name" IN ('alice', 'O''Brien') OR "name" IS NULL)`)
+  })
+
+  it('parses simple WHERE clauses back into FilterRule[] and returns null for complex custom SQL', () => {
+    const parsed = parseWhereToRules(
+      `"name" = 'O''Brien' AND "score" > 80 OR "name" LIKE '%ali%' AND "name" IS NULL`,
+      cols,
+    )
+    expect(parsed).not.toBeNull()
+    expect(parsed).toHaveLength(4)
+    expect(parsed![0]).toMatchObject({ columnName: 'name', mode: 'equals', rawValue: "O'Brien" })
+    expect(parsed![1]).toMatchObject({ columnName: 'score', mode: 'greater-than', rawValue: '80', conjunction: 'AND' })
+    expect(parsed![2]).toMatchObject({ columnName: 'name', mode: 'like', rawValue: 'ali', conjunction: 'OR' })
+    expect(parsed![3]).toMatchObject({ columnName: 'name', mode: 'is-null', rawValue: '', conjunction: 'AND' })
+
+    // Complex expressions must not be destructively flattened
+    expect(parseWhereToRules('COALESCE(score, 0) + 10 > 50', cols)).toBeNull()
+    expect(parseWhereToRules('   ', cols)).toEqual([])
+  })
+
+  it('round-trips ORDER BY clause bidirectionally across dialects', () => {
+    expect(buildOrderByClause('score', 'desc', 'postgres')).toBe('"score" DESC')
+    expect(buildOrderByClause('score', 'asc', 'mysql')).toBe('`score` ASC')
+    expect(buildOrderByClause('score', 'desc', 'sqlserver')).toBe('[score] DESC')
+    expect(buildOrderByClause(null, 'asc', 'postgres')).toBe('')
+
+    expect(parseOrderByClause('"score" DESC', cols)).toEqual({ column: 'score', dir: 'desc' })
+    expect(parseOrderByClause('`name` asc', cols)).toEqual({ column: 'name', dir: 'asc' })
+    expect(parseOrderByClause('[id]', cols)).toEqual({ column: 'id', dir: 'asc' })
+    expect(parseOrderByClause('unknown_col DESC', cols)).toBeNull()
+    expect(parseOrderByClause('score DESC, id ASC', cols)).toBeNull()
   })
 })

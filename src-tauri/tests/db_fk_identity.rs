@@ -73,3 +73,66 @@ async fn external_cross_namespace_foreign_keys() {
         verify(&serde_json::to_value(result.unwrap()).unwrap(), &source, &target, "child", "parent");
     }
 }
+
+#[tokio::test]
+async fn sqlite_and_duckdb_composite_fk_preview_fetches_referenced_row() {
+    use catio_lib::db::commands::fetch_fk_preview_core;
+
+    for kind in [DatabaseType::Sqlite, DatabaseType::Duckdb] {
+        let d = connect(&args(kind)).await.unwrap();
+        d.query(
+            "CREATE TABLE parent(tenant_id INT, code TEXT, label TEXT, PRIMARY KEY(tenant_id, code))",
+            0,
+        )
+        .await
+        .unwrap();
+        d.query(
+            "CREATE TABLE child(id INT PRIMARY KEY, p_tenant INT, p_code TEXT, FOREIGN KEY(p_tenant, p_code) REFERENCES parent(tenant_id, code))",
+            0,
+        )
+        .await
+        .unwrap();
+        d.query(
+            "INSERT INTO parent VALUES (1, 'A', 'Tenant1-A'), (1, 'B', 'Tenant1-B'), (2, 'A', 'Tenant2-A')",
+            0,
+        )
+        .await
+        .unwrap();
+        d.query("INSERT INTO child VALUES (10, 2, 'A')", 0)
+            .await
+            .unwrap();
+
+        let preview = fetch_fk_preview_core(
+            d.as_ref(),
+            Some("main"),
+            "parent",
+            &[
+                ("tenant_id".to_string(), json!(2)),
+                ("code".to_string(), json!("A")),
+            ],
+        )
+        .await
+        .expect("composite fk preview");
+        assert_eq!(preview.rows.len(), 1);
+        let label_idx = preview
+            .columns
+            .iter()
+            .position(|c| c.name == "label")
+            .expect("label column");
+        assert_eq!(preview.rows[0][label_idx], json!("Tenant2-A"));
+
+        // Non-matching composite key returns empty rows cleanly.
+        let missing = fetch_fk_preview_core(
+            d.as_ref(),
+            Some("main"),
+            "parent",
+            &[
+                ("tenant_id".to_string(), json!(2)),
+                ("code".to_string(), json!("B")),
+            ],
+        )
+        .await
+        .expect("missing composite fk preview");
+        assert!(missing.rows.is_empty());
+    }
+}
