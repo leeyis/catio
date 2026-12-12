@@ -19,7 +19,8 @@
    - 本蓝图严格限定在 **Phase 0–2（Wave 0 → Wave 2，共 15 个原子 Work Unit：`WU-01`–`WU-15`）**；Phase 3–5 能力不在本批次触碰。
 2. **宿主架构与 UI 融合纪律**：
    - 必须融合进 Catio 现有外壳（`TitleBar`、`Sidebar`、`WorkbenchTabs`、`DbWorkbench`、`SchemaBrowser`、`TablePane`、`SqlConsole`、`IconRail`），**不得**破坏 SSH / SFTP / VNC / RDP / MCP / Agent / Scan / Server 多用户隔离。
-   - 严格遵守 `ACTION-MAP.md`：**每个动作只有一个常驻主入口**；对象工作区保持单行页签（`数据 | 列 | 索引 | 外键 | 约束 | 触发器 | 分区 | 原生 DDL`），不得再次嵌套“结构”二级标签；工具按钮统一 `28px` 高度、`4–5px` 圆角、仅主动作使用 `--accent-primary`。
+   - 严格遵守 `ACTION-MAP.md`：**每个动作只有一个常驻主入口**；对象工作区保持单行页签（`数据 | 列 | 索引 | 外键 | 约束 | 触发器 | 分区 | DDL`），不得再次嵌套“结构”二级标签；严格沿用现有 `DataGrid.tsx` 两行式工具栏（行 1：表名胶囊 + 单色线性图标操作；行 2：`WHERE` / `ORDER BY` / `应用`）与底栏状态栏布局。
+   - **极度克制的视觉纪律**：禁止一切纵向彩色装饰条（Vault 连接行、单元格脏标记、Toast 等均禁止左侧竖条）；保持单色灰阶主导（92%+ 中性表面与单色线性图标），DataGrid 单元格正文使用单色文本、禁用多色状态药丸和彩色类型装饰，仅在主动作/当前选中框使用唯一 `--accent-primary`，仅在 PROD 只读保护、危险确认、Diff 增删行克制使用语义色；所有可见文案极简直接，不堆砌解释性提示文本。
    - 所有新增 UI 仅使用 `src/styles/tokens.css` CSS 变量，必须通过 **Dawn / Amber / Grove 三主题**核验，同步更新 `src/i18n/zh.json` 与 `src/i18n/en.json`。
 3. **双端三层同步注册规则**：
    - 每个新增后端命令必须同时接入：
