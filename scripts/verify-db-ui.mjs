@@ -183,6 +183,9 @@ const SEED_DB_PROFILES = [
     database: 'orders',
     group: 'grp-prod',
     ssl: true,
+    isProduction: true,
+    readOnly: true,
+    watermark: true,
   },
   {
     id: 'db-staging-mysql',
@@ -232,6 +235,9 @@ function createRpcHandler() {
     conversations: [],
   }
 
+  let writeUnlockedUntil = 0
+  let writeUnlockReason = null
+
   return function handleRpc(cmd, args = {}) {
     switch (cmd) {
       case 'auth_me':
@@ -272,6 +278,58 @@ function createRpcHandler() {
         }
       case 'db_test_connection':
         return { version: 'PostgreSQL 16.2', latencyMs: 4 }
+      case 'db_test_connection_info':
+        return { version: 'PostgreSQL 16.2', latencyMs: 4, sslEnabled: true, readOnly: true }
+      case 'db_write_unlock_state': {
+        const now = Date.now()
+        const unlocked = writeUnlockedUntil > now
+        return {
+          readOnly: true,
+          isProduction: true,
+          unlocked,
+          remainingSecs: unlocked ? Math.max(0, Math.ceil((writeUnlockedUntil - now) / 1000)) : 0,
+          expiresAtUnixMs: unlocked ? writeUnlockedUntil : null,
+          reason: unlocked ? writeUnlockReason : null,
+        }
+      }
+      case 'db_unlock_writes': {
+        const secs = Number(args.durationSecs || 900)
+        writeUnlockedUntil = Date.now() + secs * 1000
+        writeUnlockReason = args.reason || null
+        return {
+          readOnly: true,
+          isProduction: true,
+          unlocked: true,
+          remainingSecs: secs,
+          expiresAtUnixMs: writeUnlockedUntil,
+          reason: writeUnlockReason,
+        }
+      }
+      case 'db_lock_writes': {
+        writeUnlockedUntil = 0
+        writeUnlockReason = null
+        return {
+          readOnly: true,
+          isProduction: true,
+          unlocked: false,
+          remainingSecs: 0,
+          expiresAtUnixMs: null,
+          reason: null,
+        }
+      }
+      case 'db_connection_parameters':
+        return {
+          dbType: 'postgres',
+          host: '10.0.1.10',
+          port: 5432,
+          user: 'app_ro',
+          database: 'orders',
+          ssl: true,
+          sslMode: 'verify-full',
+          readOnly: true,
+          isProduction: true,
+          serverParameters: [],
+        }
       case 'db_test_transport':
         return { ok: true, latencyMs: 6, message: 'SSH tunnel verified via 10.0.0.1:22' }
       case 'db_disconnect':
@@ -761,7 +819,7 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       expectModal: true,
       expectCheckbox: true,
       expectEngineGlyph: false,
-      expectSelects: false,
+      expectSelects: true,
       expectConnRows: true,
     })
     await sslCheckbox.uncheck()
@@ -770,6 +828,47 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
     agg.fallbackIcons += sslCheck.metrics.fallbackIcons
     agg.leftStripes += sslCheck.metrics.leftStripes
     agg.wcagFailures += sslCheck.metrics.wcagFailures
+
+    const runWave0Ro = suite === 'wave0-ro' || suite === 'wave0' || suite === 'all'
+    if (runWave0Ro) {
+      // Verify SSL mode <-> sslNoVerify linkage
+      await sslCheckbox.check()
+      await page.locator('[data-testid="ssl-no-verify-checkbox"]').check()
+      const modeAfterNoVerify = await page.locator('[data-testid="ssl-mode-select"]').inputValue()
+      if (modeAfterNoVerify !== 'require') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-ro:ssl] checking sslNoVerify should downgrade verify-full -> require, got ${modeAfterNoVerify}`)
+      }
+      await page.locator('[data-testid="ssl-mode-select"]').selectOption('verify-full')
+      if (await page.locator('[data-testid="ssl-no-verify-checkbox"]').isChecked()) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-ro:ssl] selecting verify-full must uncheck sslNoVerify`)
+      }
+      await page.locator('[data-testid="ssl-mode-select"]').selectOption('disable')
+      if (!(await page.locator('[data-testid="ssl-ca-cert-input"]').isDisabled())) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-ro:ssl] sslMode=disable must disable CA cert input`)
+      }
+      await sslCheckbox.uncheck()
+
+      // Verify Safety & Timeouts tab
+      await page.locator('[data-testid="db-tab-safety"]').click()
+      await page.waitForSelector('[data-testid="safety-tab-panel"]', { timeout: 5000 })
+      const safetyCheck = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...safetyCheck.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave0-ro:safety] ${f}`))
+      agg.selectArrowsMissing += safetyCheck.metrics.selectArrowsMissing
+      agg.fallbackIcons += safetyCheck.metrics.fallbackIcons
+      agg.leftStripes += safetyCheck.metrics.leftStripes
+      agg.wcagFailures += safetyCheck.metrics.wcagFailures
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu02-${mode}-${theme}-modal-safety.png`), animations: 'disabled' })
+      }
+    }
 
     await page.locator('[data-testid="db-tab-basic"]').click()
 
@@ -953,6 +1052,33 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
 
     // Step 2: Connect to the seeded PostgreSQL profile → open DbWorkbench → DataGrid + SqlConsole!
     const pgRow = page.locator('[data-testid="conn-row"]', { hasText: 'prod-orders-pg' }).first()
+    if (runWave0Ro) {
+      // Vault PROD outline badge check + zero left vertical stripe
+      const prodBadgeCheck = await page.evaluate(() => {
+        const errs = []
+        const rows = Array.from(document.querySelectorAll('[data-testid="conn-row"]'))
+        const pg = rows.find(r => (r.textContent || '').includes('prod-orders-pg'))
+        if (!pg) {
+          errs.push('missing prod-orders-pg row in Vault')
+        } else {
+          const badge = pg.querySelector('[data-testid="conn-prod-badge"]')
+          if (!badge || (badge.textContent || '').trim() !== 'PROD') {
+            errs.push('prod-orders-pg Vault row missing outline PROD badge')
+          } else {
+            const st = getComputedStyle(badge)
+            if (parseFloat(st.borderTopWidth) < 0.5) {
+              errs.push(`Vault PROD badge expected outline border, got borderTopWidth=${st.borderTopWidth}`)
+            }
+          }
+          const rowSt = getComputedStyle(pg)
+          if (parseFloat(rowSt.borderLeftWidth) >= 2) {
+            errs.push(`Vault PROD row must have ZERO left vertical stripe, got borderLeftWidth=${rowSt.borderLeftWidth}`)
+          }
+        }
+        return errs
+      })
+      allFailures.push(...prodBadgeCheck.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave0-ro:vault] ${f}`))
+    }
     await pgRow.click()
     // DetailsPanel opens on the right; click its Connect button
     const connectBtn = page.locator('button', { hasText: /^连接$|^Connect$/ }).first()
@@ -991,8 +1117,99 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
     agg.leftStripes += gridCheck.metrics.leftStripes
     agg.wcagFailures += gridCheck.metrics.wcagFailures
 
-    if (screenshotsDir && viewport.width === 1440 && !runWave0Conn) {
+    if (screenshotsDir && viewport.width === 1440 && !runWave0Conn && !runWave0Ro) {
       await page.screenshot({ path: path.join(screenshotsDir, `wu03-${mode}-${theme}-grid.png`) })
+    }
+
+    // Step 2c (wave0-ro): Verify #prod-watermark, #ro-strip locked/unlocked countdown, and top-layer #modal-unlock
+    if (runWave0Ro) {
+      const roDomCheck = await page.evaluate(() => {
+        const errs = []
+        const wm = document.getElementById('prod-watermark')
+        if (!wm) {
+          errs.push('missing #prod-watermark overlay on production workbench')
+        } else {
+          const wmStyle = getComputedStyle(wm)
+          const op = parseFloat(wmStyle.opacity)
+          if (!(op >= 0.04 && op <= 0.14)) {
+            errs.push(`#prod-watermark opacity=${op} outside [0.04, 0.14]`)
+          }
+          if (wmStyle.pointerEvents !== 'none') {
+            errs.push(`#prod-watermark pointer-events=${wmStyle.pointerEvents}, expected none`)
+          }
+          const label = wm.getAttribute('data-watermark-label') || ''
+          if (!label.includes('prod-orders-pg')) {
+            errs.push(`#prod-watermark label="${label}" missing dynamic connection name`)
+          }
+        }
+        const strip = document.getElementById('ro-strip')
+        if (!strip) {
+          errs.push('missing #ro-strip in SchemaBrowser for read-only connection')
+        } else if (strip.getAttribute('data-unlocked') !== 'false') {
+          errs.push(`#ro-strip initial data-unlocked=${strip.getAttribute('data-unlocked')}, expected false`)
+        }
+        return errs
+      })
+      allFailures.push(...roDomCheck.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave0-ro:locked] ${f}`))
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu02-${mode}-${theme}-ro-locked.png`), animations: 'disabled' })
+      }
+
+      // Open top-layer #modal-unlock from #ro-strip
+      await page.locator('[data-testid="ro-unlock-btn"]').click()
+      await page.waitForSelector('#modal-unlock', { timeout: 5000 })
+      const unlockZ = await page.evaluate(() => {
+        const el = document.getElementById('modal-unlock')
+        return el ? parseInt(getComputedStyle(el).zIndex || '0', 10) : 0
+      })
+      if (unlockZ < 120) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-ro:unlock-modal] #modal-unlock z-index=${unlockZ}, expected >= 120`)
+      }
+      const unlockModalText = (await page.locator('#modal-unlock').textContent()) || ''
+      if (unlockModalText.includes('{{')) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-ro:unlock-modal] raw i18n placeholder leaked in #modal-unlock: "${unlockModalText}"`)
+      }
+      const unlockInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...unlockInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave0-ro:unlock-modal] ${f}`))
+      agg.selectArrowsMissing += unlockInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += unlockInv.metrics.fallbackIcons
+      agg.leftStripes += unlockInv.metrics.leftStripes
+      agg.wcagFailures += unlockInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        await page.screenshot({ path: path.join(screenshotsDir, `wu02-${mode}-${theme}-modal-unlock.png`), animations: 'disabled' })
+      }
+
+      // Confirm timed unlock -> #ro-strip switches to unlocked countdown state (`MM:SS` + Lock button)
+      await page.locator('[data-testid="unlock-confirm-btn"]').click()
+      await page.waitForSelector('#modal-unlock', { state: 'hidden', timeout: 5000 })
+      await page.waitForSelector('[data-testid="ro-lock-btn"]', { timeout: 5000 })
+      const unlockedText = (await page.locator('#ro-strip').textContent()) || ''
+      const unlockedAttr = await page.locator('#ro-strip').getAttribute('data-unlocked')
+      if (unlockedAttr !== 'true' || !/\d{2}:\d{2}/.test(unlockedText)) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-ro:unlocked] expected unlocked countdown MM:SS, got data-unlocked=${unlockedAttr}, text="${unlockedText}"`)
+      }
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        await page.screenshot({ path: path.join(screenshotsDir, `wu02-${mode}-${theme}-ro-unlocked.png`), animations: 'disabled' })
+      }
+
+      // Re-lock immediately -> returns to locked state
+      await page.locator('[data-testid="ro-lock-btn"]').click()
+      await page.waitForSelector('[data-testid="ro-unlock-btn"]', { timeout: 5000 })
+      const relockedAttr = await page.locator('#ro-strip').getAttribute('data-unlocked')
+      if (relockedAttr !== 'false') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave0-ro:relocked] expected data-unlocked=false after Lock click, got ${relockedAttr}`)
+      }
     }
 
     // Step 2b (wave0-conn): Explorer footer click opens Edit modal directly on SSH / Proxy tab

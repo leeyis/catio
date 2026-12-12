@@ -31,6 +31,7 @@ fn h2_args() -> Option<ConnectArgs> {
         secret: Some(String::new()),
         // shared in-memory DB kept alive for the connection's lifetime
         database: Some("mem:catio_it;DB_CLOSE_DELAY=-1".into()),
+        ..Default::default()
     })
 }
 
@@ -146,7 +147,37 @@ async fn jdbc_unknown_engine_is_unsupported() {
         tls_server_name: None,
         host: "h".into(), port: 1, user: "u".into(), secret: None,
         database: None,
+        ..Default::default()
     };
     let err = connect(&args).await.err().expect("should fail for unknown engine");
     assert!(matches!(err, catio_lib::db::DbError::Unsupported(_)), "got: {err:?}");
+}
+
+#[tokio::test]
+async fn custom_jdbc_connects_to_h2_end_to_end() {
+    if std::env::var("CATIO_TEST_JDBC").ok().as_deref() != Some("1") {
+        eprintln!("SKIP custom_jdbc_connects_to_h2_end_to_end: set CATIO_TEST_JDBC=1 to run");
+        return;
+    }
+    let args = ConnectArgs {
+        db_type: DatabaseType::Jdbc,
+        driver_profile: Some("custom_jdbc".into()),
+        user: "sa".into(),
+        secret: Some(String::new()),
+        custom_jdbc_url: Some("jdbc:h2:mem:catio_custom_jdbc;DB_CLOSE_DELAY=-1".into()),
+        custom_jdbc_class: Some("org.h2.Driver".into()),
+        ..Default::default()
+    };
+    let drv = connect(&args).await.expect("connect via custom_jdbc to H2");
+    let version = drv.test().await.expect("custom_jdbc test()");
+    assert!(
+        version.to_uppercase().contains("H2"),
+        "expected H2 version via custom_jdbc, got: {version}"
+    );
+    let r = drv
+        .query("SELECT 42 AS ANSWER", 10)
+        .await
+        .expect("custom_jdbc query");
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0][0], json!(42));
 }

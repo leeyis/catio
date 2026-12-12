@@ -682,6 +682,7 @@ async fn scan_db_target(
             ssl_reject_unauthorized: None,
             transport: None,
             tls_server_name: None,
+            ..Default::default()
         };
         let attempt = timeout(AUTH_ATTEMPT_TIMEOUT, crate::db::commands::db_test_connection_core(args, None)).await;
         if let Ok(Ok(res)) = attempt {

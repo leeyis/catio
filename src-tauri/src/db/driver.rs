@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use crate::db::{DbError, DatabaseType, result::QueryResult, capabilities::Capabilities};
 
+fn default_save_password() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectArgs {
@@ -32,6 +36,12 @@ pub struct ConnectArgs {
     /// 非敏感，可入连接档案。照搬 dbx connection.rs `ca_cert_path`。
     #[serde(default)]
     pub ca_cert_path: Option<String>,
+    /// 客户端证书 PEM 路径（mTLS，仅 Desktop 允许本机路径；Web Server 强制拒绝）。
+    #[serde(default)]
+    pub client_cert_path: Option<String>,
+    /// 客户端私钥 PEM 路径（mTLS，仅 Desktop 允许本机路径；Web Server 强制拒绝）。
+    #[serde(default)]
+    pub client_key_path: Option<String>,
     /// 是否校验服务器证书。None/Some(true)=校验（默认）；Some(false)=接受无效证书
     /// （自签/过期/主机名不符），用于内网/测试环境。
     #[serde(default)]
@@ -43,10 +53,127 @@ pub struct ConnectArgs {
     /// 供 `verify-full` TLS SNI 与证书主机名校验使用。
     #[serde(default)]
     pub tls_server_name: Option<String>,
+    /// 默认只读保护开关：开启后结构性拦截所有写操作直至显式限时解锁。
+    #[serde(default)]
+    pub read_only: bool,
+    /// 生产环境标记（展示 PROD 徽标与可选防呆水印）。
+    #[serde(default)]
+    pub is_production: bool,
+    /// 生产数据库白名单（命中该库名时强制只读保护）。
+    #[serde(default)]
+    pub production_databases: Vec<String>,
+    /// 是否允许保存密码（false 时前端每次连接与解锁都必询密码、不写 Keychain）。
+    #[serde(default = "default_save_password")]
+    pub save_password: bool,
+    /// 连接建立超时（秒）。
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u64>,
+    /// 默认只读查询超时（秒，仅透传给 supports_query_cancel()==true 的引擎）。
+    #[serde(default)]
+    pub query_timeout_secs: Option<u64>,
+    /// 默认写操作超时（秒，超时返回 WriteTimeoutUnknownOutcome）。
+    #[serde(default)]
+    pub write_timeout_secs: Option<u64>,
+    /// 手动事务超时（秒，默认 300s，不受 ping 刷新，超时自动 ROLLBACK）。
+    #[serde(default)]
+    pub manual_transaction_timeout_secs: Option<u64>,
+    /// 空闲自动断连时间（秒，排除存在活跃查询会话/执行中的连接）。
+    #[serde(default)]
+    pub idle_disconnect_secs: Option<u64>,
+    /// 连接保活探测周期（秒，经 EventSink 推送 db://connection-liveness）。
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u64>,
+    /// 连接建立后自动执行的初始化 SQL 脚本。
+    #[serde(default)]
+    pub init_script: Option<String>,
+    /// 连接级可见数据库/Schema 白名单正则。
+    #[serde(default)]
+    pub visible_database_patterns: Vec<String>,
+    /// 自定义 JDBC URL（仅 Desktop 允许；Web Server 强制拒绝）。
+    #[serde(default)]
+    pub custom_jdbc_url: Option<String>,
+    /// 自定义 JDBC 驱动类名（如 org.h2.Driver）。
+    #[serde(default)]
+    pub custom_jdbc_class: Option<String>,
+    /// 自定义 JDBC 驱动 JAR 路径列表（仅 Desktop 允许；Web Server 强制拒绝）。
+    #[serde(default)]
+    pub custom_jdbc_jars: Vec<String>,
+    /// 内部标记：仅由 Web Server 设置，禁止外部反序列化伪造。
+    /// 为 true 时 DuckDB 强制执行 `SET enable_external_access = false`。
+    #[serde(skip)]
+    pub web_sandbox: bool,
 }
 
-// Hand-written Debug that redacts the secret (mirrors ssh/conn.rs ConnectArgs),
-// so a password can never leak via {:?} / trace / panic payloads.
+impl Default for ConnectArgs {
+    fn default() -> Self {
+        Self {
+            db_type: DatabaseType::Postgres,
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            database: None,
+            driver_profile: None,
+            options: None,
+            secret: None,
+            ssl: false,
+            ssl_mode: None,
+            ca_cert_path: None,
+            client_cert_path: None,
+            client_key_path: None,
+            ssl_reject_unauthorized: None,
+            transport: None,
+            tls_server_name: None,
+            read_only: false,
+            is_production: false,
+            production_databases: Vec::new(),
+            save_password: true,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+            write_timeout_secs: None,
+            manual_transaction_timeout_secs: None,
+            idle_disconnect_secs: None,
+            keepalive_interval_secs: None,
+            init_script: None,
+            visible_database_patterns: Vec::new(),
+            custom_jdbc_url: None,
+            custom_jdbc_class: None,
+            custom_jdbc_jars: Vec::new(),
+            web_sandbox: false,
+        }
+    }
+}
+
+impl ConnectArgs {
+    /// True if either mTLS client certificate or client key path was specified.
+    pub fn has_client_mtls(&self) -> bool {
+        self.client_cert_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || self
+                .client_key_path
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Returns `Ok(Some((cert_path, key_path)))` when both mTLS paths are set, `Ok(None)` when
+    /// neither is set, or `Err` if only one half of the pair was provided.
+    pub fn client_mtls_paths(&self) -> Result<Option<(&str, &str)>, DbError> {
+        let cert = self.client_cert_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let key = self.client_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        match (cert, key) {
+            (Some(c), Some(k)) => Ok(Some((c, k))),
+            (None, None) => Ok(None),
+            _ => Err(DbError::ConnectFailed(
+                "mTLS requires both clientCertPath and clientKeyPath".into(),
+            )),
+        }
+    }
+}
+
+// Hand-written Debug that redacts secrets (mirrors ssh/conn.rs ConnectArgs),
+// so a password or client key can never leak via {:?} / trace / panic payloads.
 impl std::fmt::Debug for ConnectArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectArgs")
@@ -61,9 +188,27 @@ impl std::fmt::Debug for ConnectArgs {
             .field("ssl", &self.ssl)
             .field("ssl_mode", &self.ssl_mode)
             .field("ca_cert_path", &self.ca_cert_path)
+            .field("client_cert_path", &self.client_cert_path)
+            .field("client_key_path", &self.client_key_path.as_ref().map(|_| "<redacted>"))
             .field("ssl_reject_unauthorized", &self.ssl_reject_unauthorized)
             .field("transport", &self.transport)
             .field("tls_server_name", &self.tls_server_name)
+            .field("read_only", &self.read_only)
+            .field("is_production", &self.is_production)
+            .field("production_databases", &self.production_databases)
+            .field("save_password", &self.save_password)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("write_timeout_secs", &self.write_timeout_secs)
+            .field("manual_transaction_timeout_secs", &self.manual_transaction_timeout_secs)
+            .field("idle_disconnect_secs", &self.idle_disconnect_secs)
+            .field("keepalive_interval_secs", &self.keepalive_interval_secs)
+            .field("init_script", &self.init_script.as_ref().map(|s| format!("<{} bytes>", s.len())))
+            .field("visible_database_patterns", &self.visible_database_patterns)
+            .field("custom_jdbc_url", &self.custom_jdbc_url.as_ref().map(|_| "<custom_jdbc_url>"))
+            .field("custom_jdbc_class", &self.custom_jdbc_class)
+            .field("custom_jdbc_jars", &self.custom_jdbc_jars)
+            .field("web_sandbox", &self.web_sandbox)
             .finish()
     }
 }
@@ -513,19 +658,15 @@ mod tests {
             host: "h".into(),
             port: 5432,
             user: "u".into(),
-            database: None,
-            driver_profile: None,
-            options: None,
             secret: Some("topsecret".into()),
             ssl: true,
             ssl_mode: Some("require".into()),
-            ca_cert_path: None,
-            ssl_reject_unauthorized: None,
-            transport: None,
-            tls_server_name: None,
+            client_key_path: Some("/secret/client.key".into()),
+            ..Default::default()
         };
         let dbg = format!("{:?}", args);
         assert!(!dbg.contains("topsecret"), "secret 不得泄漏到 Debug");
+        assert!(!dbg.contains("/secret/client.key"), "client_key_path 应脱敏");
         assert!(dbg.contains("ssl"), "ssl 字段应出现在 Debug");
     }
 }

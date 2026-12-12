@@ -602,6 +602,9 @@ export function ConnRow({ conn, active, onOpen, onDetail, onContextMenu, nested,
       <div className="col grow" style={{ lineHeight: 1.25, minWidth: 0 }}>
         <div className="row gap6" style={{ minWidth: 0, alignItems: 'center' }}>
           <span className="ell" style={{ fontSize: nested ? 12.5 : 13, fontWeight: active ? 600 : 500, color: active ? 'var(--accent-primary)' : 'var(--text-primary)' }}>{conn.name}</span>
+          {conn.prod && (
+            <span className="tag-prod" data-testid="conn-prod-badge">PROD</span>
+          )}
           {conn.needsAuth && (
             <span className="badge-accent" title={t('vault.needsAuthHint')}
               style={{ flexShrink: 0, background: 'color-mix(in srgb, var(--signal-amber) 14%, transparent)', color: 'var(--signal-amber)' }}>

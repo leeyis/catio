@@ -112,3 +112,96 @@ async fn ws_unknown_cmd_replies_error() {
     assert_eq!(reply["ok"], false);
     assert!(reply["error"].as_str().unwrap().contains("bogus_cmd"));
 }
+
+async fn register_and_cookie(host: &str, username: &str) -> (reqwest::Client, String) {
+    let cl = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let res = cl
+        .post(format!("http://{host}/api/invoke"))
+        .json(&json!({ "cmd": "auth_register", "args": { "username": username, "password": "secret123" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let sc = res
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("set-cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    (cl, sc)
+}
+
+#[tokio::test]
+async fn ws_owned_sink_isolates_db_liveness_between_non_admin_users() {
+    let host = start().await;
+    let _admin_cookie = bootstrap_cookie(&host).await;
+    let (alice_http, alice_cookie) = register_and_cookie(&host, "alice").await;
+    let (_bob_http, bob_cookie) = register_and_cookie(&host, "bob").await;
+
+    let mut alice_req = format!("ws://{host}/ws").into_client_request().unwrap();
+    alice_req.headers_mut().insert(COOKIE, alice_cookie.parse().unwrap());
+    let (mut alice_ws, _) = tokio_tungstenite::connect_async(alice_req).await.expect("alice ws");
+
+    let mut bob_req = format!("ws://{host}/ws").into_client_request().unwrap();
+    bob_req.headers_mut().insert(COOKIE, bob_cookie.parse().unwrap());
+    let (mut bob_ws, _) = tokio_tungstenite::connect_async(bob_req).await.expect("bob ws");
+
+    // Both Alice and Bob subscribe to the SAME fixed `db://connection-liveness` topic.
+    for (ws, sub_id) in [(&mut alice_ws, "sub-a"), (&mut bob_ws, "sub-b")] {
+        ws.send(Message::Text(json!({
+            "type": "sub",
+            "id": sub_id,
+            "topic": "db://connection-liveness"
+        }).to_string())).await.unwrap();
+        let ack = recv_json(ws).await;
+        assert_eq!(ack["ok"], true, "sub must succeed: {ack}");
+    }
+
+    // Alice opens a SQLite connection with keepaliveIntervalSecs=1 -> triggers OwnedWsEventSink emit.
+    let res = alice_http
+        .post(format!("http://{host}/api/invoke"))
+        .json(&json!({
+            "cmd": "db_connect",
+            "args": {
+                "args": {
+                    "dbType": "sqlite",
+                    "host": ":memory:",
+                    "port": 0,
+                    "user": "",
+                    "ssl": false,
+                    "keepaliveIntervalSecs": 1
+                },
+                "name": "alice-liveness-db"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let conn_body: Value = res.json().await.unwrap();
+    let alice_conn = conn_body["connId"].as_str().unwrap().to_string();
+
+    // Alice MUST receive her own `db://connection-liveness` event within 4 seconds.
+    let alice_ev = tokio::time::timeout(std::time::Duration::from_secs(4), recv_json(&mut alice_ws))
+        .await
+        .expect("alice must receive db://connection-liveness within 4s");
+    assert_eq!(alice_ev["type"], "event", "{alice_ev}");
+    assert_eq!(alice_ev["topic"], "db://connection-liveness", "{alice_ev}");
+    assert_eq!(alice_ev["payload"]["connId"], alice_conn, "{alice_ev}");
+    assert_eq!(alice_ev["payload"]["status"], "healthy", "{alice_ev}");
+
+    // Bob MUST NOT receive any `db://connection-liveness` event for Alice's connection!
+    let bob_recv = tokio::time::timeout(std::time::Duration::from_millis(1400), bob_ws.next()).await;
+    assert!(
+        bob_recv.is_err(),
+        "bob MUST NOT receive alice's db://connection-liveness event, got: {bob_recv:?}"
+    );
+
+    // Sanity check Bob's WS is still alive (ping -> pong).
+    bob_ws.send(Message::Text(json!({ "type": "ping" }).to_string())).await.unwrap();
+    assert_eq!(recv_json(&mut bob_ws).await["type"], "pong");
+}

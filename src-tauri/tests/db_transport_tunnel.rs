@@ -120,6 +120,7 @@ fn rqlite_args(target: SocketAddr, transport: Option<DbTransportConfig>) -> Conn
         ssl_reject_unauthorized: None,
         transport,
         tls_server_name: None,
+        ..Default::default()
     }
 }
 
@@ -334,6 +335,7 @@ async fn fork_query_session_keeps_shared_transport_alive_until_all_sessions_drop
         ssl_reject_unauthorized: None,
         transport: None,
         tls_server_name: None,
+        ..Default::default()
     };
     let inner = catio_lib::db::driver::connect(&sqlite_args).await.unwrap();
     let parent = Arc::new(ManagedDriver::new(inner, Some(transport)));
@@ -403,6 +405,7 @@ async fn tunnel_preserves_tls_server_name_for_sni_over_postgres_and_http() {
         ssl_reject_unauthorized: Some(true),
         transport: Some(ssh_tunnel_cfg(ssh, Some(fp.clone()))),
         tls_server_name: Some("db.catio.test".into()),
+        ..Default::default()
     };
 
     // Connection itself will fail after ClientHello (mock closes socket), which is expected;
@@ -451,6 +454,7 @@ async fn jdbc_tunnel_rewrites_endpoint_to_loopback_local_port() {
         ssl_reject_unauthorized: None,
         transport: None,
         tls_server_name: None,
+        ..Default::default()
     };
     let rewritten = prepare_effective_args(&jdbc_args, 49152);
     assert_eq!(rewritten.host, "127.0.0.1");

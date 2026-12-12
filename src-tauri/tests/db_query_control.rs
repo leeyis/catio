@@ -5,7 +5,7 @@ use serde_json::json;
 fn args(db_type: DatabaseType) -> ConnectArgs {
     ConnectArgs { db_type, host: ":memory:".into(), port: 0, user: String::new(), database: None,
         driver_profile: None, options: None, secret: None, ssl: false, ssl_mode: None,
-        ca_cert_path: None, ssl_reject_unauthorized: None, transport: None, tls_server_name: None }
+        ca_cert_path: None, ssl_reject_unauthorized: None, transport: None, tls_server_name: None, ..Default::default() }
 }
 const LONG_SQLITE: &str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT sum(x) FROM n";
 async fn sqlite() -> Arc<ConnManager> {

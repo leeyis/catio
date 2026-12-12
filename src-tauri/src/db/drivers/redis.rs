@@ -73,14 +73,55 @@ pub struct RedisDriver {
     is_cluster: bool,
 }
 
+fn build_redis_tls_certs(args: &ConnectArgs) -> Result<Option<::redis::TlsCertificates>, DbError> {
+    let ca = args
+        .ca_cert_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mtls = args.client_mtls_paths()?;
+    if ca.is_none() && mtls.is_none() {
+        return Ok(None);
+    }
+    let root_cert = match ca {
+        Some(path) => Some(
+            std::fs::read(path)
+                .map_err(|e| DbError::ConnectFailed(format!("Cannot read Redis CA cert {path}: {e}")))?,
+        ),
+        None => None,
+    };
+    let client_tls = match mtls {
+        Some((cert_path, key_path)) => {
+            let client_cert = std::fs::read(cert_path)
+                .map_err(|e| DbError::ConnectFailed(format!("Cannot read Redis client cert {cert_path}: {e}")))?;
+            let client_key = std::fs::read(key_path)
+                .map_err(|e| DbError::ConnectFailed(format!("Cannot read Redis client key {key_path}: {e}")))?;
+            Some(::redis::ClientTlsConfig {
+                client_cert,
+                client_key,
+            })
+        }
+        None => None,
+    };
+    Ok(Some(::redis::TlsCertificates {
+        client_tls,
+        root_cert,
+    }))
+}
+
 impl RedisDriver {
     pub async fn connect(args: &ConnectArgs) -> Result<Self, DbError> {
         let host = &args.host;
         let port = args.port;
         let password = args.secret.as_deref();
         // ssl 切 rediss://;ssl_reject_unauthorized==Some(false) 时跳过证书校验。
-        let ssl = args.ssl;
+        let ssl = match args.ssl_mode.as_deref().map(|m| m.trim().to_ascii_lowercase()) {
+            Some(ref m) if m == "disable" || m == "disabled" => false,
+            Some(ref m) if !m.is_empty() => true,
+            _ => args.ssl,
+        };
         let insecure = args.ssl_reject_unauthorized == Some(false);
+        let tls_certs = if ssl { build_redis_tls_certs(args)? } else { None };
         let opts = args.options.as_deref();
         let mode = parse_redis_mode(opts);
         let nodes = option_value(opts, "nodes").unwrap_or("");
@@ -92,7 +133,7 @@ impl RedisDriver {
         match mode {
             RedisMode::Standalone => {
                 let spec = build_standalone_spec(host, port, password, ssl, insecure);
-                let mut conn = open_single(&spec.url).await?;
+                let mut conn = open_single(&spec.url, tls_certs).await?;
                 ping_single(&mut conn).await?;
                 Ok(Self { conn: Mutex::new(RedisConn::Single(conn)), default_db, is_cluster: false })
             }
@@ -105,7 +146,7 @@ impl RedisDriver {
             }
             RedisMode::Cluster => {
                 let spec = build_cluster_spec(nodes, host, port, password, ssl, insecure);
-                let mut conn = open_cluster(&spec.seed_urls).await?;
+                let mut conn = open_cluster(&spec.seed_urls, tls_certs).await?;
                 // Cluster 用 ConnectionLike 直接 PING。
                 let pong: String = ::redis::cmd("PING")
                     .query_async(&mut conn)
@@ -119,8 +160,15 @@ impl RedisDriver {
 }
 
 /// 打开一个单机 MultiplexedConnection(不含 PING)。
-async fn open_single(url: &str) -> Result<MultiplexedConnection, DbError> {
-    let client = ::redis::Client::open(url).map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+async fn open_single(
+    url: &str,
+    tls_certs: Option<::redis::TlsCertificates>,
+) -> Result<MultiplexedConnection, DbError> {
+    let client = match tls_certs {
+        Some(certs) => ::redis::Client::build_with_tls(url, certs),
+        None => ::redis::Client::open(url),
+    }
+    .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
     client
         .get_multiplexed_async_connection()
         .await
@@ -151,9 +199,17 @@ async fn open_sentinel(master_name: &str, sentinel_urls: &[String]) -> Result<Mu
 }
 
 /// 用种子节点建立 Cluster 连接。真实集群拓扑发现走 redis-rs I/O,需真机验证。
-async fn open_cluster(seed_urls: &[String]) -> Result<ClusterConnection, DbError> {
-    let client = ::redis::cluster::ClusterClient::new(seed_urls.to_vec())
-        .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+async fn open_cluster(
+    seed_urls: &[String],
+    tls_certs: Option<::redis::TlsCertificates>,
+) -> Result<ClusterConnection, DbError> {
+    let client = match tls_certs {
+        Some(certs) => ::redis::cluster::ClusterClient::builder(seed_urls.to_vec())
+            .certs(certs)
+            .build(),
+        None => ::redis::cluster::ClusterClient::new(seed_urls.to_vec()),
+    }
+    .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
     client
         .get_async_connection()
         .await

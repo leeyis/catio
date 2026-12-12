@@ -524,13 +524,27 @@ fn tool_list_connections(targets: &dyn McpTargets) -> String {
     serde_json::to_string_pretty(&json!({ "connections": arr })).unwrap_or_default()
 }
 
+async fn driver_with_id_for(
+    targets: &dyn McpTargets,
+    conns: &ConnManager,
+    conn: &str,
+) -> Result<(String, Arc<dyn Driver>), String> {
+    let conn_id = targets
+        .resolve_db(conn)
+        .ok_or_else(|| format!("connection not found: {conn}"))?;
+    let drv = conns
+        .get(&conn_id)
+        .await
+        .ok_or_else(|| format!("no active connection: {conn}"))?;
+    Ok((conn_id, drv))
+}
+
 async fn driver_for(
     targets: &dyn McpTargets,
     conns: &ConnManager,
     conn: &str,
 ) -> Result<Arc<dyn Driver>, String> {
-    let conn_id = targets.resolve_db(conn).ok_or_else(|| format!("connection not found: {conn}"))?;
-    conns.get(&conn_id).await.ok_or_else(|| format!("no active connection: {conn}"))
+    Ok(driver_with_id_for(targets, conns, conn).await?.1)
 }
 
 fn conn_arg(args: &Value) -> Result<&str, String> {
@@ -597,12 +611,28 @@ async fn tool_get_ddl(targets: &dyn McpTargets, conns: &ConnManager, args: &Valu
 
 // → driver.query(sql, maxRows) (maxRows default 200). SQL engines only —
 //   guarded against MongoDB/Redis/Elasticsearch (no raw-SQL query path).
+//   UNCONDITIONALLY read-only single statement (fail-closed): rejects writes, DDL,
+//   writable CTEs (`WITH ... AS (DELETE/UPDATE/INSERT ...) SELECT ...`), multi-statement
+//   smuggling, executable comments, and unclosed quotes regardless of connection read_only flag.
 async fn tool_query_sql(targets: &dyn McpTargets, conns: &ConnManager, args: &Value) -> Result<String, String> {
     let sql = args.get("sql").and_then(Value::as_str).ok_or("missing 'sql'")?;
     let max_rows = args.get("maxRows").and_then(Value::as_u64).unwrap_or(200) as u32;
     let driver = driver_for(targets, conns, conn_arg(args)?).await?;
     if is_non_sql_dml_engine(driver.db_type()) {
         return Err("query_sql 仅支持 SQL 引擎".into());
+    }
+    let risk = crate::db::sql::risk::classify_sql_risk(driver.db_type(), sql);
+    if risk.statement_count == 0 {
+        return Err("query_sql requires a non-empty read-only SQL statement".into());
+    }
+    if risk.statement_count > 1 {
+        return Err("query_sql only allows a single read-only SQL statement (multi-statement scripts are blocked)".into());
+    }
+    if !risk.is_read_only {
+        return Err(format!(
+            "query_sql is strictly read-only and rejected mutating or unsafe SQL: {}",
+            risk.reason
+        ));
     }
     let res = driver.query(sql, max_rows).await.map_err(|e| e.to_string())?;
     let cols: Vec<&str> = res.columns.iter().map(|c| c.name.as_str()).collect();
@@ -611,24 +641,64 @@ async fn tool_query_sql(targets: &dyn McpTargets, conns: &ConnManager, args: &Va
     })).unwrap_or_default())
 }
 
-// insert_sql / update_sql / delete_sql → keyword-checks the first token, then
-// driver.query(sql, 0); returns rowsAffected. Guarded: read-only engine
-// (capabilities().writable) + non-SQL engines (MongoDB/Redis/Elasticsearch) rejected —
-// Redis edits go through web head's db_redis_edit, not SQL DML.
+fn leading_sql_keyword(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    let start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    sql[start..i].to_ascii_uppercase()
+}
+
+// insert_sql / update_sql / delete_sql → enforces single statement + leading keyword check +
+// read-only gate (`assert_write_allowed` + `GuardedDriver`) + writable SQL engine check.
 async fn tool_write_sql(targets: &dyn McpTargets, conns: &ConnManager, args: &Value, keyword: &str) -> Result<String, String> {
     let sql = args.get("sql").and_then(Value::as_str).ok_or("missing 'sql'")?;
-    let first = sql.trim_start().split_whitespace().next().unwrap_or("").to_ascii_uppercase();
-    if first != keyword {
-        return Err(format!("this tool only runs {keyword} statements (got '{first}')"));
-    }
-    let driver = driver_for(targets, conns, conn_arg(args)?).await?;
+    let (conn_id, driver) = driver_with_id_for(targets, conns, conn_arg(args)?).await?;
     if !driver.capabilities().writable {
         return Err("read-only engine".into());
     }
     if is_non_sql_dml_engine(driver.db_type()) {
         return Err("editing via SQL DML is not supported for this engine".into());
     }
-    let res = driver.query(sql, 0).await.map_err(|e| e.to_string())?;
+    let stmts = crate::db::sql_file::split_sql_statements_for_database(sql, driver.db_type());
+    if stmts.len() != 1 {
+        return Err(format!(
+            "this tool only runs a single {keyword} statement (found {} statements)",
+            stmts.len()
+        ));
+    }
+    let first = leading_sql_keyword(&stmts[0]);
+    if first != keyword {
+        return Err(format!("this tool only runs {keyword} statements (got '{first}')"));
+    }
+    conns
+        .assert_write_allowed(&conn_id, &format!("MCP {keyword}"), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let res = driver.query(&stmts[0], 0).await.map_err(|e| e.to_string())?;
     Ok(serde_json::to_string_pretty(&json!({ "rowsAffected": res.rows_affected })).unwrap_or_default())
 }
 
@@ -797,13 +867,17 @@ async fn execute_insert_batches(
 // batches inside a Driver::exec_batch transaction when the driver supports it.
 async fn tool_insert_rows(targets: &dyn McpTargets, conns: &ConnManager, args: &Value) -> Result<String, String> {
     let parsed = parse_insert_rows_args(args)?;
-    let driver = driver_for(targets, conns, conn_arg(args)?).await?;
+    let (conn_id, driver) = driver_with_id_for(targets, conns, conn_arg(args)?).await?;
     if !driver.capabilities().writable {
         return Err("read-only engine".into());
     }
     if is_non_sql_dml_engine(driver.db_type()) {
         return Err("editing via SQL DML is not supported for this engine".into());
     }
+    conns
+        .assert_write_allowed(&conn_id, "MCP insert_rows", parsed.schema.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
 
     let db = driver.db_type();
     let has_schemas = driver.capabilities().schemas;

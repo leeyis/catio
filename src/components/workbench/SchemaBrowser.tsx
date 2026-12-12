@@ -7,7 +7,9 @@ import { Icon } from '../Icon'
 import { MetadataNodeActions, type MetadataAction } from './MetadataNodeActions'
 import { ConnGlyph, StatusDot } from '../atoms'
 import { useData } from '../../state/DataContext'
-import { readHiddenSchemas, writeHiddenSchemas } from '../../state/schemaFilter'
+import { readHiddenSchemas, resolveVisibleSchemas, writeHiddenSchemas } from '../../state/schemaFilter'
+import { subscribeDbLiveness, type DbConnectionLivenessEvent } from '../../services/dbEvents'
+import { formatUnlockCountdown, useWriteGuard } from '../dbviews/WriteUnlockModal'
 import type { Connection, SchemaNamespace, SchemaTable } from '../../services/types'
 
 export interface SchemaBrowserProps {
@@ -91,14 +93,42 @@ export interface SchemaBrowserProps {
 export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespace, onPick, onPickObject, onPin, onPinObject, active, onNewQuery, onOpenER, onOpenCompare, onOpenCommands, onNewObjectTemplate, onRefresh, onObjectAdmin, onTransferData, onExportDatabase, schemas, conn, live, refreshing, loading, collapsed, onToggleCollapse, onEditConnection, sqlActive, canSqlConsole = true, canEr = true, canStructureEdit = true, canViews = true, canFunctions = true, canDataCompare = true }: SchemaBrowserProps) {
   const { t } = useTranslation()
   const D = useData()
+  const guard = useWriteGuard()
   // Live path: render every supplied namespace; mock path: the single seeded schema (pixel-identical).
   const namespaces: SchemaNamespace[] = schemas ?? D.schema.schemas
   const [q, setQ] = useState('')
   const query = q.toLowerCase()
   const globalSearch = !!live && !!connId && !!q.trim()
 
+  // Liveness indicator updated via user-isolated `db://connection-liveness` event stream.
+  const [liveness, setLiveness] = useState<'up' | 'down'>('up')
+  useEffect(() => {
+    setLiveness('up')
+    if (!connId) return
+    let unsub: (() => void) | undefined
+    let cancelled = false
+    void subscribeDbLiveness((payload: DbConnectionLivenessEvent) => {
+      if (payload.connId !== connId) return
+      setLiveness(payload.status === 'disconnected' || payload.status === 'idle_disconnected' ? 'down' : 'up')
+    }).then(fn => {
+      if (cancelled) fn()
+      else unsub = fn
+    })
+    return () => {
+      cancelled = true
+      unsub?.()
+    }
+  }, [connId])
+
+  const guardConnId = connId ?? conn?.id ?? null
+  const roState = guardConnId
+    ? guard.getState(guardConnId, { readOnly: conn?.readOnly, isProduction: conn?.prod })
+    : null
+  const showRoStrip = Boolean(guardConnId && (conn?.readOnly || roState?.readOnly))
+
   // Schema/database visibility filter (persisted per connection). Default = show all.
-  // Users hide schemas they don't care about; the choice survives reconnects.
+  // Connection-level `visibleDatabasePatterns` whitelist filters first; the tree funnel
+  // (retaining Select All / Clear All) filters temporarily on top of the whitelist result.
   const connKey = conn?.id ?? 'demo'
   const [hidden, setHidden] = useState<Set<string>>(() => new Set(readHiddenSchemas(connKey)))
   useEffect(() => { setHidden(new Set(readHiddenSchemas(connKey))) }, [connKey])
@@ -121,7 +151,11 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
     if (next.has(name)) next.delete(name); else next.add(name)
     applyHidden(next)
   }
-  const visibleNamespaces = namespaces.filter(ns => !hidden.has(ns.name))
+  const { whitelisted: whitelistFiltered, visible: visibleNamespaces } = resolveVisibleSchemas(
+    namespaces,
+    conn?.visibleDatabasePatterns,
+    hidden,
+  )
 
   // Header: real connection when available, else the demo connection / text.
   const headerName = conn?.name ?? 'prod-orders'
@@ -163,13 +197,54 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
       <div className="db-explorer-actions">
         <button className="btn btn-secondary sm db-new-query" data-testid="wb-new-query" title={t('workbench.newQuery')} disabled={!canSqlConsole} onClick={()=>onNewQuery()}><Icon name="plus" size={14}/>{t('workbench.newQuery')}</button>
       </div>
+      {/* Neutral read-only protection / timed write-unlock countdown strip */}
+      {showRoStrip && guardConnId && (
+        <div
+          id="ro-strip"
+          data-testid="ro-strip"
+          data-unlocked={roState?.unlocked ? 'true' : 'false'}
+          className={roState?.unlocked ? 'ro-strip unlocked' : 'ro-strip'}
+        >
+          <div className="row gap6" style={{ minWidth: 0 }}>
+            <Icon
+              name={roState?.unlocked ? 'unlock' : 'lock'}
+              size={12}
+              className="ro-lock-icon"
+            />
+            <span className="ell mono" style={{ fontSize: 11 }}>
+              {roState?.unlocked
+                ? t('safety.roStripUnlocked', { time: formatUnlockCountdown(roState.remainingSecs) })
+                : t('safety.roStripLocked')}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid={roState?.unlocked ? 'ro-lock-btn' : 'ro-unlock-btn'}
+            onClick={() => {
+              if (roState?.unlocked) {
+                void guard.lockNow(guardConnId)
+              } else {
+                void guard.openUnlockModal({
+                  connId: guardConnId,
+                  connName: conn?.name,
+                  actionLabel: t('safety.manualUnlockAction'),
+                  risk: 'standard',
+                  savePassword: conn?.savePassword !== false,
+                })
+              }
+            }}
+          >
+            {roState?.unlocked ? t('safety.roStripLockBtn') : t('safety.roStripUnlockBtn')}
+          </button>
+        </div>
+      )}
       {/* search + schema/database visibility filter */}
       <div className="row gap6" style={{ margin: '0 10px 8px', position: 'relative' }}>
         <div className="row gap6" style={{ flex: 1, minWidth: 0, height: 30, padding: '0 9px', background: 'var(--surface-sunken)', border: '1px solid var(--border-hairline)', borderRadius: 9 }}>
           <Icon name="search" size={13} style={{ color: 'var(--text-faint)' }} />
           <input value={q} onChange={e => setQ(e.target.value)} placeholder={t('workbench.searchTablesViews')} style={{ flex: 1, minWidth: 0, border: 'none', outline: 'none', background: 'transparent', fontSize: 12, color: 'var(--text-primary)' }} />
         </div>
-        {namespaces.length > 1 && (
+        {whitelistFiltered.length > 1 && (
           <button className="icon-btn bare" data-testid="schema-filter-btn" title={t('workbench.filterSchemas')} aria-label={t('workbench.filterSchemas')}
             onClick={() => setFilterOpen(o => !o)} data-active={filterOpen ? '1' : undefined}
             style={{ width: 30, height: 30, flex: 'none', position: 'relative', color: hidden.size ? 'var(--accent-primary)' : 'var(--text-tertiary)' }}>
@@ -183,11 +258,11 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
               <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-tertiary)' }}>{t('workbench.filterSchemas')}</span>
               <div className="row gap8">
                 <button onClick={() => applyHidden(new Set())} style={{ border: 'none', background: 'transparent', fontSize: 11, color: 'var(--accent-primary)', cursor: 'pointer', padding: 0 }}>{t('workbench.selectAll')}</button>
-                <button onClick={() => applyHidden(new Set(namespaces.map(n => n.name)))} style={{ border: 'none', background: 'transparent', fontSize: 11, color: 'var(--text-tertiary)', cursor: 'pointer', padding: 0 }}>{t('workbench.clearAll')}</button>
+                <button onClick={() => applyHidden(new Set(whitelistFiltered.map(n => n.name)))} style={{ border: 'none', background: 'transparent', fontSize: 11, color: 'var(--text-tertiary)', cursor: 'pointer', padding: 0 }}>{t('workbench.clearAll')}</button>
               </div>
             </div>
             <div className="col scrollon" style={{ maxHeight: 264, overflowY: 'auto', padding: '4px 0' }}>
-              {namespaces.map(ns => {
+              {whitelistFiltered.map(ns => {
                 const shown = !hidden.has(ns.name)
                 return (
                   <button key={ns.name} data-testid={`schema-filter-item:${ns.name}`} onClick={() => toggleSchema(ns.name)} className="row gap8"
@@ -251,7 +326,7 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
         onClick={onEditConnection ? () => onEditConnection('transport') : undefined}
         title={onEditConnection ? t('workbench.connectedFooterEditTitle') : undefined}
       >
-        <StatusDot status="up" size={6} />
+        <StatusDot status={liveness} size={6} />
         <span className="ell" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>{live
           ? t('workbench.connectedLiveFooter', { target: conn?.name ?? conn?.engine ?? '—' })
           : t('workbench.connectedFooter')}</span>

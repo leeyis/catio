@@ -3,7 +3,7 @@ use serde_json::json;
 fn args() -> ConnectArgs {
     ConnectArgs { db_type: DatabaseType::Clickhouse, host: "127.0.0.1".into(), port: 8123, user: String::new(),
         database: None, driver_profile: None, options: None, secret: None, ssl: false,
-        ssl_mode: None, ca_cert_path: None, ssl_reject_unauthorized: None, transport: None, tls_server_name: None }
+        ssl_mode: None, ca_cert_path: None, ssl_reject_unauthorized: None, transport: None, tls_server_name: None, ..Default::default() }
 }
 #[test]
 fn http_tls_configuration_is_not_silently_ignored() {

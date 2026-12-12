@@ -79,6 +79,7 @@ const DB_LOGO: Record<string, string> = {
   sundb: 'sundb.svg',
   access: 'access.png',
   h2: 'h2.svg',
+  custom_jdbc: 'jdbc.svg',
 }
 
 /** OS id → logo file; color is present only for monochrome CSS-mask assets. */

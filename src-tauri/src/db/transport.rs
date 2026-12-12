@@ -1510,6 +1510,7 @@ mod tests {
             ssl_reject_unauthorized: Some(true),
             transport: None,
             tls_server_name: None,
+            ..Default::default()
         };
         let eff = prepare_effective_args(&base, 44444);
         assert_eq!(eff.host, "127.0.0.1");

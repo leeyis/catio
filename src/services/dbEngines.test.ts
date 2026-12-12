@@ -51,6 +51,17 @@ describe('DB_ENGINES catalog', () => {
     const missing = DB_ENGINES.filter(e => dbLogo(e.id) === null).map(e => e.id)
     expect(missing, `engines without a logo: ${missing.join(', ')}`).toEqual([])
   })
+
+  it('registers custom_jdbc while retaining all 57 existing engines', () => {
+    expect(DB_ENGINES.length).toBeGreaterThanOrEqual(58)
+    expect(findEngine('custom_jdbc')).toMatchObject({
+      id: 'custom_jdbc',
+      dbType: 'jdbc',
+      driverProfile: 'custom_jdbc',
+      group: 'jdbc',
+    })
+    expect(dbLogo('custom_jdbc')).toBe('/logos/db/jdbc.svg')
+  })
 })
 
 describe('enginesByGroup', () => {

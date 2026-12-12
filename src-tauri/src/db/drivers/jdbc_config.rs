@@ -64,6 +64,38 @@ pub fn build(profile: &str, host: &str, port: u16, database: &str) -> Result<Jdb
     Ok(JdbcTarget { url, driver_class: class.to_string() })
 }
 
+/// Build a custom JDBC target from user-supplied `custom_jdbc_url` and `custom_jdbc_class`.
+pub fn build_custom(
+    custom_url: Option<&str>,
+    custom_class: Option<&str>,
+) -> Result<JdbcTarget, DbError> {
+    let url = custom_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::ConnectFailed("Custom JDBC requires a non-empty jdbc: URL".into()))?;
+    if !url.to_ascii_lowercase().starts_with("jdbc:") {
+        return Err(DbError::ConnectFailed(
+            "Custom JDBC URL must start with 'jdbc:'".into(),
+        ));
+    }
+    let inferred = if url.to_ascii_lowercase().starts_with("jdbc:h2:") {
+        Some("org.h2.Driver")
+    } else {
+        None
+    };
+    let driver_class = custom_class
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(inferred)
+        .ok_or_else(|| {
+            DbError::ConnectFailed("Custom JDBC requires a driver class name (e.g. org.h2.Driver)".into())
+        })?;
+    Ok(JdbcTarget {
+        url: url.to_string(),
+        driver_class: driver_class.to_string(),
+    })
+}
+
 fn query_db(d: &str) -> String {
     if d.is_empty() { String::new() } else { format!("?db={d}") }
 }

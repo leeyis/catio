@@ -19,6 +19,7 @@ import {
 } from '../../services/db'
 import { isNativeFileDatabase } from '../../services/dbConnectionPolicy'
 import { enginesByGroup, findEngine, matchEngineId } from '../../services/dbEngines'
+import { parseConnectionUri } from '../../services/connectionUri'
 import {
   jdbcDriverStatus,
   downloadJdbcDriver,
@@ -348,8 +349,52 @@ export function NewConnectionModal({
   const [dbNotes, setDbNotes] = useState(editDbProfile?.notes ?? '')
   const [dbOptions, setDbOptions] = useState(editDbProfile?.options ?? '')
   const [dbSsl, setDbSsl] = useState(editDbProfile?.ssl ?? false)
+  const [dbSslMode, setDbSslMode] = useState<string>(
+    editDbProfile?.sslMode ?? (editDbProfile?.ssl ? 'require' : 'verify-full'),
+  )
   const [dbCaCertPath, setDbCaCertPath] = useState(editDbProfile?.caCertPath ?? '')
+  const [dbClientCertPath, setDbClientCertPath] = useState(editDbProfile?.clientCertPath ?? '')
+  const [dbClientKeyPath, setDbClientKeyPath] = useState(editDbProfile?.clientKeyPath ?? '')
   const [dbSslNoVerify, setDbSslNoVerify] = useState(editDbProfile?.sslRejectUnauthorized === false)
+  const [dbIsProduction, setDbIsProduction] = useState(editDbProfile?.isProduction ?? false)
+  const [dbReadOnly, setDbReadOnly] = useState(editDbProfile?.readOnly ?? false)
+  const [dbWatermark, setDbWatermark] = useState(
+    editDbProfile?.watermark ?? editDbProfile?.isProduction ?? false,
+  )
+  const [dbSavePassword, setDbSavePassword] = useState(editDbProfile?.savePassword !== false)
+  const [dbConnectTimeout, setDbConnectTimeout] = useState(
+    editDbProfile?.connectTimeoutSecs ? String(editDbProfile.connectTimeoutSecs) : '',
+  )
+  const [dbQueryTimeout, setDbQueryTimeout] = useState(
+    editDbProfile?.queryTimeoutSecs ? String(editDbProfile.queryTimeoutSecs) : '',
+  )
+  const [dbWriteTimeout, setDbWriteTimeout] = useState(
+    editDbProfile?.writeTimeoutSecs ? String(editDbProfile.writeTimeoutSecs) : '',
+  )
+  const [dbManualTxTimeout, setDbManualTxTimeout] = useState(
+    editDbProfile?.manualTransactionTimeoutSecs ? String(editDbProfile.manualTransactionTimeoutSecs) : '',
+  )
+  const [dbIdleDisconnect, setDbIdleDisconnect] = useState(
+    editDbProfile?.idleDisconnectSecs ? String(editDbProfile.idleDisconnectSecs) : '',
+  )
+  const [dbKeepaliveInterval, setDbKeepaliveInterval] = useState(
+    editDbProfile?.keepaliveIntervalSecs ? String(editDbProfile.keepaliveIntervalSecs) : '',
+  )
+  const [dbProdDatabases, setDbProdDatabases] = useState(
+    (editDbProfile?.productionDatabases ?? []).join(', '),
+  )
+  const [dbVisiblePatterns, setDbVisiblePatterns] = useState(
+    (editDbProfile?.visibleDatabasePatterns ?? []).join(', '),
+  )
+  const [dbInitScript, setDbInitScript] = useState(editDbProfile?.initScript ?? '')
+  const [dbCustomJdbcUrl, setDbCustomJdbcUrl] = useState(editDbProfile?.customJdbcUrl ?? '')
+  const [dbCustomJdbcClass, setDbCustomJdbcClass] = useState(editDbProfile?.customJdbcClass ?? '')
+  const [dbCustomJdbcJars, setDbCustomJdbcJars] = useState(
+    (editDbProfile?.customJdbcJars ?? []).join('\n'),
+  )
+  const [uriPasteOpen, setUriPasteOpen] = useState(false)
+  const [uriPasteText, setUriPasteText] = useState('')
+  const [uriPasteError, setUriPasteError] = useState<string | null>(null)
   const [dbSecret, setDbSecret] = useState('')
   const [dbConnecting, setDbConnecting] = useState(false)
   const [dbError, setDbError] = useState<string | null>(null)
@@ -539,7 +584,8 @@ export function NewConnectionModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     dbHost, dbPort, dbUser, dbDatabase, dbOptions, dbSecret,
-    dbSsl, dbCaCertPath, dbSslNoVerify,
+    dbSsl, dbSslMode, dbCaCertPath, dbClientCertPath, dbClientKeyPath, dbSslNoVerify,
+    dbCustomJdbcUrl, dbCustomJdbcClass, dbCustomJdbcJars,
     dbTransportEnabled, dbTransportMode, dbSshSource, dbSshHostId,
     dbSshHost, dbSshPort, dbSshUser, dbSshSecret, dbProxyHost, dbProxyPort, dbProxyUser, dbProxyPassword,
   ])
@@ -720,10 +766,75 @@ export function NewConnectionModal({
     return () => window.removeEventListener('mousedown', handleClickOutside)
   }, [engineOpen])
 
+  const isCustomJdbc = engine === 'custom_jdbc'
+  const isSqlServer = currentEngine?.dbType === 'sqlserver'
+
+  const handleSslModeChange = (nextMode: string) => {
+    setDbSslMode(nextMode)
+    if (nextMode === 'verify-full' || nextMode === 'verify-ca' || nextMode === 'disable') {
+      setDbSslNoVerify(false)
+    }
+  }
+
+  const handleSslNoVerifyChange = (checked: boolean) => {
+    setDbSslNoVerify(checked)
+    if (checked && (dbSslMode === 'verify-full' || dbSslMode === 'verify-ca')) {
+      setDbSslMode('require')
+    }
+  }
+
+  const applyConnectionUri = (raw: string) => {
+    const parsed = parseConnectionUri(raw)
+    if (!parsed.ok) {
+      setUriPasteError(parsed.error)
+      return
+    }
+    const v = parsed.value
+    setEngine(v.engineId)
+    setDbHost(v.host)
+    setDbPort(String(v.port))
+    if (v.user) setDbUser(v.user)
+    if (v.secret !== undefined) setDbSecret(v.secret)
+    if (v.database !== undefined) setDbDatabase(v.database)
+    if (v.options !== undefined) setDbOptions(v.options)
+    if (v.ssl !== undefined) setDbSsl(v.ssl)
+    if (v.sslMode !== undefined) handleSslModeChange(v.sslMode)
+    if (v.sslRejectUnauthorized === false) handleSslNoVerifyChange(true)
+    if (v.sslRejectUnauthorized === true) setDbSslNoVerify(false)
+    if (v.customJdbcUrl !== undefined) setDbCustomJdbcUrl(v.customJdbcUrl)
+    if (v.customJdbcClass !== undefined) setDbCustomJdbcClass(v.customJdbcClass)
+    setUriPasteError(null)
+    setUriPasteText('')
+    setUriPasteOpen(false)
+  }
+
+  function parsePositiveInt(raw: string): number | undefined {
+    const n = Number(raw.trim())
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined
+  }
+
+  function splitList(raw: string): string[] {
+    return raw
+      .split(/[\n,]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+  }
+
   function buildDbProfileForSave(): DbProfile {
     const id = editDbProfile ? editDbProfile.id : generateProfileId()
     const eng = findEngine(engine)
     const cleanTransport = currentTunnelProfile()
+    const effectiveSsl = !isFileDb && dbSsl && dbSslMode !== 'disable'
+    const prodDbs = splitList(dbProdDatabases)
+    const visiblePatterns = splitList(dbVisiblePatterns)
+    const customJars = splitList(dbCustomJdbcJars)
+    const connectTimeoutSecs = parsePositiveInt(dbConnectTimeout)
+    const queryTimeoutSecs = parsePositiveInt(dbQueryTimeout)
+    const writeTimeoutSecs = parsePositiveInt(dbWriteTimeout)
+    const manualTransactionTimeoutSecs = parsePositiveInt(dbManualTxTimeout)
+    const idleDisconnectSecs = parsePositiveInt(dbIdleDisconnect)
+    const keepaliveIntervalSecs = parsePositiveInt(dbKeepaliveInterval)
+
     return {
       id,
       ...(group ? { group } : {}),
@@ -732,15 +843,40 @@ export function NewConnectionModal({
       engineId: engine,
       ...(eng?.driverProfile ? { driverProfile: eng.driverProfile } : {}),
       host: dbHost,
-      port: isFileDb ? 0 : Number(dbPort),
+      port: isFileDb ? 0 : Number(dbPort) || 0,
       user: isFileDb ? '' : dbUser,
       ...(!isFileDb && dbDatabase ? { database: dbDatabase } : {}),
       ...(dbNotes.trim() ? { notes: dbNotes.trim() } : {}),
       ...(!isFileDb && dbOptions.trim() ? { options: dbOptions.trim() } : {}),
-      ...(!isFileDb && dbSsl ? { ssl: true } : {}),
-      ...(!isFileDb && dbSsl && dbCaCertPath.trim() ? { caCertPath: dbCaCertPath.trim() } : {}),
-      ...(!isFileDb && dbSsl && dbSslNoVerify ? { sslRejectUnauthorized: false } : {}),
+      ...(effectiveSsl ? { ssl: true } : {}),
+      ...(!isFileDb && dbSsl && dbSslMode ? { sslMode: dbSslMode } : {}),
+      ...(effectiveSsl && !webMode && dbCaCertPath.trim() ? { caCertPath: dbCaCertPath.trim() } : {}),
+      ...(effectiveSsl && !webMode && !isSqlServer && dbClientCertPath.trim()
+        ? { clientCertPath: dbClientCertPath.trim() }
+        : {}),
+      ...(effectiveSsl && !webMode && !isSqlServer && dbClientKeyPath.trim()
+        ? { clientKeyPath: dbClientKeyPath.trim() }
+        : {}),
+      ...(effectiveSsl && dbSslNoVerify && dbSslMode !== 'verify-full' && dbSslMode !== 'verify-ca'
+        ? { sslRejectUnauthorized: false }
+        : {}),
       ...(!isFileDb && cleanTransport ? { transport: cleanTransport } : {}),
+      ...(dbIsProduction ? { isProduction: true } : {}),
+      ...(dbReadOnly ? { readOnly: true } : {}),
+      ...(dbWatermark ? { watermark: true } : {}),
+      ...(!dbSavePassword ? { savePassword: false } : {}),
+      ...(prodDbs.length ? { productionDatabases: prodDbs } : {}),
+      ...(visiblePatterns.length ? { visibleDatabasePatterns: visiblePatterns } : {}),
+      ...(connectTimeoutSecs ? { connectTimeoutSecs } : {}),
+      ...(queryTimeoutSecs ? { queryTimeoutSecs } : {}),
+      ...(writeTimeoutSecs ? { writeTimeoutSecs } : {}),
+      ...(manualTransactionTimeoutSecs ? { manualTransactionTimeoutSecs } : {}),
+      ...(idleDisconnectSecs ? { idleDisconnectSecs } : {}),
+      ...(keepaliveIntervalSecs ? { keepaliveIntervalSecs } : {}),
+      ...(dbInitScript.trim() ? { initScript: dbInitScript.trim() } : {}),
+      ...(isCustomJdbc && !webMode && dbCustomJdbcUrl.trim() ? { customJdbcUrl: dbCustomJdbcUrl.trim() } : {}),
+      ...(isCustomJdbc && !webMode && dbCustomJdbcClass.trim() ? { customJdbcClass: dbCustomJdbcClass.trim() } : {}),
+      ...(isCustomJdbc && !webMode && customJars.length ? { customJdbcJars: customJars } : {}),
     }
   }
 
@@ -772,6 +908,7 @@ export function NewConnectionModal({
 
   const handleTestConnection = async () => {
     if (isFileDb && !dbHost.trim()) return
+    if (isCustomJdbc && (webMode || !dbCustomJdbcUrl.trim())) return
     setDbTested(false)
     setDbTestResult(null)
     setDbTestError(null)
@@ -804,6 +941,7 @@ export function NewConnectionModal({
 
   const handleDbSave = async (reconnectAfterSave = false) => {
     if (isFileDb && !dbHost.trim()) return
+    if (isCustomJdbc && (webMode || !dbCustomJdbcUrl.trim())) return
     const profile = buildDbProfileForSave()
     const runtimeTransport = currentRuntimeTransport()
 
@@ -881,10 +1019,10 @@ export function NewConnectionModal({
     ...(!isFileDb
       ? [
           { id: 'transport' as const, label: t('modals.tabTransport'), dot: dbTransportEnabled },
-          { id: 'ssl' as const, label: t('modals.tabSsl'), dot: dbSsl },
+          { id: 'ssl' as const, label: t('modals.tabSsl'), dot: dbSsl && dbSslMode !== 'disable' },
         ]
       : []),
-    { id: 'safety', label: t('modals.tabSafety') },
+    { id: 'safety', label: t('modals.tabSafety'), dot: dbIsProduction || dbReadOnly || dbWatermark || !dbSavePassword },
   ]
 
   return (
@@ -926,9 +1064,14 @@ export function NewConnectionModal({
           }}
         >
           <div className="col" style={{ gap: 2 }}>
-            <span style={{ fontSize: 17, fontWeight: 700, letterSpacing: '-0.3px', color: 'var(--text-primary)' }}>
-              {isEdit ? t('modals.editTitle') : t('modals.newConnection')}
-            </span>
+            <div className="row gap8" style={{ alignItems: 'center' }}>
+              <span style={{ fontSize: 17, fontWeight: 700, letterSpacing: '-0.3px', color: 'var(--text-primary)' }}>
+                {isEdit ? t('modals.editTitle') : t('modals.newConnection')}
+              </span>
+              {isEdit && kind === 'db' && dbIsProduction && (
+                <span className="tag-prod" data-testid="conn-modal-prod-badge">PROD</span>
+              )}
+            </div>
             <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>
               {isEdit ? t('modals.editSub') : t('modals.newConnectionSub')}
             </span>
@@ -1032,7 +1175,73 @@ export function NewConnectionModal({
             <div className="col gap12">
               {/* engine picker */}
               <div className="col" style={{ gap: 6 }}>
-                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.engine')}</span>
+                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.engine')}</span>
+                  <button
+                    type="button"
+                    data-testid="btn-paste-uri"
+                    className="btn btn-ghost sm"
+                    style={{ height: 22, padding: '0 6px', fontSize: 11, color: 'var(--accent-primary)' }}
+                    onClick={() => {
+                      setUriPasteOpen(o => !o)
+                      setUriPasteError(null)
+                    }}
+                  >
+                    {t('modals.pasteUri')}
+                  </button>
+                </div>
+                {uriPasteOpen && (
+                  <div
+                    data-testid="uri-paste-panel"
+                    className="col gap6"
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 10,
+                      border: '1px solid var(--border-hairline)',
+                      background: 'var(--surface-subtle)',
+                    }}
+                  >
+                    <div className="row gap6">
+                      <input
+                        data-testid="uri-paste-input"
+                        value={uriPasteText}
+                        onChange={e => {
+                          setUriPasteText(e.target.value)
+                          setUriPasteError(null)
+                        }}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            applyConnectionUri(uriPasteText)
+                          }
+                        }}
+                        placeholder={t('modals.pasteUriPlaceholder')}
+                        className="mono grow"
+                        style={{
+                          height: 32,
+                          padding: '0 10px',
+                          borderRadius: 8,
+                          border: '1px solid var(--border-hairline-alt)',
+                          backgroundColor: 'var(--surface-card)',
+                          fontSize: 12,
+                          color: 'var(--text-primary)',
+                          outline: 'none',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        data-testid="uri-paste-apply"
+                        className="btn btn-secondary sm"
+                        onClick={() => applyConnectionUri(uriPasteText)}
+                      >
+                        {t('modals.pasteUriApply')}
+                      </button>
+                    </div>
+                    {uriPasteError && (
+                      <span style={{ fontSize: 11, color: 'var(--danger-fg)' }}>{uriPasteError}</span>
+                    )}
+                  </div>
+                )}
                 <div ref={engineRef} style={{ position: 'relative' }}>
                   <button
                     type="button"
@@ -1170,7 +1379,7 @@ export function NewConnectionModal({
               </div>
 
               {/* JDBC driver card */}
-              {isJdbc && (
+              {isJdbc && !isCustomJdbc && (
                 <div className="col" style={{ gap: 8, padding: '10px 12px', borderRadius: 10, border: '1px solid var(--border-hairline)', background: 'var(--surface-subtle)' }}>
                   <div className="row" style={{ alignItems: 'center', gap: 10 }}>
                     <Icon
@@ -1254,18 +1463,63 @@ export function NewConnectionModal({
                 </label>
               </div>
 
+              {/* Custom JDBC configuration (`custom_jdbc`) */}
+              {isCustomJdbc && (
+                <div
+                  data-testid="custom-jdbc-section"
+                  className="col gap10"
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    border: '1px solid var(--border-hairline)',
+                    background: 'var(--surface-subtle)',
+                  }}
+                >
+                  {webMode ? (
+                    <span style={{ fontSize: 11.5, color: 'var(--danger-fg)' }}>
+                      {t('modals.customJdbcWebDisabled')}
+                    </span>
+                  ) : (
+                    <>
+                      <Field
+                        label={t('modals.customJdbcUrl')}
+                        value={dbCustomJdbcUrl}
+                        onChange={setDbCustomJdbcUrl}
+                        placeholder="jdbc:h2:mem:app;DB_CLOSE_DELAY=-1"
+                        mono
+                      />
+                      <Field
+                        label={t('modals.customJdbcClass')}
+                        value={dbCustomJdbcClass}
+                        onChange={setDbCustomJdbcClass}
+                        placeholder="org.h2.Driver"
+                        mono
+                      />
+                      <TextAreaField
+                        label={t('modals.customJdbcJars')}
+                        value={dbCustomJdbcJars}
+                        onChange={setDbCustomJdbcJars}
+                        placeholder="/path/to/driver.jar"
+                      />
+                    </>
+                  )}
+                </div>
+              )}
+
               {/* Endpoint fields: File DB vs Network DB */}
-              <div className="row gap10">
-                <Field
-                  label={t(isFileDb ? 'modals.fieldDatabasePath' : 'modals.fieldHost')}
-                  value={dbHost}
-                  onChange={setDbHost}
-                  placeholder={isFileDb ? t('modals.databasePathPlaceholder') : '127.0.0.1'}
-                  mono
-                  w={2}
-                />
-                {!isFileDb && <Field label={t('modals.fieldPort')} value={dbPort} onChange={setDbPort} numeric mono w={0.8} />}
-              </div>
+              {!isCustomJdbc && (
+                <div className="row gap10">
+                  <Field
+                    label={t(isFileDb ? 'modals.fieldDatabasePath' : 'modals.fieldHost')}
+                    value={dbHost}
+                    onChange={setDbHost}
+                    placeholder={isFileDb ? t('modals.databasePathPlaceholder') : '127.0.0.1'}
+                    mono
+                    w={2}
+                  />
+                  {!isFileDb && <Field label={t('modals.fieldPort')} value={dbPort} onChange={setDbPort} numeric mono w={0.8} />}
+                </div>
+              )}
 
               {isFileDb && (
                 <div className="col gap6" style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
@@ -1753,6 +2007,7 @@ export function NewConnectionModal({
               <label className="row" style={{ gap: 8, alignItems: 'center', cursor: 'pointer' }}>
                 <input
                   type="checkbox"
+                  data-testid="ssl-enable-checkbox"
                   checked={dbSsl}
                   onChange={e => setDbSsl(e.target.checked)}
                   aria-label={t('modals.fieldSsl')}
@@ -1762,33 +2017,124 @@ export function NewConnectionModal({
               </label>
               {dbSsl ? (
                 <div className="col gap10">
-                  <label className="col" style={{ gap: 5 }}>
-                    <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.fieldCaCert')}</span>
-                    <input
-                      value={dbCaCertPath}
-                      onChange={e => setDbCaCertPath(e.target.value)}
-                      placeholder={t('modals.fieldCaCertPlaceholder')}
-                      className="mono"
-                      style={{
-                        height: 36,
-                        padding: '0 12px',
-                        borderRadius: 10,
-                        border: '1px solid var(--border-hairline-alt)',
-                        backgroundColor: 'var(--surface-sunken)',
-                        fontSize: 13,
-                        color: 'var(--text-primary)',
-                        outline: 'none',
-                      }}
-                    />
-                  </label>
+                  <div className="row gap10">
+                    <label className="col" style={{ gap: 5, flex: 1 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.fieldSslMode')}</span>
+                      <select
+                        data-testid="ssl-mode-select"
+                        aria-label={t('modals.fieldSslMode')}
+                        value={dbSslMode}
+                        onChange={e => handleSslModeChange(e.target.value)}
+                        style={{
+                          height: 36,
+                          padding: '0 28px 0 10px',
+                          borderRadius: 10,
+                          border: '1px solid var(--border-hairline-alt)',
+                          backgroundColor: 'var(--surface-sunken)',
+                          fontSize: 13,
+                          color: 'var(--text-primary)',
+                          outline: 'none',
+                        }}
+                      >
+                        <option value="verify-full">verify-full</option>
+                        <option value="verify-ca">verify-ca</option>
+                        <option value="require">require</option>
+                        <option value="prefer">prefer</option>
+                        <option value="disable">disable</option>
+                      </select>
+                    </label>
+                    <label className="col" style={{ gap: 5, flex: 1 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.fieldCaCert')}</span>
+                      <input
+                        data-testid="ssl-ca-cert-input"
+                        value={dbCaCertPath}
+                        onChange={e => setDbCaCertPath(e.target.value)}
+                        disabled={dbSslMode === 'disable' || webMode}
+                        placeholder={t('modals.fieldCaCertPlaceholder')}
+                        className="mono"
+                        style={{
+                          height: 36,
+                          padding: '0 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--border-hairline-alt)',
+                          backgroundColor: 'var(--surface-sunken)',
+                          fontSize: 12.5,
+                          color: 'var(--text-primary)',
+                          outline: 'none',
+                          opacity: dbSslMode === 'disable' || webMode ? 0.55 : 1,
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="row gap10">
+                    <label className="col" style={{ gap: 5, flex: 1 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.fieldClientCert')}</span>
+                      <input
+                        data-testid="ssl-client-cert-input"
+                        value={dbClientCertPath}
+                        onChange={e => setDbClientCertPath(e.target.value)}
+                        disabled={dbSslMode === 'disable' || webMode || isSqlServer}
+                        placeholder="/path/to/client.crt"
+                        className="mono"
+                        style={{
+                          height: 36,
+                          padding: '0 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--border-hairline-alt)',
+                          backgroundColor: 'var(--surface-sunken)',
+                          fontSize: 12.5,
+                          color: 'var(--text-primary)',
+                          outline: 'none',
+                          opacity: dbSslMode === 'disable' || webMode || isSqlServer ? 0.55 : 1,
+                        }}
+                      />
+                    </label>
+                    <label className="col" style={{ gap: 5, flex: 1 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.fieldClientKey')}</span>
+                      <input
+                        data-testid="ssl-client-key-input"
+                        value={dbClientKeyPath}
+                        onChange={e => setDbClientKeyPath(e.target.value)}
+                        disabled={dbSslMode === 'disable' || webMode || isSqlServer}
+                        placeholder="/path/to/client.key"
+                        className="mono"
+                        style={{
+                          height: 36,
+                          padding: '0 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--border-hairline-alt)',
+                          backgroundColor: 'var(--surface-sunken)',
+                          fontSize: 12.5,
+                          color: 'var(--text-primary)',
+                          outline: 'none',
+                          opacity: dbSslMode === 'disable' || webMode || isSqlServer ? 0.55 : 1,
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  {isSqlServer && (
+                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                      {t('modals.sqlserverMtlsUnsupported')}
+                    </div>
+                  )}
+                  {webMode && (
+                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                      {t('modals.webCertPathDisabled')}
+                    </div>
+                  )}
+
                   <div className="col gap4">
-                    <label className="row" style={{ gap: 8, alignItems: 'center', cursor: 'pointer' }}>
+                    <label className="row" style={{ gap: 8, alignItems: 'center', cursor: dbSslMode === 'disable' ? 'not-allowed' : 'pointer' }}>
                       <input
                         type="checkbox"
+                        data-testid="ssl-no-verify-checkbox"
                         checked={dbSslNoVerify}
-                        onChange={e => setDbSslNoVerify(e.target.checked)}
+                        disabled={dbSslMode === 'disable'}
+                        onChange={e => handleSslNoVerifyChange(e.target.checked)}
                         aria-label={t('modals.fieldSslNoVerify')}
-                        style={{ cursor: 'pointer' }}
+                        style={{ cursor: dbSslMode === 'disable' ? 'not-allowed' : 'pointer' }}
                       />
                       <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t('modals.fieldSslNoVerify')}</span>
                     </label>
@@ -1805,17 +2151,139 @@ export function NewConnectionModal({
             </div>
           )}
 
-          {/* ==================== DB TAB 4: SAFETY & TIMEOUTS (SHELL) ==================== */}
+          {/* ==================== DB TAB 4: SAFETY & TIMEOUTS ==================== */}
           {kind === 'db' && dbTab === 'safety' && (
-            <div className="col gap10">
-              <div style={{ padding: '12px 14px', borderRadius: 10, border: '1px solid var(--border-hairline)', background: 'var(--surface-subtle)' }}>
-                <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-                  {t('modals.safetyShellTitle')}
+            <div className="col gap12" data-testid="safety-tab-panel">
+              <div className="row gap10">
+                <div
+                  className="row"
+                  style={{
+                    flex: 1,
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    border: '1px solid var(--border-hairline)',
+                    background: 'var(--surface-subtle)',
+                  }}
+                >
+                  <div className="col" style={{ gap: 2 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>{t('modals.safetyProdLabel')}</span>
+                    <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{t('modals.safetyProdHint')}</span>
+                  </div>
+                  <div data-testid="toggle-is-production">
+                    <Toggle
+                      on={dbIsProduction}
+                      accent
+                      ariaLabel={t('modals.safetyProdLabel')}
+                      onChange={checked => {
+                        setDbIsProduction(checked)
+                        if (checked && !dbWatermark) setDbWatermark(true)
+                      }}
+                    />
+                  </div>
                 </div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                  {t('modals.safetyShellDesc')}
+                <div
+                  className="row"
+                  style={{
+                    flex: 1,
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    border: '1px solid var(--border-hairline)',
+                    background: 'var(--surface-subtle)',
+                  }}
+                >
+                  <div className="col" style={{ gap: 2 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>{t('modals.safetyReadOnlyLabel')}</span>
+                    <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{t('modals.safetyReadOnlyHint')}</span>
+                  </div>
+                  <div data-testid="toggle-read-only">
+                    <Toggle on={dbReadOnly} accent ariaLabel={t('modals.safetyReadOnlyLabel')} onChange={setDbReadOnly} />
+                  </div>
                 </div>
               </div>
+
+              <div className="row gap10">
+                <div
+                  className="row"
+                  style={{
+                    flex: 1,
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    border: '1px solid var(--border-hairline)',
+                    background: 'var(--surface-subtle)',
+                  }}
+                >
+                  <div className="col" style={{ gap: 2 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>{t('modals.safetyWatermarkLabel')}</span>
+                    <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{t('modals.safetyWatermarkHint')}</span>
+                  </div>
+                  <div data-testid="toggle-watermark">
+                    <Toggle on={dbWatermark} accent ariaLabel={t('modals.safetyWatermarkLabel')} onChange={setDbWatermark} />
+                  </div>
+                </div>
+                {!isFileDb && (
+                  <div
+                    className="row"
+                    style={{
+                      flex: 1,
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      border: '1px solid var(--border-hairline)',
+                      background: 'var(--surface-subtle)',
+                    }}
+                  >
+                    <div className="col" style={{ gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>{t('modals.safetySavePasswordLabel')}</span>
+                      <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{t('modals.safetySavePasswordHint')}</span>
+                    </div>
+                    <div data-testid="toggle-save-password">
+                      <Toggle on={dbSavePassword} accent ariaLabel={t('modals.safetySavePasswordLabel')} onChange={setDbSavePassword} />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="row gap10">
+                <Field label={t('modals.safetyQueryTimeout')} value={dbQueryTimeout} onChange={setDbQueryTimeout} placeholder="30" numeric mono />
+                <Field label={t('modals.safetyWriteTimeout')} value={dbWriteTimeout} onChange={setDbWriteTimeout} placeholder="30" numeric mono />
+                <Field label={t('modals.safetyTxTimeout')} value={dbManualTxTimeout} onChange={setDbManualTxTimeout} placeholder="300" numeric mono />
+              </div>
+
+              <div className="row gap10">
+                <Field label={t('modals.safetyConnectTimeout')} value={dbConnectTimeout} onChange={setDbConnectTimeout} placeholder="15" numeric mono />
+                <Field label={t('modals.safetyIdleDisconnect')} value={dbIdleDisconnect} onChange={setDbIdleDisconnect} placeholder="1800" numeric mono />
+                <Field label={t('modals.safetyKeepalive')} value={dbKeepaliveInterval} onChange={setDbKeepaliveInterval} placeholder="60" numeric mono />
+              </div>
+
+              <Field
+                label={t('modals.safetyProdDatabases')}
+                value={dbProdDatabases}
+                onChange={setDbProdDatabases}
+                placeholder={t('modals.safetyProdDatabasesPlaceholder')}
+                mono
+              />
+
+              <Field
+                label={t('modals.safetyVisiblePatterns')}
+                value={dbVisiblePatterns}
+                onChange={setDbVisiblePatterns}
+                placeholder={t('modals.safetyVisiblePatternsPlaceholder')}
+                mono
+              />
+
+              <TextAreaField
+                label={t('modals.safetyInitScript')}
+                value={dbInitScript}
+                onChange={setDbInitScript}
+                placeholder={t('modals.safetyInitScriptPlaceholder')}
+              />
             </div>
           )}
 
@@ -2161,7 +2629,7 @@ export function NewConnectionModal({
               type="button"
               className="btn btn-secondary"
               onClick={handleTestConnection}
-              disabled={dbTesting || (isFileDb && !dbHost.trim())}
+              disabled={dbTesting || (isFileDb && !dbHost.trim()) || (isCustomJdbc && (webMode || !dbCustomJdbcUrl.trim()))}
             >
               {dbTesting ? (
                 <><Icon name="zap" size={15} /> {t('modals.testing')}</>
@@ -2218,11 +2686,11 @@ export function NewConnectionModal({
             {kind === 'db' ? (
               <>
                 {isEdit && isEditedDbActive && onReconnectDb && (
-                  <Btn variant="secondary" onClick={() => { void handleDbSave(true) }} disabled={dbConnecting || (isFileDb && !dbHost.trim())}>
+                  <Btn variant="secondary" onClick={() => { void handleDbSave(true) }} disabled={dbConnecting || (isFileDb && !dbHost.trim()) || (isCustomJdbc && (webMode || !dbCustomJdbcUrl.trim()))}>
                     {t('modals.saveAndReconnect')}
                   </Btn>
                 )}
-                <Btn variant="primary" icon="check" onClick={() => { void handleDbSave(false) }} disabled={dbConnecting || (isFileDb && !dbHost.trim())}>
+                <Btn variant="primary" icon="check" onClick={() => { void handleDbSave(false) }} disabled={dbConnecting || (isFileDb && !dbHost.trim()) || (isCustomJdbc && (webMode || !dbCustomJdbcUrl.trim()))}>
                   {dbConnecting ? t('modals.connecting') ?? 'Connecting…' : isEdit ? t('modals.save') : t('modals.saveAndConnect')}
                 </Btn>
               </>

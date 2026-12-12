@@ -39,3 +39,43 @@ export function writeHiddenSchemas(connKey: string, hidden: string[]): void {
     window.dispatchEvent(new CustomEvent(HIDDEN_SCHEMAS_EVENT, { detail: { connKey } }))
   }
 }
+
+/** Compile non-empty regex strings safely, ignoring malformed patterns without throwing. */
+export function compileWhitelistPatterns(patterns?: string[]): RegExp[] {
+  if (!patterns || patterns.length === 0) return []
+  const compiled: RegExp[] = []
+  for (const raw of patterns) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    try {
+      compiled.push(new RegExp(trimmed))
+    } catch {
+      // Ignore malformed user regex so schema browsing never crashes.
+    }
+  }
+  return compiled
+}
+
+/** Connection-level database/schema whitelist filter (applied BEFORE tree funnel filter). */
+export function filterSchemasByWhitelist(names: string[], patterns?: string[]): string[] {
+  const compiled = compileWhitelistPatterns(patterns)
+  if (compiled.length === 0) return names
+  return names.filter(name => compiled.some(re => re.test(name)))
+}
+
+/**
+ * Layer 1: connection-level `visibleDatabasePatterns` whitelist regexes.
+ * Layer 2: per-connection tree funnel `hidden` set applied strictly on top of whitelisted schemas.
+ */
+export function resolveVisibleSchemas<T extends { name: string }>(
+  schemas: T[],
+  whitelistPatterns: string[] | undefined,
+  hiddenSet: Set<string>,
+): { whitelisted: T[]; visible: T[] } {
+  const compiled = compileWhitelistPatterns(whitelistPatterns)
+  const whitelisted = compiled.length === 0
+    ? schemas
+    : schemas.filter(ns => compiled.some(re => re.test(ns.name)))
+  const visible = whitelisted.filter(ns => !hiddenSet.has(ns.name))
+  return { whitelisted, visible }
+}

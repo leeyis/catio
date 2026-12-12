@@ -55,6 +55,16 @@ export interface Connection {
   stats?: ConnStats
   /** 自动扫描导入的草稿连接（识别到但未验证凭证）——侧栏标「需要认证」。 */
   needsAuth?: boolean
+  /** 生产环境标记（展示细描边 PROD 徽标，零左侧竖条）。 */
+  prod?: boolean
+  /** 默认只读保护开关（Explorer 展示中性描边只读/解锁条）。 */
+  readOnly?: boolean
+  /** 生产画布半透明水印开关。 */
+  watermark?: boolean
+  /** 是否允许保存密码（false 时每次连接与解锁必询密码）。 */
+  savePassword?: boolean
+  /** 连接级可见数据库/Schema 白名单正则。 */
+  visibleDatabasePatterns?: string[]
 }
 
 // ---- Engine / OS metadata ----

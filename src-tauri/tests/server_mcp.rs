@@ -1386,3 +1386,124 @@ async fn redteam_large_dd_awk_port_mismatch_symlink_dir_and_disconnected_detache
     assert_eq!(local_rel["status"], "cancelled");
     assert_eq!(local_rel["killedConfirmed"], false);
 }
+
+#[tokio::test]
+async fn mcp_query_sql_is_unconditionally_read_only_and_write_tools_respect_read_only_gate() {
+    let (base, _addr) = start().await;
+    let admin = jar();
+    invoke(&admin, &base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
+    invoke(&admin, &base, "user_create", json!({ "username": "alice", "password": "secret123", "isAdmin": false })).await;
+    let alice = jar();
+    invoke(&alice, &base, "auth_login", json!({ "username": "alice", "password": "secret123" })).await;
+    let (_, tok) = invoke(&alice, &base, "mcp_token_get", json!({})).await;
+    let token = tok["token"].as_str().unwrap().to_string();
+
+    // 1. Writable SQLite connection (`readOnly: false`)
+    let (st, rw_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false, "readOnly": false },
+        "name": "rw-db"
+    })).await;
+    assert_eq!(st, 200, "{rw_body}");
+    let rw_conn = rw_body["connId"].as_str().unwrap().to_string();
+    let (st, _) = invoke(&alice, &base, "db_query", json!({
+        "connId": rw_conn,
+        "sql": "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"
+    })).await;
+    assert_eq!(st, 200);
+
+    // MCP `query_sql` MUST reject writes, multi-statement piggybacks, and writable CTEs EVEN on a writable DB!
+    for bad_sql in [
+        "INSERT INTO items VALUES (1, 'bad')",
+        "SELECT 1; DELETE FROM items",
+        "WITH d AS (DELETE FROM items RETURNING *) SELECT * FROM d",
+        "/* stealth */ UPDATE items SET name = 'x'",
+    ] {
+        let (st, reply) = post_mcp(&base, &token, json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "query_sql", "arguments": { "connection": "rw-db", "sql": bad_sql } }
+        })).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "query_sql MUST reject non-read-only SQL `{bad_sql}` even on rw-db: {reply}"
+        );
+    }
+
+    // Pure SELECT succeeds on `query_sql`
+    let ok = mcp_tool_call(&base, &token, "query_sql", json!({ "connection": "rw-db", "sql": "SELECT 42 AS answer" })).await;
+    assert_eq!(ok["rows"][0][0], 42);
+
+    // 2. Read-only SQLite connection (`readOnly: true`)
+    let (st, ro_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false, "readOnly": true, "isProduction": true },
+        "name": "ro-db"
+    })).await;
+    assert_eq!(st, 200, "{ro_body}");
+    let ro_conn = ro_body["connId"].as_str().unwrap().to_string();
+
+    // Temporarily unlock to create the table, then immediately re-lock
+    let (st, _) = invoke(&alice, &base, "db_unlock_writes", json!({ "connId": ro_conn, "durationSecs": 10, "reason": "seed" })).await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(&alice, &base, "db_query", json!({
+        "connId": ro_conn,
+        "sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT)"
+    })).await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(&alice, &base, "db_lock_writes", json!({ "connId": ro_conn })).await;
+    assert_eq!(st, 200);
+
+    // While locked: `insert_sql`, `update_sql`, `delete_sql`, and `insert_rows` MUST all be blocked!
+    for (tool, args) in [
+        ("insert_sql", json!({ "connection": "ro-db", "sql": "INSERT INTO orders VALUES (1, 'a')" })),
+        ("update_sql", json!({ "connection": "ro-db", "sql": "UPDATE orders SET note = 'b' WHERE id = 1" })),
+        ("delete_sql", json!({ "connection": "ro-db", "sql": "DELETE FROM orders WHERE id = 1" })),
+        ("insert_rows", json!({ "connection": "ro-db", "schema": "main", "table": "orders", "columns": ["id", "note"], "rows": [[1, "a"]] })),
+    ] {
+        let (st, reply) = post_mcp(&base, &token, json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": tool, "arguments": args }
+        })).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "MCP tool `{tool}` MUST be blocked while ro-db is locked: {reply}"
+        );
+        let msg = reply["result"]["content"][0]["text"].as_str().unwrap_or("").to_lowercase();
+        assert!(
+            msg.contains("read-only") || msg.contains("read_only") || msg.contains("只读"),
+            "MCP tool `{tool}` error should explain read-only gate, got: {msg}"
+        );
+    }
+
+    // Unlock writes -> single-statement `insert_sql` and `insert_rows` succeed, but multi-statement piggyback STILL rejected!
+    let (st, _) = invoke(&alice, &base, "db_unlock_writes", json!({ "connId": ro_conn, "durationSecs": 15, "reason": "test" })).await;
+    assert_eq!(st, 200);
+
+    let (_, multi_reply) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": { "name": "insert_sql", "arguments": { "connection": "ro-db", "sql": "INSERT INTO orders VALUES (9, 'x'); DROP TABLE orders" } }
+    })).await;
+    assert_eq!(
+        multi_reply["result"]["isError"], true,
+        "insert_sql MUST reject multi-statement piggybacks even when unlocked: {multi_reply}"
+    );
+
+    let ins = mcp_tool_call(&base, &token, "insert_sql", json!({ "connection": "ro-db", "sql": "INSERT INTO orders VALUES (1, 'from-sql')" })).await;
+    assert_eq!(ins["rowsAffected"], 1, "{ins}");
+
+    let batch = mcp_tool_call(&base, &token, "insert_rows", json!({
+        "connection": "ro-db", "schema": "main", "table": "orders",
+        "columns": ["id", "note"],
+        "rows": [[2, "from-rows"]]
+    })).await;
+    assert_eq!(batch["rowsAffected"], 1, "{batch}");
+
+    // Re-lock -> `delete_sql` is blocked again!
+    let (st, _) = invoke(&alice, &base, "db_lock_writes", json!({ "connId": ro_conn })).await;
+    assert_eq!(st, 200);
+    let (_, del_reply) = post_mcp(&base, &token, json!({
+        "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+        "params": { "name": "delete_sql", "arguments": { "connection": "ro-db", "sql": "DELETE FROM orders WHERE id = 1" } }
+    })).await;
+    assert_eq!(del_reply["result"]["isError"], true, "delete_sql must be blocked after re-lock: {del_reply}");
+}

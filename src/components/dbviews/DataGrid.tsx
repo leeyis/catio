@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
 import { Btn, IconBtn } from '../atoms'
 import { previewDml, applyEdits, queryPage, tablePreview, tableQuery, exportFile, exportXlsx, exportXlsxBytes, dbErrMsg, type EditRequest } from '../../services/db'
+import { useWriteGuard } from './WriteUnlockModal'
 import { isServer } from '../../services/transport'
 import { validBinaryHex, removeBinaryColumn } from './binaryValue'
 import type { ResultColumn, BinaryCell } from '../../services/types'
@@ -108,6 +109,7 @@ function colIcon(col: ResultColumn): string {
 
 export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones = {}, density = 'comfortable', writable = true, transactions, connId, table = connId ? '' : 'orders', schema, engine, sql, defaultNamespace, querySessionId, livePreview, loadColumnMetadata, onRefresh, truncated, loadError, resultLabel, rowKeys, keyColumn }: DataGridProps) {
   const { t } = useTranslation()
+  const writeGuard = useWriteGuard()
   const [serverColumns, setServerColumns] = useState<ResultColumn[] | null>(null)
   const [keyMetadataUnavailable, setKeyMetadataUnavailable] = useState(false)
   const columns = useMemo(() => uniqueGridColumns(serverColumns ?? inputColumns), [serverColumns, inputColumns])
@@ -1040,7 +1042,16 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
     setApplying(true)
     setApplyErr(null)
     try {
-      const affected = await applyEdits(connId ?? '', preview.reqs)
+      const outcome = await writeGuard.runGuarded(
+        {
+          connId: connId ?? '',
+          actionLabel: t('dbviews.applyChanges'),
+          risk: 'standard',
+        },
+        () => applyEdits(connId ?? '', preview.reqs),
+      )
+      if (!outcome.executed) return
+      const affected = outcome.result ?? 0
       setApplyMsg(t('dbviews.rowsAffected', { count: affected }))
       setEdits({})
       setNewRows([])

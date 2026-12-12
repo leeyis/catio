@@ -1241,3 +1241,67 @@ input[type="checkbox"]:disabled { opacity: 0.45; cursor: not-allowed; }
 .db-exp-foot.clickable:hover {
   background: var(--surface-sunken);
 }
+
+/* Restrained outline PROD badge (Vault row & Edit modal header — zero left colored stripes) */
+.tag-prod {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--danger-fg) 42%, transparent);
+  color: var(--danger-fg);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+}
+
+/* Restrained monochrome read-only strip in Explorer (neutral surface + red lock / amber unlocked icon) */
+.ro-strip {
+  margin: 0 10px 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-card);
+  color: var(--text-secondary);
+}
+.ro-strip .ro-lock-icon {
+  color: var(--danger-fg);
+  flex: none;
+}
+.ro-strip.unlocked .ro-lock-icon {
+  color: var(--signal-amber);
+}
+.ro-strip button {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  color: var(--text-primary);
+  background: var(--surface-sunken);
+  flex: none;
+}
+.ro-strip button:hover {
+  background: var(--surface-inset);
+}
+
+/* Dynamic per-connection production canvas watermark: opacity in [0.04, 0.14], pointer-events: none */
+.prod-watermark {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  overflow: hidden;
+  opacity: 0.08;
+  background-repeat: repeat;
+}

@@ -109,8 +109,9 @@ export const DB_ENGINES: DbEngine[] = [
   { id: 'databricks', dbType: 'jdbc', driverProfile: 'databricks', label: 'Databricks',    short: 'DBX',  defaultPort: 443,   group: 'jdbc' },
   { id: 'bigquery',   dbType: 'jdbc', driverProfile: 'bigquery',   label: 'Google BigQuery', short: 'BQ', defaultPort: 443,   group: 'jdbc' },
   { id: 'sundb',      dbType: 'jdbc', driverProfile: 'sundb',      label: 'SUNDB',         short: 'SUN',  defaultPort: 22581, group: 'jdbc' },
-  { id: 'access',     dbType: 'jdbc', driverProfile: 'access',     label: 'MS Access',     short: 'ACC',  defaultPort: 0,     group: 'jdbc' },
-  { id: 'h2',         dbType: 'jdbc', driverProfile: 'h2',         label: 'H2 Database',   short: 'H2',   defaultPort: 0,     group: 'jdbc' },
+  { id: 'access',      dbType: 'jdbc', driverProfile: 'access',      label: 'MS Access',     short: 'ACC',  defaultPort: 0,     group: 'jdbc' },
+  { id: 'h2',          dbType: 'jdbc', driverProfile: 'h2',          label: 'H2 Database',   short: 'H2',   defaultPort: 0,     group: 'jdbc' },
+  { id: 'custom_jdbc', dbType: 'jdbc', driverProfile: 'custom_jdbc', label: 'Custom JDBC',   short: 'JDBC', defaultPort: 0,     group: 'jdbc' },
 ]
 
 /** i18n key suffix per group (resolved as `modals.engineGroup.<key>`). */

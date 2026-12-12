@@ -229,3 +229,123 @@ async fn bob_cannot_reference_alices_ssh_host_id() {
     assert_eq!(st, 400, "bob db_connect must not reference alice's sshHostId: {body}");
     assert_eq!(body["kind"], "NotFound", "{body}");
 }
+
+#[tokio::test]
+async fn bob_cannot_unlock_lock_or_inspect_alices_read_only_connection() {
+    let base = start().await;
+    let (alice, bob) = alice_and_bob(&base).await;
+
+    let (st, body) = invoke(&alice, &base, "db_connect", json!({
+        "args": {
+            "dbType": "sqlite",
+            "host": ":memory:",
+            "port": 0,
+            "user": "",
+            "ssl": false,
+            "readOnly": true,
+            "isProduction": true
+        },
+        "name": "alice-prod"
+    })).await;
+    assert_eq!(st, 200, "{body}");
+    let alice_conn = body["connId"].as_str().unwrap().to_string();
+
+    // Bob MUST NOT unlock, lock, query state, or inspect parameters of Alice's connection.
+    for (cmd, args) in [
+        ("db_unlock_writes", json!({ "connId": alice_conn, "durationSecs": 60, "reason": "hijack" })),
+        ("db_lock_writes", json!({ "connId": alice_conn })),
+        ("db_write_unlock_state", json!({ "connId": alice_conn })),
+        ("db_connection_parameters", json!({ "connId": alice_conn })),
+    ] {
+        let (st, res) = invoke(&bob, &base, cmd, args).await;
+        assert_eq!(st, 400, "bob must be denied `{cmd}` on alice's conn: {res}");
+    }
+
+    // Alice's connection remains locked and untouched.
+    let (st, state) = invoke(&alice, &base, "db_write_unlock_state", json!({ "connId": alice_conn })).await;
+    assert_eq!(st, 200, "{state}");
+    assert_eq!(state["readOnly"], true);
+    assert_eq!(state["unlocked"], false);
+}
+
+#[tokio::test]
+async fn web_mode_blocks_host_file_db_catio_db_cert_paths_custom_jdbc_and_duckdb_external_access() {
+    let base = start().await;
+    let (alice, _bob) = alice_and_bob(&base).await;
+
+    // 1. Opening `catio.db` or arbitrary host paths via sqlite / duckdb MUST be rejected in Web mode.
+    for (db_type, bad_path) in [
+        ("sqlite", "catio.db"),
+        ("sqlite", "/etc/passwd"),
+        ("sqlite", "../catio.db"),
+        ("sqlite", "data/catio.db"),
+        ("duckdb", "catio.db"),
+        ("duckdb", "/etc/passwd"),
+        ("duckdb", "../../etc/hosts"),
+    ] {
+        let (st, body) = invoke(&alice, &base, "db_connect", json!({
+            "args": { "dbType": db_type, "host": bad_path, "port": 0, "user": "", "ssl": false }
+        })).await;
+        assert_eq!(st, 400, "web mode must reject {db_type} host path `{bad_path}`: {body}");
+        assert_eq!(body["kind"], "Unsupported", "{body}");
+    }
+
+    // 2. Host certificate paths (`caCertPath`, `clientCertPath`, `clientKeyPath`) MUST be rejected in Web mode.
+    for (field, val) in [
+        ("caCertPath", "/etc/ssl/certs/ca.pem"),
+        ("clientCertPath", "/etc/ssl/client.crt"),
+        ("clientKeyPath", "/etc/ssl/client.key"),
+    ] {
+        let mut args = json!({
+            "dbType": "postgres", "host": "127.0.0.1", "port": 5432, "user": "pg", "ssl": true
+        });
+        args.as_object_mut().unwrap().insert(field.into(), json!(val));
+        for cmd in ["db_connect", "db_test_connection", "db_test_connection_info"] {
+            let (st, body) = invoke(&alice, &base, cmd, json!({ "args": args })).await;
+            assert_eq!(st, 400, "{cmd} must reject `{field}` in web mode: {body}");
+            assert_eq!(body["kind"], "Unsupported", "{body}");
+        }
+    }
+
+    // 3. `customJdbcUrl` & `customJdbcJars` MUST be rejected in Web mode.
+    for extra in [
+        json!({ "customJdbcUrl": "jdbc:h2:mem:evil" }),
+        json!({ "customJdbcJars": ["/tmp/evil.jar"] }),
+    ] {
+        let mut args = json!({
+            "dbType": "jdbc", "host": "127.0.0.1", "port": 0, "user": "sa", "ssl": false
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            args.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+        let (st, body) = invoke(&alice, &base, "db_connect", json!({ "args": args })).await;
+        assert_eq!(st, 400, "web mode must reject custom JDBC: {body}");
+        assert_eq!(body["kind"], "Unsupported", "{body}");
+    }
+
+    // 4. DuckDB `:memory:` succeeds in Web mode with `enable_external_access = false`.
+    let (st, duck_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "duckdb", "host": ":memory:", "port": 0, "user": "", "ssl": false },
+        "name": "web-duck"
+    })).await;
+    assert_eq!(st, 200, "duckdb :memory: must succeed in web mode: {duck_body}");
+    let duck_conn = duck_body["connId"].as_str().unwrap().to_string();
+
+    // Verify `enable_external_access` setting is false AND reading host file fails!
+    let (st, setting) = invoke(&alice, &base, "db_query", json!({
+        "connId": duck_conn,
+        "sql": "SELECT current_setting('enable_external_access') AS ext"
+    })).await;
+    assert_eq!(st, 200, "{setting}");
+    let ext_val = setting["rows"][0][0].to_string();
+    assert!(
+        ext_val.contains("false"),
+        "web DuckDB must set enable_external_access = false, got: {setting}"
+    );
+
+    let (st, read_err) = invoke(&alice, &base, "db_query", json!({
+        "connId": duck_conn,
+        "sql": "SELECT * FROM read_text('/etc/hosts')"
+    })).await;
+    assert_eq!(st, 400, "web DuckDB must block host file reads: {read_err}");
+}

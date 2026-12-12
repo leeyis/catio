@@ -34,6 +34,7 @@ fn jdbc_args(env_var: &str, profile: &str) -> Option<ConnectArgs> {
         user: parts[2].into(),
         secret: Some(parts[3].into()),
         database: Some(parts[4].into()),
+        ..Default::default()
     })
 }
 

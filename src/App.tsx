@@ -11,6 +11,7 @@ import { LocalSplitTerminal } from './components/workbench/LocalSplitTerminal'
 import { SplitTerminal } from './components/workbench/SplitTerminal'
 import { VncPane } from './components/workbench/VncPane'
 import { DbWorkbench } from './components/workbench/DbWorkbench'
+import { WriteGuardProvider } from './components/dbviews/WriteUnlockModal'
 import { listQuerySessionWork } from './state/querySessionWork'
 import { hasPendingDatabaseWork as hasPendingQueryWork,hasBusyDatabaseDraftWork,useDatabaseDraftWork } from './state/databaseDraftWork'
 import { AIPanel } from './components/panels/AIPanel'
@@ -433,7 +434,7 @@ export default function App() {
         void ensureSession(tb.connId) // SSH: silent reconnect with cached creds
       } else {
         const dbp = dbProfiles.find(p => p.id === tb.connId)
-        if (dbp) void (async () => {
+        if (dbp && dbp.savePassword !== false) void (async () => {
           const sec = getSessionSecret(dbp.id) ?? (await cachedSecret(dbp.id))
           if (sec) { try { await connectDbProfile(dbp, sec) } catch { /* stays dormant until user connects */ } }
         })()
@@ -1053,25 +1054,27 @@ export default function App() {
             catch (err) { setConnectError(dbErrMsg(err)) }
             return
           }
-          // 扫描导入的 ✓authed 库：本次会话内存里存有命中密码,首连直连免再输。
-          const sess = getSessionSecret(dbp.id)
-          if (sess) {
-            try { await connectDbProfile(dbp, sess); return }
-            catch { /* 会话密钥失效则继续走缓存/提示 */ }
-          }
-          const cached = await cachedSecret(dbp.id)
-          if (cached) {
-            try { await connectDbProfile(dbp, cached); return }
-            catch (err) {
-              // The cached secret failed to connect. Surface WHY in the prompt
-              // instead of silently dropping to a blank password box (which
-              // looks like "the password was never cached"). Dev runtime w/o a
-              // backend is the one case we still fall through quietly.
-              const msg = dbErrMsg(err)
-              if (!msg.includes('Tauri runtime')) {
-                setDbPromptError(/auth|password/i.test(msg) ? t('modals.connectErrorAuth') : msg)
-                setPendingDbConnect(dbp)
-                return
+          if (dbp.savePassword !== false) {
+            // 扫描导入的 ✓authed 库：本次会话内存里存有命中密码,首连直连免再输。
+            const sess = getSessionSecret(dbp.id)
+            if (sess) {
+              try { await connectDbProfile(dbp, sess); return }
+              catch { /* 会话密钥失效则继续走缓存/提示 */ }
+            }
+            const cached = await cachedSecret(dbp.id)
+            if (cached) {
+              try { await connectDbProfile(dbp, cached); return }
+              catch (err) {
+                // The cached secret failed to connect. Surface WHY in the prompt
+                // instead of silently dropping to a blank password box (which
+                // looks like "the password was never cached"). Dev runtime w/o a
+                // backend is the one case we still fall through quietly.
+                const msg = dbErrMsg(err)
+                if (!msg.includes('Tauri runtime')) {
+                  setDbPromptError(/auth|password/i.test(msg) ? t('modals.connectErrorAuth') : msg)
+                  setPendingDbConnect(dbp)
+                  return
+                }
               }
             }
           }
@@ -1438,8 +1441,10 @@ export default function App() {
       profile.name,
     )
     setActiveDbConnection(result, profile)
-    // Auth succeeded → cache the secret (when auth + vault allow).
-    if (!isNativeFileDatabase(profile.dbType)) rememberConnSecret(profile.id, secret)
+    // Auth succeeded → cache the secret (when auth + vault allow AND profile.savePassword !== false).
+    if (!isNativeFileDatabase(profile.dbType) && profile.savePassword !== false) {
+      rememberConnSecret(profile.id, secret)
+    }
     // 扫描导入的「需要认证」草稿：首次成功登录后清除标记（不再显示徽标）。
     if (profile.needsAuth) saveDbConnection({ ...profile, needsAuth: false })
     bumpDbActive()
@@ -1456,7 +1461,12 @@ export default function App() {
       removeActiveDbConnection(a.connId)
     }
     bumpDbActive()
-    const resolvedSecret = secret ?? getSessionSecret(profile.id) ?? (await cachedSecret(profile.id)) ?? ''
+    const resolvedSecret = secret ?? (profile.savePassword !== false ? (getSessionSecret(profile.id) ?? (await cachedSecret(profile.id))) : undefined) ?? ''
+    if (!resolvedSecret && profile.savePassword === false && !isNativeFileDatabase(profile.dbType)) {
+      setDbPromptError(null)
+      setPendingDbConnect(profile)
+      return
+    }
     try {
       await connectDbProfile(profile, resolvedSecret, runtimeTransport)
     } catch (err) {
@@ -1469,6 +1479,7 @@ export default function App() {
   // connect failure (auth/timeout) is RE-THROWN so the panel can surface why,
   // instead of silently popping a password prompt with no explanation.
   async function tryConnectDbCached(profile: DbProfile): Promise<boolean> {
+    if (profile.savePassword === false) return false
     const cached = await cachedSecret(profile.id)
     if (!cached) return false
     await connectDbProfile(profile, cached)
@@ -2497,6 +2508,7 @@ export default function App() {
   }, [cur?.id])
 
   return (
+    <WriteGuardProvider>
     <div className="win">
       <TitleBar theme={theme_} onToggleTheme={() => setThemeBoth(nextTheme(theme_))}
         onOpenSettings={() => goSettings()} settingsActive={view === 'settings'} onSearch={() => {}} />
@@ -2739,7 +2751,7 @@ export default function App() {
             void rdpLaunch(d.host, d.port, d.user).catch(e => setConnectError(String((e as { message?: string } | null)?.message ?? e)))
           }}
           onConnected={(profile, secret) => {
-            if (secret) rememberConnSecret(profile.id, secret)
+            if (secret && profile.savePassword !== false) rememberConnSecret(profile.id, secret)
             bumpDbActive()
             void openConn(dbProfileToConnection(profile, true))
           }}
@@ -2893,6 +2905,7 @@ export default function App() {
 
       {locked && <AuthGate users={users} onLogin={loginUser} onCreate={createUser} onCancel={disableAuth} />}
     </div>
+    </WriteGuardProvider>
   )
 }
 

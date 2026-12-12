@@ -9,6 +9,7 @@ import { DatabaseWorkProvider,useDatabaseDraftWork,hasPendingDatabaseWork,hasBus
 import { SqlConsole, ERDiagram } from '../dbviews'
 import { CreateObjectModal } from '../dbviews/CreateObjectModal'
 import { ObjectAdminModal } from '../dbviews/ObjectAdminModal'
+import { useWriteGuard } from '../dbviews/WriteUnlockModal'
 import { DatabaseExportDialog, type DatabaseExportRequest, type DatabaseExportOutcome } from '../dbviews/DatabaseExportDialog'
 import { isServer } from '../../services/transport'
 import { DataTransferDialog, type TransferConnectionOption } from '../dbviews/DataTransferDialog'
@@ -105,6 +106,24 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
   )
   const caps: DbCapabilities = active ? active.capabilities : ALL_ENABLED
   const connId = active?.connId ?? null
+  const guard = useWriteGuard()
+  useEffect(() => {
+    if (!connId) return
+    void guard.syncState(connId, { readOnly: conn.readOnly, isProduction: conn.prod })
+  }, [connId, conn.readOnly, conn.prod, guard.syncState])
+
+  const showProdWatermark = Boolean(conn.watermark || (conn.prod && conn.watermark !== false))
+  const prodWatermarkLabel = `PROD · ${conn.name}`
+  const prodWatermarkBg = useMemo(() => {
+    const escaped = prodWatermarkLabel
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="280" height="160"><text x="14" y="96" transform="rotate(-18 140 80)" fill="#b91c1c" fill-opacity="1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600" letter-spacing="1.6">${escaped}</text></svg>`
+    return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`
+  }, [prodWatermarkLabel])
 
   // 跨库迁移的连接候选(源+目标都从这里选):全部当前活动连接,以 connId 为标识。
   // engine=dbType 用于判定目标是否支持原生 upsert(DataTransferDialog 内部用)。
@@ -430,6 +449,16 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
         schemas={connId ? namespaces : undefined} connId={connId??undefined} onLoadNamespace={metadata.loadNamespace} conn={connId ? conn : undefined} live={!!connId} loading={schemaLoading} />
       {!effectiveCollapsed&&<div role="separator" aria-orientation="vertical" aria-label={t('dbviews.resizeColumnHint')} tabIndex={0} onKeyDown={event=>{if(['ArrowLeft','ArrowRight'].includes(event.key)){event.preventDefault();setSidebarWidth(width=>Math.max(176,Math.min(360,width+(event.key==='ArrowLeft'?-12:12))))}}} onPointerDown={event=>{event.preventDefault();sidebarDrag.current={x:event.clientX,width:sidebarWidth};event.currentTarget.setPointerCapture(event.pointerId)}} onPointerMove={event=>{const drag=sidebarDrag.current;if(drag)setSidebarWidth(Math.max(176,Math.min(360,drag.width+event.clientX-drag.x)))}} onPointerUp={event=>{sidebarDrag.current=null;event.currentTarget.releasePointerCapture(event.pointerId)}} onLostPointerCapture={()=>{sidebarDrag.current=null}} style={{width:5,flex:'none',cursor:'col-resize',background:'var(--surface-subtle)'}}/>}
       <div className="col grow" style={{ minWidth: 0, minHeight: 0, overflow: 'hidden', position: 'relative' }}>
+        {showProdWatermark && (
+          <div
+            id="prod-watermark"
+            data-testid="prod-watermark"
+            data-watermark-label={prodWatermarkLabel}
+            className="prod-watermark"
+            aria-hidden="true"
+            style={{ backgroundImage: prodWatermarkBg }}
+          />
+        )}
         {commandsOpen&&shown&&<DatabaseCommandPalette commands={commands} onClose={()=>setCommandsOpen(false)}/>}
         {/* 统一 tab strip:表 / 对象 / 查询 / ER 平级,身份复用,全部保持 mounted。 */}
         {tabs.length > 0 && (
@@ -454,7 +483,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
                     onKeyDown={event=>{if(event.target!==event.currentTarget)return;if(['Enter',' '].includes(event.key)){event.preventDefault();setActiveId(tb.id)}else if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();const index=tabs.findIndex(t=>t.id===tb.id);const next=event.key==='Home'?0:event.key==='End'?tabs.length-1:(index+(event.key==='ArrowLeft'?-1:1)+tabs.length)%tabs.length;setActiveId(tabs[next].id);tabStripRef.current?.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus()}}}
                     onDoubleClick={()=>pinTab(tb.id)} onContextMenu={e => { e.preventDefault(); setTabMenu({ tabId: tb.id, x: e.clientX, y: e.clientY }) }}
                     className="db-document-tab" title={label}>
-                    <Icon name={icon} size={12} /> {sessionState && sessionState!=='idle' && <span className="dot" title={t(`dbviews.txState.${sessionState}`)} style={{background:sessionState==='failed'?'var(--danger-fg)':'var(--signal-amber)'}}/>} <span className="ell mono" style={{ maxWidth: 140,fontStyle:tb.preview?'italic':undefined }}>{label}</span>
+                    <Icon name={icon} size={12} /> {sessionState && sessionState!=='idle' && <span className="dot" title={t(`dbviews.txState.${sessionState}`)} style={{background:(sessionState==='failed'||sessionState==='autoRolledBack')?'var(--danger-fg)':'var(--signal-amber)'}}/>} <span className="ell mono" style={{ maxWidth: 140,fontStyle:tb.preview?'italic':undefined }}>{label}</span>
                     {tb.preview&&<button className="icon-btn bare" data-testid={'wbtab-pin-'+tb.id} title={t('dbviews.pinTab')} onClick={event=>{event.stopPropagation();pinTab(tb.id)}}><Icon name="pin" size={12}/></button>}
                     {drafts.some(item=>item.ownerId===workbenchId+':'+tb.id&&item.dirty)&&<span className="dot" title={t('dbviews.unsavedEdits')} style={{background:'var(--signal-amber)'}}/>}
                     <button className="icon-btn bare" data-testid={`wbtab-close-${tb.id}`} style={{ width: 18, height: 18 }} title={t('shell.close')} onClick={e => { e.stopPropagation(); closeTab(tb.id) }}><Icon name="x" size={11} /></button>
@@ -544,7 +573,19 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
             onClose={() => { setCreateObj(null); setCreateErr(null) }}
             onCreate={async sql => {
               try {
-                await runQuery(connId, sql)
+                const outcome = await guard.runGuarded(
+                  {
+                    connId,
+                    connName: conn.name,
+                    actionLabel: createObj.kind === 'view' ? t('workbench.newView') : t('workbench.newTable'),
+                    risk: 'high',
+                    readOnly: conn.readOnly,
+                    isProduction: conn.prod,
+                    savePassword: conn.savePassword,
+                  },
+                  () => runQuery(connId, sql),
+                )
+                if (!outcome.executed) return
                 setCreateObj(null)
                 setCreateErr(null)
                 refreshSchema()
@@ -564,11 +605,26 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
             onCancel={() => setAdminObj(null)}
             onConfirm={async payload => {
               const { op, objectType, schema, name } = adminObj
+              const risk = op === 'drop' || op === 'truncate' ? 'high' : 'standard'
               try {
-                if (op === 'drop') await dropObject(connId, objectType, schema, name)
-                else if (op === 'truncate') await truncateTable(connId, schema, name)
-                else if (op === 'rename') await renameObject(connId, objectType, schema, name, payload ?? '')
-                else await duplicateTableStructure(connId, schema, name, payload ?? '')
+                const outcome = await guard.runGuarded(
+                  {
+                    connId,
+                    connName: conn.name,
+                    actionLabel: `${t('workbench.objAdmin.' + op)} ${schema}.${name}`,
+                    risk,
+                    readOnly: conn.readOnly,
+                    isProduction: conn.prod,
+                    savePassword: conn.savePassword,
+                  },
+                  async () => {
+                    if (op === 'drop') await dropObject(connId, objectType, schema, name)
+                    else if (op === 'truncate') await truncateTable(connId, schema, name)
+                    else if (op === 'rename') await renameObject(connId, objectType, schema, name, payload ?? '')
+                    else await duplicateTableStructure(connId, schema, name, payload ?? '')
+                  },
+                )
+                if (!outcome.executed) return
                 setAdminObj(null)
                 const okKey = op === 'drop' ? 'okDrop' : op === 'truncate' ? 'okTruncate' : op === 'rename' ? 'okRename' : 'okDuplicate'
                 setAdminMsg({ kind: 'ok', text: t('workbench.objAdmin.' + okKey) })
@@ -603,6 +659,14 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
             onClose={() => setTransferSource(null)}
             onTransferred={count => setAdminMsg({ kind: 'ok', text: t('dbviews.transferDone', { count }) })}
           />
+        )}
+        {guard.notice && (
+          <div data-testid="db-guard-notice" className="row gap6" style={{ position: 'absolute', left: 12, bottom: adminMsg ? 58 : 12, zIndex: 82, maxWidth: 440, padding: '9px 12px', borderRadius: 10,
+            border: '1px solid var(--border-hairline)', background: 'var(--surface-card)', color: 'var(--text-primary)', fontSize: 12, boxShadow: 'var(--shadow-window)' }}>
+            <Icon name="shield" size={14} style={{ color: 'var(--signal-amber)', flex: 'none' }} />
+            <span>{guard.notice}</span>
+            <button className="icon-btn bare" style={{ width: 20, height: 20, marginLeft: 'auto' }} onClick={guard.clearNotice}><Icon name="x" size={12} /></button>
+          </div>
         )}
         {adminMsg && (
           <div data-testid="db-toast" className="row gap6" style={{ position: 'absolute', left: 12, bottom: 12, zIndex: 80, maxWidth: 420, padding: '9px 12px', borderRadius: 10,

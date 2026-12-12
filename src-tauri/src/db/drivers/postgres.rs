@@ -87,6 +87,9 @@ impl PostgresDriver {
         let mut cfg = tokio_postgres::Config::new();
         cfg.host(&args.host).port(args.port).user(&args.user).dbname(&dbname);
         if let Some(pw) = &args.secret { cfg.password(pw); }
+        if let Some(secs) = args.connect_timeout_secs.filter(|s| *s > 0) {
+            cfg.connect_timeout(std::time::Duration::from_secs(secs));
+        }
         cfg.ssl_mode(pg_ssl_mode(args));
 
         let cancel_tls = if pg_uses_tls(args) {
@@ -180,19 +183,54 @@ fn read_ca_certs(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'st
     Ok(certs)
 }
 
+/// 读取 mTLS 客户端证书链与私钥（PEM）。
+fn read_client_identity(
+    cert_path: &str,
+    key_path: &str,
+) -> Result<(Vec<rustls::pki_types::CertificateDer<'static>>, rustls::pki_types::PrivateKeyDer<'static>), String> {
+    let cert_data = std::fs::read(cert_path)
+        .map_err(|e| format!("读取客户端证书 {cert_path} 失败: {e}"))?;
+    let mut cert_reader = std::io::BufReader::new(&cert_data[..]);
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析客户端证书 {cert_path} 失败: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("客户端证书 {cert_path} 中未找到有效证书"));
+    }
+
+    let key_data = std::fs::read(key_path)
+        .map_err(|e| format!("读取客户端私钥 {key_path} 失败: {e}"))?;
+    let mut key_reader = std::io::BufReader::new(&key_data[..]);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| format!("解析客户端私钥 {key_path} 失败: {e}"))?
+        .ok_or_else(|| format!("客户端私钥 {key_path} 中未找到有效私钥"))?;
+    Ok((certs, key))
+}
+
 /// 构建 rustls `ClientConfig`：
 /// - 默认用系统/webpki 根 + 可选自定义 CA（ca_cert_path）校验服务器证书；
-/// - 当 ssl_reject_unauthorized=Some(false) 时安装跳过校验的危险验证器（内网/测试）。
+/// - 当 ssl_reject_unauthorized=Some(false) 时安装跳过校验的危险验证器（内网/测试）；
+/// - 当提供 client_cert_path + client_key_path 时配置 mTLS 双向客户端认证。
 fn build_tls_config(args: &crate::db::driver::ConnectArgs) -> Result<rustls::ClientConfig, String> {
     // 安装进程级默认 crypto provider（幂等，忽略已安装的情形）。
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    let client_auth = match args.client_mtls_paths().map_err(|e| e.to_string())? {
+        Some((cert_path, key_path)) => Some(read_client_identity(cert_path, key_path)?),
+        None => None,
+    };
+
     if pg_accepts_invalid_certs(args) {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        return Ok(rustls::ClientConfig::builder()
+        let builder = rustls::ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(no_verify::NoCertVerifier::new(provider)))
-            .with_no_client_auth());
+            .with_custom_certificate_verifier(Arc::new(no_verify::NoCertVerifier::new(provider)));
+        return match client_auth {
+            Some((certs, key)) => builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("配置 PostgreSQL mTLS 客户端证书失败: {e}")),
+            None => Ok(builder.with_no_client_auth()),
+        };
     }
 
     let mut root_store = rustls::RootCertStore::empty();
@@ -206,9 +244,13 @@ fn build_tls_config(args: &crate::db::driver::ConnectArgs) -> Result<rustls::Cli
                 .map_err(|e| format!("将 CA 证书加入信任库失败: {e}"))?;
         }
     }
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth())
+    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+    match client_auth {
+        Some((certs, key)) => builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| format!("配置 PostgreSQL mTLS 客户端证书失败: {e}")),
+        None => Ok(builder.with_no_client_auth()),
+    }
 }
 
 /// 跳过服务器证书校验的危险验证器，仅在用户显式关闭校验时使用。
@@ -522,6 +564,7 @@ mod tls_tests {
             ssl_reject_unauthorized: None,
             transport: None,
             tls_server_name: None,
+            ..Default::default()
         }
     }
 

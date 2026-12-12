@@ -12,6 +12,45 @@ pub struct MongoDriver {
     client: Client,
     /// The database selected at connect time (from ConnectArgs.database, or "test").
     default_db: String,
+    /// Temporary `0600` combined PEM file for mTLS, auto-deleted when the driver drops.
+    _mtls_pem_file: Option<tempfile::NamedTempFile>,
+}
+
+/// Write a `0600`-permission temporary combined cert+key PEM file for MongoDB mTLS.
+fn write_combined_mtls_pem(cert_path: &str, key_path: &str) -> Result<tempfile::NamedTempFile, DbError> {
+    use std::io::Write;
+    let mut combined = std::fs::read(cert_path)
+        .map_err(|e| DbError::ConnectFailed(format!("Cannot read MongoDB client cert {cert_path}: {e}")))?;
+    if !combined.ends_with(b"\n") {
+        combined.push(b'\n');
+    }
+    let key = std::fs::read(key_path)
+        .map_err(|e| DbError::ConnectFailed(format!("Cannot read MongoDB client key {key_path}: {e}")))?;
+    combined.extend_from_slice(&key);
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix("catio-mongo-mtls-")
+        .suffix(".pem")
+        .tempfile()
+        .map_err(|e| DbError::Io(format!("Cannot create temp mTLS PEM: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| DbError::Io(format!("Cannot chmod 0600 temp mTLS PEM: {e}")))?;
+    }
+    tmp.write_all(&combined)
+        .and_then(|_| tmp.flush())
+        .map_err(|e| DbError::Io(format!("Cannot write temp mTLS PEM: {e}")))?;
+    Ok(tmp)
+}
+
+fn mongo_tls_enabled(args: &ConnectArgs) -> bool {
+    match args.ssl_mode.as_deref().map(|m| m.trim().to_ascii_lowercase()) {
+        Some(ref m) if m == "disable" || m == "disabled" => false,
+        Some(ref m) if !m.is_empty() => true,
+        _ => args.ssl,
+    }
 }
 
 impl MongoDriver {
@@ -19,7 +58,45 @@ impl MongoDriver {
         // Build the URI: mongodb://[user:pw@]host:port
         let uri = build_uri(args);
 
-        let client = Client::with_uri_str(&uri).await
+        let mut opts = mongodb::options::ClientOptions::parse(&uri)
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                if is_auth_error(&msg) {
+                    DbError::AuthFailed
+                } else {
+                    DbError::ConnectFailed(msg)
+                }
+            })?;
+        if let Some(secs) = args.connect_timeout_secs.filter(|s| *s > 0) {
+            opts.connect_timeout = Some(std::time::Duration::from_secs(secs));
+            opts.server_selection_timeout = Some(std::time::Duration::from_secs(secs));
+        }
+        let mut mtls_file: Option<tempfile::NamedTempFile> = None;
+        if mongo_tls_enabled(args) {
+            let ca = args
+                .ca_cert_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let cert_key_file_path = if let Some((cert_path, key_path)) = args.client_mtls_paths()? {
+                let tmp = write_combined_mtls_pem(cert_path, key_path)?;
+                let p = tmp.path().to_path_buf();
+                mtls_file = Some(tmp);
+                Some(p)
+            } else {
+                None
+            };
+            let tls_opts = mongodb::options::TlsOptions::builder()
+                .ca_file_path(ca)
+                .cert_key_file_path(cert_key_file_path)
+                .allow_invalid_certificates(args.ssl_reject_unauthorized == Some(false))
+                .build();
+            opts.tls = Some(mongodb::options::Tls::Enabled(tls_opts));
+        }
+
+        let client = Client::with_options(opts)
             .map_err(|e| {
                 let msg = e.to_string();
                 if is_auth_error(&msg) {
@@ -46,7 +123,7 @@ impl MongoDriver {
             })?;
 
         let default_db = args.database.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "test".into());
-        Ok(Self { client, default_db })
+        Ok(Self { client, default_db, _mtls_pem_file: mtls_file })
     }
 }
 
@@ -516,6 +593,7 @@ mod uri_tests {
             ssl_reject_unauthorized: None,
             transport: None,
             tls_server_name: None,
+            ..Default::default()
         }
     }
 

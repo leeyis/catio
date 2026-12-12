@@ -1,0 +1,595 @@
+//! End-to-end tests for WU-02 `GuardedDriver` full-path read-only gate,
+//! temporary write unlock lifecycle, per-connId isolation, disconnect revocation,
+//! non-SQL engine fail-closed classification, manual transaction auto-rollback,
+//! and Web Server `/api/invoke` write branches.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use catio_lib::db::driver::{
+    connect, ConnectArgs, Driver, ErRelation, TableInfo, TableStructure,
+};
+use catio_lib::db::manager::ConnManager;
+use catio_lib::db::query_session::{TransactionAction, TransactionState};
+use catio_lib::db::safety::{ConnectionSafetyConfig, ConnectionSafetyState, GuardedDriver};
+use catio_lib::db::{result::QueryResult, DatabaseType, DbError};
+use catio_lib::server::{build_router, AppState};
+use serde_json::{json, Value};
+
+fn sqlite_args(read_only: bool) -> ConnectArgs {
+    ConnectArgs {
+        db_type: DatabaseType::Sqlite,
+        host: ":memory:".into(),
+        port: 0,
+        user: String::new(),
+        read_only,
+        is_production: read_only,
+        ..Default::default()
+    }
+}
+
+struct StubNonSqlDriver {
+    db: DatabaseType,
+}
+
+#[async_trait]
+impl Driver for StubNonSqlDriver {
+    fn db_type(&self) -> DatabaseType {
+        self.db
+    }
+    async fn test(&self) -> Result<String, DbError> {
+        Ok("stub-1.0".into())
+    }
+    async fn query(&self, _sql: &str, _max_rows: u32) -> Result<QueryResult, DbError> {
+        Ok(QueryResult {
+            binary_cells: vec![],
+            columns: vec![],
+            rows: vec![],
+            rows_affected: Some(1),
+            truncated: false,
+        })
+    }
+    async fn list_schemas(&self) -> Result<Vec<String>, DbError> {
+        Ok(vec!["default".into()])
+    }
+    async fn list_tables(&self, _schema: &str) -> Result<Vec<TableInfo>, DbError> {
+        Ok(vec![])
+    }
+    async fn table_structure(&self, _schema: &str, _table: &str) -> Result<TableStructure, DbError> {
+        Err(DbError::Unsupported("stub".into()))
+    }
+    async fn er_relations(&self, _schema: &str) -> Result<Vec<ErRelation>, DbError> {
+        Ok(vec![])
+    }
+}
+
+async fn start_web() -> String {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = AppState::new(tmp.path().to_path_buf(), tmp.path().join("data")).unwrap();
+    std::mem::forget(tmp);
+    let addr: SocketAddr = ([127, 0, 0, 1], 0).into();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    format!("http://{bound}")
+}
+
+fn jar() -> reqwest::Client {
+    reqwest::Client::builder().cookie_store(true).build().unwrap()
+}
+
+async fn invoke(cl: &reqwest::Client, base: &str, cmd: &str, args: Value) -> (u16, Value) {
+    let res = cl
+        .post(format!("{base}/api/invoke"))
+        .json(&json!({ "cmd": cmd, "args": args }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    (status, res.json::<Value>().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn guarded_driver_blocks_sql_and_non_sql_writes_and_respects_unlock_lifecycle() {
+    let mgr = ConnManager::default();
+    let raw_a = connect(&sqlite_args(false)).await.unwrap();
+    raw_a
+        .query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", 0)
+        .await
+        .unwrap();
+    raw_a
+        .query("INSERT INTO items VALUES (1, 'seed')", 0)
+        .await
+        .unwrap();
+
+    // Two distinct connIds (same engine / read-only protected) must NEVER share unlock state.
+    let raw_b = connect(&sqlite_args(false)).await.unwrap();
+    raw_b
+        .query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", 0)
+        .await
+        .unwrap();
+
+    let ro_cfg = ConnectionSafetyConfig {
+        read_only: true,
+        is_production: true,
+        ..Default::default()
+    };
+    mgr.insert_with_config("conn-a".into(), raw_a, ro_cfg.clone(), None)
+        .await;
+    mgr.insert_with_config("conn-b".into(), raw_b, ro_cfg, None)
+        .await;
+
+    // Reads are allowed while locked
+    let read_res = mgr
+        .query("conn-a", "SELECT * FROM items", 10, None, None, None)
+        .await
+        .expect("SELECT must pass on read-only connection");
+    assert_eq!(read_res.rows.len(), 1);
+
+    // Table-driven SQL write & bypass payloads must ALL return ReadOnlyBlocked while locked
+    let blocked_sqls = [
+        "INSERT INTO items VALUES (2, 'x')",
+        "UPDATE items SET name = 'hacked' WHERE id = 1",
+        "DELETE FROM items WHERE id = 1",
+        "DROP TABLE items",
+        "SELECT 1; DELETE FROM items",
+        "/* SELECT 1 */ DELETE FROM items",
+        "WITH d AS (DELETE FROM items RETURNING *) SELECT * FROM d",
+        "PRAGMA foreign_keys = OFF",
+    ];
+    for sql in blocked_sqls {
+        let err = mgr
+            .query("conn-a", sql, 10, None, None, None)
+            .await
+            .expect_err(&format!("expected ReadOnlyBlocked for `{sql}`"));
+        assert!(
+            matches!(err, DbError::ReadOnlyBlocked { ref conn_id, .. } if conn_id == "conn-a"),
+            "expected ReadOnlyBlocked for `{sql}`, got {err:?}"
+        );
+    }
+
+    // Forked query session inherits the exact same read-only lock!
+    let sess = mgr.open_query_session("conn-a").await.unwrap();
+    let fork_err = mgr
+        .query_in_session(
+            "conn-a",
+            "INSERT INTO items VALUES (9, 'forked')",
+            10,
+            None,
+            None,
+            None,
+            Some(&sess.id),
+        )
+        .await
+        .expect_err("forked query session must inherit read-only guard");
+    assert!(matches!(fork_err, DbError::ReadOnlyBlocked { .. }), "got {fork_err:?}");
+
+    let tx_err = mgr
+        .query_session_transaction("conn-a", &sess.id, TransactionAction::Begin)
+        .await
+        .expect_err("BEGIN must be blocked while read-only locked");
+    assert!(matches!(tx_err, DbError::ReadOnlyBlocked { .. }), "got {tx_err:?}");
+
+    // Unlock conn-a for 2 seconds -> conn-a writes (and forked session) succeed, conn-b stays LOCKED!
+    let unlocked = mgr
+        .unlock_writes("conn-a", 2, Some("hotfix".into()))
+        .await
+        .expect("unlock conn-a");
+    assert!(unlocked.unlocked);
+    assert!(unlocked.remaining_secs >= 1);
+
+    mgr.query(
+        "conn-a",
+        "INSERT INTO items VALUES (2, 'allowed-during-unlock')",
+        0,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("write on unlocked conn-a must succeed");
+
+    // conn-b is STILL blocked (zero cross-connId contamination)
+    let err_b = mgr
+        .query("conn-b", "INSERT INTO items VALUES (2, 'blocked')", 0, None, None, None)
+        .await
+        .expect_err("conn-b must remain locked when only conn-a is unlocked");
+    assert!(
+        matches!(err_b, DbError::ReadOnlyBlocked { ref conn_id, .. } if conn_id == "conn-b"),
+        "got {err_b:?}"
+    );
+
+    // Wait for 2s unlock lease to expire -> automatically re-locks!
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let state_after = mgr.write_unlock_state("conn-a").await.unwrap();
+    assert!(!state_after.unlocked, "grant must auto-expire after 2s");
+    let reblocked = mgr
+        .query("conn-a", "INSERT INTO items VALUES (3, 'after-expiry')", 0, None, None, None)
+        .await
+        .expect_err("writes must be blocked again after expiry");
+    assert!(matches!(reblocked, DbError::ReadOnlyBlocked { .. }), "got {reblocked:?}");
+
+    // Unlock again then disconnect -> active grant is immediately revoked!
+    let safety_handle = mgr.safety_state("conn-a").await.unwrap();
+    mgr.unlock_writes("conn-a", 60, Some("before-disconnect".into()))
+        .await
+        .unwrap();
+    assert!(safety_handle.has_active_unlock());
+    assert!(mgr.remove("conn-a").await);
+    assert!(
+        !safety_handle.has_active_unlock(),
+        "disconnect must immediately revoke active write unlock grant"
+    );
+}
+
+#[tokio::test]
+async fn guarded_driver_blocks_non_sql_writes_for_redis_mongo_and_elasticsearch() {
+    let cases: Vec<(DatabaseType, &[&str], &[&str])> = vec![
+        (
+            DatabaseType::Redis,
+            &["GET user:1", "HGETALL order:1", "CONFIG GET maxmemory"],
+            &["SET user:1 hacked", "DEL user:1", "FLUSHALL", "EVAL 'return 1' 0"],
+        ),
+        (
+            DatabaseType::Mongodb,
+            &[
+                "db.orders.find({status: 'paid'})",
+                "db.orders.aggregate([{$match: {status: 'paid'}}])",
+            ],
+            &[
+                "db.orders.insertOne({a: 1})",
+                "db.orders.deleteMany({})",
+                "db.orders.aggregate([{$out: 'evil'}])",
+                "db.orders.aggregate([{$merge: {into: 'evil'}}])",
+            ],
+        ),
+        (
+            DatabaseType::Elasticsearch,
+            &[
+                "GET /orders/_search",
+                "POST /orders/_search\n{\"query\":{\"match_all\":{}}}",
+                "POST /_sql\n{\"query\":\"SELECT * FROM orders\"}",
+                "SELECT * FROM orders",
+            ],
+            &[
+                "POST /_bulk\n{}",
+                "POST /orders/_doc\n{\"a\":1}",
+                "PUT /orders/_doc/1\n{\"a\":1}",
+                "DELETE /orders",
+            ],
+        ),
+    ];
+
+    for (db, allowed_reads, blocked_writes) in cases {
+        let safety = ConnectionSafetyState::new(
+            format!("ro-{db:?}"),
+            ConnectionSafetyConfig {
+                read_only: true,
+                is_production: true,
+                ..Default::default()
+            },
+        );
+        let guarded = GuardedDriver::new(Arc::new(StubNonSqlDriver { db }), safety);
+
+        for read in allowed_reads {
+            guarded
+                .query(read, 10)
+                .await
+                .unwrap_or_else(|e| panic!("{db:?} read `{read}` should be allowed, got {e:?}"));
+        }
+        for write in blocked_writes {
+            let err = guarded
+                .query(write, 10)
+                .await
+                .expect_err(&format!("{db:?} write `{write}` must be blocked"));
+            assert!(
+                matches!(err, DbError::ReadOnlyBlocked { .. }),
+                "{db:?} write `{write}` expected ReadOnlyBlocked, got {err:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn web_server_all_write_routes_enforce_read_only_gate() {
+    let base = start_web().await;
+    let admin = jar();
+    invoke(
+        &admin,
+        &base,
+        "auth_bootstrap",
+        json!({ "username": "admin", "password": "secret123" }),
+    )
+    .await;
+
+    // Source (writable) + Target (readOnly: true) SQLite :memory: connections
+    let (st, src_body) = invoke(
+        &admin,
+        &base,
+        "db_connect",
+        json!({
+            "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "" },
+            "name": "src-mem"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{src_body}");
+    let src_conn = src_body["connId"].as_str().unwrap().to_string();
+
+    let (st, ro_body) = invoke(
+        &admin,
+        &base,
+        "db_connect",
+        json!({
+            "args": {
+                "dbType": "sqlite",
+                "host": ":memory:",
+                "port": 0,
+                "user": "",
+                "readOnly": true,
+                "isProduction": true,
+                "initScript": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT); INSERT INTO orders VALUES (1, 'open');"
+            },
+            "name": "prod-ro"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{ro_body}");
+    let ro_conn = ro_body["connId"].as_str().unwrap().to_string();
+
+    // Seed source table for transfer test
+    invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": src_conn, "sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)" }),
+    )
+    .await;
+    invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": src_conn, "sql": "INSERT INTO orders VALUES (10, 'new')" }),
+    )
+    .await;
+
+    // Preview CSV & SQL files first so fingerprint checks pass and only ReadOnlyBlocked triggers
+    let csv_b64 = B64.encode("id,status\n2,paid\n");
+    let (st, imp_prev) = invoke(
+        &admin,
+        &base,
+        "db_import_preview_bytes",
+        json!({ "fileName": "orders.csv", "dataBase64": csv_b64 }),
+    )
+    .await;
+    assert_eq!(st, 200, "{imp_prev}");
+    let imp_fp = imp_prev["sourceFingerprint"].as_str().unwrap().to_string();
+
+    let sql_b64 = B64.encode("INSERT INTO orders VALUES (3, 'sqlfile');");
+    let (st, sql_prev) = invoke(
+        &admin,
+        &base,
+        "db_sql_file_preview_bytes",
+        json!({ "connId": ro_conn, "fileName": "seed.sql", "dataBase64": sql_b64 }),
+    )
+    .await;
+    assert_eq!(st, 200, "{sql_prev}");
+    let sql_fp = sql_prev["fingerprint"].as_str().unwrap().to_string();
+
+    let (st, sess) = invoke(
+        &admin,
+        &base,
+        "db_open_query_session",
+        json!({ "connId": ro_conn }),
+    )
+    .await;
+    assert_eq!(st, 200, "{sess}");
+    let sess_id = sess["id"].as_str().unwrap().to_string();
+
+    // Table-driven check across EVERY Web Server write branch
+    let write_routes: Vec<(&str, Value)> = vec![
+        ("db_query", json!({ "connId": ro_conn, "sql": "DELETE FROM orders WHERE id = 1" })),
+        (
+            "db_apply_edits",
+            json!({
+                "connId": ro_conn,
+                "reqs": [{
+                    "table": "orders",
+                    "kind": "update",
+                    "pk": [["id", 1]],
+                    "cells": [["status", "closed"]]
+                }]
+            }),
+        ),
+        (
+            "db_exec_batch",
+            json!({ "connId": ro_conn, "statements": ["UPDATE orders SET status = 'x' WHERE id = 1"] }),
+        ),
+        (
+            "db_drop_object",
+            json!({ "connId": ro_conn, "objectType": "TABLE", "name": "orders" }),
+        ),
+        (
+            "db_drop_table_child_object",
+            json!({ "connId": ro_conn, "objectType": "INDEX", "table": "orders", "name": "idx_none" }),
+        ),
+        (
+            "db_rename_object",
+            json!({ "connId": ro_conn, "objectType": "TABLE", "oldName": "orders", "newName": "orders_2" }),
+        ),
+        (
+            "db_truncate_table",
+            json!({ "connId": ro_conn, "table": "orders" }),
+        ),
+        (
+            "db_duplicate_table_structure",
+            json!({ "connId": ro_conn, "source": "orders", "target": "orders_copy" }),
+        ),
+        (
+            "db_save_object_source",
+            json!({ "connId": ro_conn, "kind": "view", "name": "v_orders", "source": "CREATE VIEW v_orders AS SELECT * FROM orders" }),
+        ),
+        (
+            "db_import_table_bytes",
+            json!({
+                "connId": ro_conn,
+                "table": "orders",
+                "fileName": "orders.csv",
+                "dataBase64": csv_b64,
+                "mappings": [
+                    { "sourceColumn": "id", "targetColumn": "id" },
+                    { "sourceColumn": "status", "targetColumn": "status" }
+                ],
+                "mode": "append",
+                "sourceFingerprint": imp_fp
+            }),
+        ),
+        (
+            "db_transfer_table",
+            json!({
+                "sourceConnId": src_conn,
+                "sourceTable": "orders",
+                "targetConnId": ro_conn,
+                "targetTable": "orders",
+                "mappings": [
+                    { "sourceColumn": "id", "targetColumn": "id" },
+                    { "sourceColumn": "status", "targetColumn": "status" }
+                ],
+                "mode": "append"
+            }),
+        ),
+        (
+            "db_run_sql_file_bytes",
+            json!({
+                "connId": ro_conn,
+                "fileName": "seed.sql",
+                "dataBase64": sql_b64,
+                "executionId": "exec-ro-1",
+                "expectedFingerprint": sql_fp
+            }),
+        ),
+        (
+            "db_query_session_transaction",
+            json!({ "connId": ro_conn, "querySessionId": sess_id, "action": "begin" }),
+        ),
+    ];
+
+    for (cmd, args) in write_routes {
+        let (st, body) = invoke(&admin, &base, cmd, args).await;
+        assert_eq!(st, 400, "route `{cmd}` must fail with 400 while read-only locked: {body}");
+        assert_eq!(
+            body["kind"], "ReadOnlyBlocked",
+            "route `{cmd}` must return kind=ReadOnlyBlocked: {body}"
+        );
+    }
+
+    // Unlock via Web RPC -> write succeeds -> lock via Web RPC -> blocked again
+    let (st, unlock_state) = invoke(
+        &admin,
+        &base,
+        "db_unlock_writes",
+        json!({ "connId": ro_conn, "durationSecs": 10, "reason": "web-maintenance" }),
+    )
+    .await;
+    assert_eq!(st, 200, "{unlock_state}");
+    assert_eq!(unlock_state["unlocked"], true);
+
+    let (st, upd) = invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": ro_conn, "sql": "UPDATE orders SET status = 'paid' WHERE id = 1" }),
+    )
+    .await;
+    assert_eq!(st, 200, "write after unlock must succeed: {upd}");
+
+    let (st, locked) = invoke(&admin, &base, "db_lock_writes", json!({ "connId": ro_conn })).await;
+    assert_eq!(st, 200, "{locked}");
+    assert_eq!(locked["unlocked"], false);
+
+    let (st, blocked_again) = invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": ro_conn, "sql": "DELETE FROM orders WHERE id = 1" }),
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_eq!(blocked_again["kind"], "ReadOnlyBlocked");
+}
+
+#[tokio::test]
+async fn manual_transaction_timeout_auto_rolls_back_despite_session_pings() {
+    let mgr = ConnManager::default();
+    let raw = connect(&sqlite_args(false)).await.unwrap();
+    raw.query("CREATE TABLE tx_guard (id INTEGER PRIMARY KEY)", 0)
+        .await
+        .unwrap();
+
+    let cfg = ConnectionSafetyConfig {
+        manual_transaction_timeout_secs: Some(1),
+        ..Default::default()
+    };
+    mgr.insert_with_config("tx-conn".into(), raw, cfg, None)
+        .await;
+
+    let sess = mgr.open_query_session("tx-conn").await.unwrap();
+    mgr.query_session_transaction("tx-conn", &sess.id, TransactionAction::Begin)
+        .await
+        .unwrap();
+    mgr.query_in_session(
+        "tx-conn",
+        "INSERT INTO tx_guard VALUES (42)",
+        0,
+        None,
+        None,
+        None,
+        Some(&sess.id),
+    )
+    .await
+    .unwrap();
+
+    // Keep pinging the session — ping MUST NOT extend `tx_started_at`!
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = mgr.touch_query_session("tx-conn", &sess.id).await;
+    }
+
+    let status = mgr.query_session_status("tx-conn", &sess.id).await.unwrap();
+    assert_eq!(
+        status.transaction_state,
+        TransactionState::AutoRolledBack,
+        "manual transaction must auto-rollback and report AutoRolledBack even with pings"
+    );
+
+    // Uncommitted row must be rolled back on the real SQLite database
+    let cnt = mgr
+        .query("tx-conn", "SELECT COUNT(*) FROM tx_guard", 1, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(cnt.rows[0][0], json!(0));
+}
+
+#[tokio::test]
+async fn sqlserver_mtls_fails_closed_with_unsupported() {
+    let args = ConnectArgs {
+        db_type: DatabaseType::Sqlserver,
+        host: "127.0.0.1".into(),
+        port: 1433,
+        user: "sa".into(),
+        ssl: true,
+        client_cert_path: Some("/tmp/client.crt".into()),
+        client_key_path: Some("/tmp/client.key".into()),
+        ..Default::default()
+    };
+    let err = connect(&args).await.err().expect("sqlserver mTLS must fail closed");
+    assert!(
+        matches!(err, DbError::Unsupported(_)),
+        "expected DbError::Unsupported for sqlserver mTLS, got {err:?}"
+    );
+}

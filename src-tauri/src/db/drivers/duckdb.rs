@@ -48,6 +48,11 @@ impl DuckDbDriver {
             Connection::open(&path)
                 .map_err(|e| DbError::ConnectFailed(e.to_string()))?
         };
+        if args.web_sandbox {
+            // Web Server security redline: disable DuckDB host filesystem / HTTP external access.
+            conn.execute_batch("SET enable_external_access = false")
+                .map_err(|e| DbError::ConnectFailed(format!("Failed to lock DuckDB external access: {e}")))?;
+        }
         // Validate connectivity with a trivial query
         conn.execute_batch("SELECT 1")
             .map_err(|e| DbError::ConnectFailed(e.to_string()))?;

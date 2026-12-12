@@ -37,13 +37,29 @@ impl HttpClient {
             Some(mode) if matches!(mode.as_str(), "require" | "required" | "prefer" | "preferred" | "verify-ca" | "verify-full" | "verify-identity") => true,
             Some(_) => return Err(DbError::ConnectFailed("Unknown HTTP database TLS mode".into())),
         };
-        let mut builder = Client::builder().connect_timeout(std::time::Duration::from_secs(15))
+        let connect_timeout = std::time::Duration::from_secs(
+            args.connect_timeout_secs.filter(|s| *s > 0).unwrap_or(15),
+        );
+        let mut builder = Client::builder().connect_timeout(connect_timeout)
             .danger_accept_invalid_certs(args.ssl_reject_unauthorized == Some(false));
         if secure {
             if let Some(path) = args.ca_cert_path.as_deref().filter(|s| !s.is_empty()) {
                 let bytes = std::fs::read(path).map_err(|e| DbError::ConnectFailed(format!("Cannot read CA certificate: {e}")))?;
                 let ca = reqwest::Certificate::from_pem(&bytes).map_err(|_| DbError::ConnectFailed("Invalid PEM CA certificate".into()))?;
                 builder = builder.add_root_certificate(ca);
+            }
+            if let Some((cert_path, key_path)) = args.client_mtls_paths()? {
+                let mut combined = std::fs::read(cert_path)
+                    .map_err(|e| DbError::ConnectFailed(format!("Cannot read client certificate: {e}")))?;
+                if !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+                let key_bytes = std::fs::read(key_path)
+                    .map_err(|e| DbError::ConnectFailed(format!("Cannot read client key: {e}")))?;
+                combined.extend_from_slice(&key_bytes);
+                let identity = reqwest::Identity::from_pem(&combined)
+                    .map_err(|e| DbError::ConnectFailed(format!("Invalid mTLS PEM identity: {e}")))?;
+                builder = builder.identity(identity);
             }
         }
         // Preserve original DNS hostname for TLS SNI / verify-full when tunneled over 127.0.0.1:<port>.

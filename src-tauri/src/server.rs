@@ -795,18 +795,18 @@ fn json_or_err<T: serde::Serialize>(r: Result<T, String>) -> Response {
 
 fn estr<E: std::fmt::Display>(e: E) -> String { e.to_string() }
 
-struct InvokeError {
+pub(crate) struct InvokeError {
     error: String,
     kind: Option<&'static str>,
     details: Option<Value>,
 }
 
 impl InvokeError {
-    fn structured(error: impl Into<String>, kind: &'static str, details: Value) -> Self {
+    pub(crate) fn structured(error: impl Into<String>, kind: &'static str, details: Value) -> Self {
         Self { error: error.into(), kind: Some(kind), details: Some(details) }
     }
 
-    fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self::structured("connection not found", "NotFound", json!({}))
     }
 
@@ -1012,15 +1012,111 @@ fn register_managed_transport_port(
     }
 }
 
+fn validate_and_sanitize_web_file_db(
+    st: &AppState,
+    actor: &User,
+    args: &mut ConnectArgs,
+) -> Result<(), InvokeError> {
+    if !matches!(args.db_type, crate::db::DatabaseType::Sqlite | crate::db::DatabaseType::Duckdb) {
+        return Ok(());
+    }
+    args.web_sandbox = true;
+    let raw = args.host.trim();
+    if raw.eq_ignore_ascii_case(":memory:") {
+        args.host = ":memory:".into();
+        return Ok(());
+    }
+    if raw.is_empty() {
+        return Err(DbError::Unsupported(
+            "File database path is required (use :memory: in web server mode)".into(),
+        )
+        .into());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("file:")
+        || lower.contains("catio.db")
+        || raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.contains('\0')
+        || std::path::Path::new(raw).is_absolute()
+    {
+        return Err(DbError::Unsupported(
+            "Host filesystem SQLite/DuckDB paths are disabled in web server mode; use :memory: or a simple sandbox filename".into(),
+        )
+        .into());
+    }
+    let sandbox_dir = user_data_dir(st, actor).join("databases");
+    std::fs::create_dir_all(&sandbox_dir).map_err(|e| DbError::Io(e.to_string()))?;
+    // Verify via cap-std capability directory that the entry cannot escape via symlink.
+    let cap_dir = cap_std::fs::Dir::open_ambient_dir(&sandbox_dir, cap_std::ambient_authority())
+        .map_err(|e| DbError::Io(e.to_string()))?;
+    if let Ok(meta) = cap_dir.symlink_metadata(raw) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(DbError::Unsupported(
+                "Symlinks and directories are not permitted as web sandbox databases".into(),
+            )
+            .into());
+        }
+    }
+    let canonical_dir = std::fs::canonicalize(&sandbox_dir).map_err(|e| DbError::Io(e.to_string()))?;
+    let target = canonical_dir.join(raw);
+    args.host = target.to_string_lossy().into_owned();
+    Ok(())
+}
+
+/// Web Server connection redlines (`WU-02` §4):
+/// 1. Reject server host filesystem TLS cert/key paths (`ca_cert_path`, `client_cert_path`, `client_key_path`).
+/// 2. Reject `custom_jdbc_jars`, `custom_jdbc_url`, `custom_jdbc_class`, and `driver_profile == "custom_jdbc"`.
+/// 3. Constrain `sqlite`/`duckdb` to `:memory:` or per-user `cap-std` sandbox (blocking `catio.db` and setting DuckDB `web_sandbox`).
+/// 4. Enforce SSH/Proxy transport redlines (`validate_and_sanitize_web_transport`).
+fn validate_and_sanitize_web_connect_args(
+    st: &AppState,
+    actor: &User,
+    args: &mut ConnectArgs,
+) -> Result<(), InvokeError> {
+    if args.ca_cert_path.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        || args.client_cert_path.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        || args.client_key_path.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        return Err(DbError::Unsupported(
+            "Server filesystem TLS certificate/key paths are disabled in web server mode".into(),
+        )
+        .into());
+    }
+    if !args.custom_jdbc_jars.is_empty()
+        || args.custom_jdbc_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        || args.custom_jdbc_class.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        || args
+            .driver_profile
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("custom_jdbc"))
+    {
+        return Err(DbError::Unsupported(
+            "Custom JDBC URLs and server JAR paths are disabled in web server mode".into(),
+        )
+        .into());
+    }
+    validate_and_sanitize_web_file_db(st, actor, args)?;
+    validate_and_sanitize_web_transport(st, actor, &args.host, args.port, &mut args.transport)?;
+    Ok(())
+}
+
 /// Dispatch one `invoke(cmd, args)` to the shared core. Mirrors the Tauri command bodies.
 async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result<Value, InvokeError> {
     let conns = st.conns.as_ref();
     // ── Ownership gate ──────────────────────────────────────────────────────────────
-    // Any command that references a live `connId`/`sessionId` must be issued by the OWNER of that
-    // resource (admins may use any). Centralized here so every db/ssh/sftp op is covered uniformly
-    // and a crafted id (the ids are guessable counters) can't reach another user's connection.
+    // Any command that references a live `connId`/`sessionId` (top-level or nested under `req`)
+    // must be issued by the OWNER of that resource (admins may use any). Centralized here so every
+    // db/ssh/sftp op is covered uniformly and a crafted id can't reach another user's connection.
     for field in ["connId", "sourceConnId", "targetConnId"] {
         if let Some(conn_id) = args.get(field).and_then(Value::as_str) {
+            if !owns_resource(&st.conn_owners, conn_id, actor) {
+                return Err(InvokeError::not_found());
+            }
+        }
+        if let Some(conn_id) = args.get("req").and_then(|r| r.get(field)).and_then(Value::as_str) {
             if !owns_resource(&st.conn_owners, conn_id, actor) {
                 return Err(InvokeError::not_found());
             }
@@ -1036,16 +1132,20 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         // ── Connection lifecycle ────────────────────────────────────────────────
         "db_connect" => {
             let mut a: ConnectArgs = from_arg(&args, "args")?;
-            validate_and_sanitize_web_transport(st, actor, &a.host, a.port, &mut a.transport)?;
+            validate_and_sanitize_web_connect_args(st, actor, &mut a)?;
             let dir = user_data_dir(st, actor);
             let _ = std::fs::create_dir_all(&dir);
             let managed = driver::connect_managed(&a, Some(dir.as_path())).await?;
             register_managed_transport_port(st, actor, &managed);
             let drv: Arc<dyn driver::Driver> = Arc::new(managed);
             let version = drv.test().await?;
+            commands::run_init_script(drv.as_ref(), &a).await?;
             let caps = drv.capabilities();
             let id = WEB_CONN_IDS.next();
-            conns.insert(id.clone(), drv).await;
+            let liveness_sink: Arc<dyn crate::events::EventSink> = Arc::new(
+                crate::server_ws::OwnedWsEventSink::new(st.ws.clone(), actor.id.to_string()),
+            );
+            conns.insert_from_args(id.clone(), drv, &a, Some(liveness_sink)).await;
             st.conn_owners.lock().unwrap().insert(id.clone(), actor.id); // record owner for the gate
             // MCP meta: the display name is a top-level sibling of `args` (sent only by the server
             // frontend; desktop ignores it); the engine string comes from the inner ConnectArgs.
@@ -1056,7 +1156,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         }
         "db_test_connection" => {
             let mut a: ConnectArgs = from_arg(&args, "args")?;
-            validate_and_sanitize_web_transport(st, actor, &a.host, a.port, &mut a.transport)?;
+            validate_and_sanitize_web_connect_args(st, actor, &mut a)?;
             let dir = user_data_dir(st, actor);
             let _ = std::fs::create_dir_all(&dir);
             let started = Instant::now();
@@ -1067,6 +1167,43 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             drop(managed);
             tokio::task::yield_now().await;
             Ok(json!({ "version": version, "latencyMs": started.elapsed().as_millis() as u64 }))
+        }
+        "db_test_connection_info" => {
+            let mut a: ConnectArgs = from_arg(&args, "args")?;
+            validate_and_sanitize_web_connect_args(st, actor, &mut a)?;
+            let dir = user_data_dir(st, actor);
+            let _ = std::fs::create_dir_all(&dir);
+            to_json_val(commands::db_test_connection_info_core(a, Some(dir.as_path())).await?)
+        }
+        "db_change_expired_password" => {
+            let mut a: ConnectArgs = from_arg(&args, "args")?;
+            validate_and_sanitize_web_connect_args(st, actor, &mut a)?;
+            let new_password = require(&args, "newPassword")?.to_string();
+            let dir = user_data_dir(st, actor);
+            let _ = std::fs::create_dir_all(&dir);
+            let msg = commands::db_change_expired_password_core(a, new_password, Some(dir.as_path())).await?;
+            Ok(Value::String(msg))
+        }
+        "db_unlock_writes" => {
+            let conn_id = require(&args, "connId")?;
+            let duration_secs = args
+                .get("durationSecs")
+                .and_then(Value::as_u64)
+                .ok_or("`durationSecs` required")?;
+            let reason = opt_str(&args, "reason").map(str::to_string);
+            to_json_val(conns.unlock_writes(conn_id, duration_secs, reason).await?)
+        }
+        "db_lock_writes" => {
+            let conn_id = require(&args, "connId")?;
+            to_json_val(conns.lock_writes(conn_id).await?)
+        }
+        "db_write_unlock_state" => {
+            let conn_id = require(&args, "connId")?;
+            to_json_val(conns.write_unlock_state(conn_id).await?)
+        }
+        "db_connection_parameters" => {
+            let conn_id = require(&args, "connId")?;
+            to_json_val(conns.connection_parameters(conn_id).await?)
         }
         "db_test_transport" => {
             let transport_val: crate::db::transport::DbTransportConfig = from_arg(&args, "transport")?;
@@ -1234,12 +1371,17 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             Ok(Value::String(commands::build_sql(drv.db_type(), &req)?))
         }
         "db_apply_edits" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            let conn_id = require(&args, "connId")?;
             let reqs: Vec<EditRequest> = from_arg(&args, "reqs")?;
+            let target_schema = reqs.first().and_then(|r| r.schema.as_deref());
+            conns.assert_write_allowed(conn_id, "apply grid edits", target_schema).await?;
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
             Ok(json!(crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await?))
         }
         "db_exec_batch" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            let conn_id = require(&args, "connId")?;
+            conns.assert_write_allowed(conn_id, "execute batch statements", None).await?;
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
             if !drv.capabilities().writable { return Err(InvokeError::structured("read-only engine", "Unsupported", json!({}))); }
             if matches!(drv.db_type(), crate::db::DatabaseType::Mongodb | crate::db::DatabaseType::Elasticsearch | crate::db::DatabaseType::Redis) {
                 return Err(InvokeError::structured("transactional batch execution is not supported for this engine", "Unsupported", json!({})));
@@ -1251,7 +1393,9 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         }
         "db_redis_edit" => {
             use crate::db::drivers::redis_command::{argv_to_command_string, build_confirmed_edit_argv, rows_affected_from_result};
-            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            let conn_id = require(&args, "connId")?;
+            conns.assert_write_allowed(conn_id, "redis edit", None).await?;
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
             if drv.db_type() != crate::db::DatabaseType::Redis {
                 return Err(InvokeError::structured("db_redis_edit 仅支持 Redis 引擎", "Unsupported", json!({})));
             }
@@ -1280,7 +1424,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         }
 
         "db_sql_file_preview_bytes" | "db_run_sql_file_bytes" => {
-            crate::server_sql_file::handle(st,&actor.id.to_string(),cmd=="db_run_sql_file_bytes",args).await.map_err(InvokeError::from)
+            crate::server_sql_file::handle(st, &actor.id.to_string(), cmd == "db_run_sql_file_bytes", args).await
         }
         "db_cancel_sql_file" => {
             st.sql_files.cancel(require(&args,"connId")?,require(&args,"executionId")?)?;
@@ -1303,9 +1447,12 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             if cmd == "db_import_preview_bytes" {
                 return to_json_val(crate::db::write_ops::import_preview_with_options(name, &bytes, options.as_ref())?);
             }
-            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema");
+            conns.assert_write_allowed(conn_id, "import table", schema).await?;
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
             let mappings = from_arg::<Vec<crate::db::table_import::ImportColumnMapping>>(&args, "mappings")?;
-            let result = crate::db::write_ops::import_bytes_reviewed(drv.as_ref(), opt_str(&args, "schema"),
+            let result = crate::db::write_ops::import_bytes_reviewed(drv.as_ref(), schema,
                 require(&args, "table")?, name, &bytes, &mappings, require(&args, "mode")?,
                 u32_or(&args, "batchSize", 500) as usize,
                 args.get("allowDestructive").and_then(Value::as_bool).unwrap_or(false), options.as_ref(), fingerprint.as_deref()).await?;
@@ -1314,10 +1461,11 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         "db_transfer_table" => {
             let source_id = require(&args, "sourceConnId")?;
             let target_id = require(&args, "targetConnId")?;
-            let source = conns.get(source_id).await.ok_or_else(InvokeError::not_found)?;
-            let target = conns.get(target_id).await.ok_or_else(InvokeError::not_found)?;
             let source_schema = opt_str(&args, "sourceSchema");
             let target_schema = opt_str(&args, "targetSchema");
+            conns.assert_write_allowed(target_id, "transfer table to target", target_schema).await?;
+            let source = conns.get(source_id).await.ok_or_else(InvokeError::not_found)?;
+            let target = conns.get(target_id).await.ok_or_else(InvokeError::not_found)?;
             let source_table = require(&args, "sourceTable")?;
             let target_table = require(&args, "targetTable")?;
             if source_id == target_id && source_schema == target_schema && source_table == target_table {

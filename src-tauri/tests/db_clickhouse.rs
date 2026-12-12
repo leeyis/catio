@@ -22,6 +22,7 @@ fn ch_args() -> Option<ConnectArgs> {
         ssl_mode: None,
         ca_cert_path: None,
         ssl_reject_unauthorized: None, transport: None, tls_server_name: None,
+        ..Default::default()
     })
 }
 

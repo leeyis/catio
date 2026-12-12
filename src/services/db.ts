@@ -85,13 +85,103 @@ export interface DbConnectArgs {
   sslMode?: string
   /** 自定义 CA 证书 PEM 文件路径(校验私有/自签 CA 颁发的服务器证书)。非敏感,可入档案。 */
   caCertPath?: string
+  /** 客户端证书 PEM 路径（mTLS，仅 Desktop）。 */
+  clientCertPath?: string
+  /** 客户端私钥 PEM 路径（mTLS，仅 Desktop）。 */
+  clientKeyPath?: string
   /** 是否校验服务器证书。缺省/true=校验;false=接受无效证书(内网/测试)。 */
   sslRejectUnauthorized?: boolean
   /** 可选传输层配置（SSH 隧道 / SOCKS5 / HTTP CONNECT）。 */
   transport?: DbTransportConfig
   /** 内部逻辑 TLS SNI 主机名（隧道重写 host=127.0.0.1 前保留原域名）。 */
   tlsServerName?: string
+  /** 默认只读保护（后端 GuardedDriver 强制拦截写操作）。 */
+  readOnly?: boolean
+  /** 生产环境标记（Vault PROD 标 + 可选画布水印）。 */
+  isProduction?: boolean
+  /** 生产数据库名单（命中该库名时强制只读）。 */
+  productionDatabases?: string[]
+  /** 是否允许保存密码到凭据库（false 时必询密码、不写 Keychain）。 */
+  savePassword?: boolean
+  /** 连接建立超时（秒）。 */
+  connectTimeoutSecs?: number
+  /** 查询超时（秒，仅透传给支持原生取消的引擎）。 */
+  queryTimeoutSecs?: number
+  /** 写入超时（秒，超时返 WriteTimeoutUnknownOutcome）。 */
+  writeTimeoutSecs?: number
+  /** 手动事务超时（秒，默认 300s，不受 ping 刷新，超时自动 ROLLBACK）。 */
+  manualTransactionTimeoutSecs?: number
+  /** 空闲自动断连时间（秒，排除有活跃会话的连接）。 */
+  idleDisconnectSecs?: number
+  /** 保活探测周期（秒）。 */
+  keepaliveIntervalSecs?: number
+  /** 连接建立后自动执行的初始化 SQL。 */
+  initScript?: string
+  /** 连接级可见数据库/Schema 白名单正则。 */
+  visibleDatabasePatterns?: string[]
+  /** 自定义 JDBC URL（仅 Desktop）。 */
+  customJdbcUrl?: string
+  /** 自定义 JDBC 驱动类名（仅 Desktop）。 */
+  customJdbcClass?: string
+  /** 自定义 JDBC JAR 路径列表（仅 Desktop）。 */
+  customJdbcJars?: string[]
   secret?: string
+}
+
+export interface WriteUnlockState {
+  connId: string
+  readOnly: boolean
+  isProduction: boolean
+  unlocked: boolean
+  remainingSecs: number
+  expiresAtUnixMs: number | null
+  reason: string | null
+  auditId: string | null
+}
+
+export interface ConnectionParameterItem {
+  name: string
+  value: string
+}
+
+export interface ConnectionParametersInfo {
+  connId: string
+  dbType: DbType
+  driverProfile?: string | null
+  host: string
+  port: number
+  user: string
+  database?: string | null
+  ssl: boolean
+  sslMode?: string | null
+  readOnly: boolean
+  isProduction: boolean
+  productionDatabases: string[]
+  connectTimeoutSecs?: number | null
+  queryTimeoutSecs?: number | null
+  writeTimeoutSecs?: number | null
+  manualTransactionTimeoutSecs?: number | null
+  idleDisconnectSecs?: number | null
+  keepaliveIntervalSecs?: number | null
+  visibleDatabasePatterns: string[]
+  serverParameters: ConnectionParameterItem[]
+}
+
+export interface ConnectionTestInfoEntry {
+  key: string
+  value: string
+}
+
+export interface ConnectionTestInfo {
+  version: string
+  latencyMs: number
+  dbType: DbType
+  capabilities: DbCapabilities
+  readOnly: boolean
+  isProduction: boolean
+  tlsActive: boolean
+  mtlsConfigured: boolean
+  serverInfo: ConnectionTestInfoEntry[]
 }
 
 export interface DbCapabilities {
@@ -228,7 +318,23 @@ export function dbConnectArgsFromProfile(
   secret?: string,
   runtimeTransport?: DbTransportConfig,
 ): DbConnectArgs {
-  if (isNativeFileDatabase(profile.dbType)) return { dbType: profile.dbType, host: profile.host, port: 0, user: '' }
+  const sharedSafety: Partial<DbConnectArgs> = {
+    ...(profile.readOnly ? { readOnly: true } : {}),
+    ...(profile.isProduction ? { isProduction: true } : {}),
+    ...(profile.productionDatabases?.length ? { productionDatabases: profile.productionDatabases } : {}),
+    ...(profile.savePassword === false ? { savePassword: false } : {}),
+    ...(profile.connectTimeoutSecs ? { connectTimeoutSecs: profile.connectTimeoutSecs } : {}),
+    ...(profile.queryTimeoutSecs ? { queryTimeoutSecs: profile.queryTimeoutSecs } : {}),
+    ...(profile.writeTimeoutSecs ? { writeTimeoutSecs: profile.writeTimeoutSecs } : {}),
+    ...(profile.manualTransactionTimeoutSecs ? { manualTransactionTimeoutSecs: profile.manualTransactionTimeoutSecs } : {}),
+    ...(profile.idleDisconnectSecs ? { idleDisconnectSecs: profile.idleDisconnectSecs } : {}),
+    ...(profile.keepaliveIntervalSecs ? { keepaliveIntervalSecs: profile.keepaliveIntervalSecs } : {}),
+    ...(profile.initScript?.trim() ? { initScript: profile.initScript } : {}),
+    ...(profile.visibleDatabasePatterns?.length ? { visibleDatabasePatterns: profile.visibleDatabasePatterns } : {}),
+  }
+  if (isNativeFileDatabase(profile.dbType)) {
+    return { dbType: profile.dbType, host: profile.host, port: 0, user: '', ...sharedSafety }
+  }
   const transport = runtimeTransport && runtimeTransport.mode !== 'direct'
     ? runtimeTransport
     : normalizeTransportForConnect(profile.transport)
@@ -243,7 +349,13 @@ export function dbConnectArgsFromProfile(
     ...(profile.ssl ? { ssl: true } : {}),
     ...(profile.sslMode ? { sslMode: profile.sslMode } : {}),
     ...(profile.caCertPath ? { caCertPath: profile.caCertPath } : {}),
+    ...(profile.clientCertPath ? { clientCertPath: profile.clientCertPath } : {}),
+    ...(profile.clientKeyPath ? { clientKeyPath: profile.clientKeyPath } : {}),
     ...(profile.sslRejectUnauthorized === false ? { sslRejectUnauthorized: false } : {}),
+    ...(profile.customJdbcUrl ? { customJdbcUrl: profile.customJdbcUrl } : {}),
+    ...(profile.customJdbcClass ? { customJdbcClass: profile.customJdbcClass } : {}),
+    ...(profile.customJdbcJars?.length ? { customJdbcJars: profile.customJdbcJars } : {}),
+    ...sharedSafety,
     ...(transport ? { transport } : {}),
     ...(secret ? { secret } : {}),
   }
@@ -842,7 +954,7 @@ export async function erRelations(connId: string, schema: string): Promise<ErRel
 }
 
 // Independent, leased SQL sessions. IDs are runtime-only and never saved in profiles.
-export type TransactionState = 'idle' | 'active' | 'manual' | 'failed' | 'unknown'
+export type TransactionState = 'idle' | 'active' | 'manual' | 'failed' | 'autoRolledBack' | 'unknown'
 export type TransactionAction = 'begin' | 'commit' | 'rollback'
 export interface QuerySessionInfo { id: string; transactionState: TransactionState; busy: boolean; canCancel: boolean; supportsTransactions?: boolean; leaseSeconds: number }
 export async function openQuerySession(connId: string): Promise<QuerySessionInfo> {
@@ -862,4 +974,77 @@ export async function querySessionTransaction(connId: string, querySessionId: st
   const result=await rpc<QuerySessionInfo>('db_query_session_transaction',{connId,querySessionId,action})
   if(action!=='begin')invalidateSchemaCache(connId)
   return result
+}
+
+// ---- Read-only temporary write unlock & connection diagnostics (WU-02) ----
+
+export async function unlockWrites(
+  connId: string,
+  durationSecs: number,
+  reason?: string,
+): Promise<WriteUnlockState> {
+  if (!isTauri() && !isServer()) {
+    return {
+      connId,
+      readOnly: true,
+      isProduction: true,
+      unlocked: true,
+      remainingSecs: durationSecs,
+      expiresAtUnixMs: Date.now() + durationSecs * 1000,
+      reason: reason ?? null,
+      auditId: 'mock-unlock',
+    }
+  }
+  return rpc<WriteUnlockState>('db_unlock_writes', {
+    connId,
+    durationSecs,
+    ...(reason ? { reason } : {}),
+  })
+}
+
+export async function lockWrites(connId: string): Promise<WriteUnlockState> {
+  if (!isTauri() && !isServer()) {
+    return {
+      connId,
+      readOnly: true,
+      isProduction: true,
+      unlocked: false,
+      remainingSecs: 0,
+      expiresAtUnixMs: null,
+      reason: null,
+      auditId: null,
+    }
+  }
+  return rpc<WriteUnlockState>('db_lock_writes', { connId })
+}
+
+export async function getWriteUnlockState(connId: string): Promise<WriteUnlockState> {
+  if (!isTauri() && !isServer()) {
+    return {
+      connId,
+      readOnly: false,
+      isProduction: false,
+      unlocked: false,
+      remainingSecs: 0,
+      expiresAtUnixMs: null,
+      reason: null,
+      auditId: null,
+    }
+  }
+  return rpc<WriteUnlockState>('db_write_unlock_state', { connId })
+}
+
+export async function getConnectionParameters(connId: string): Promise<ConnectionParametersInfo> {
+  if (!isTauri() && !isServer()) throw new Error('Connection parameters require an active backend')
+  return rpc<ConnectionParametersInfo>('db_connection_parameters', { connId })
+}
+
+export async function changeExpiredPassword(args: DbConnectArgs, newPassword: string): Promise<string> {
+  if (!isTauri() && !isServer()) throw new Error('Changing expired password requires an active backend')
+  return rpc<string>('db_change_expired_password', { args, newPassword })
+}
+
+export async function testConnectionInfo(args: DbConnectArgs): Promise<ConnectionTestInfo> {
+  if (!isTauri() && !isServer()) throw new Error('Connection diagnostics require an active backend')
+  return rpc<ConnectionTestInfo>('db_test_connection_info', { args })
 }

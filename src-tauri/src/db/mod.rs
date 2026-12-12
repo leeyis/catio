@@ -29,6 +29,7 @@ pub mod history;
 pub mod typed_value;
 pub mod sql;
 pub mod transport;
+pub mod safety;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

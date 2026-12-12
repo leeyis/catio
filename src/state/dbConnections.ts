@@ -40,6 +40,8 @@ export type DbProfile = Omit<DbConnectArgs, 'secret' | 'transport' | 'tlsServerN
   /** 自动扫描导入的「草稿」连接：识别到该库但凭证字典未命中，未验证可登录。
    *  侧栏标「需要认证」，首连需手动补密码；成功连接后清除。 */
   needsAuth?: boolean
+  /** 生产画布防呆水印开关（非敏感，默认在生产连接开启或由用户切换）。 */
+  watermark?: boolean
   /** Optional non-secret SSH tunnel / proxy transport config (zero secrets persisted). */
   transport?: DbTunnelProfile
 }
@@ -118,6 +120,11 @@ export function dbProfileToConnection(p: DbProfile, active = false): Connection 
     status: active ? 'up' : 'idle',
     ...(p.notes ? { notes: p.notes } : {}),
     ...(p.needsAuth ? { needsAuth: true } : {}),
+    ...(p.isProduction ? { prod: true } : {}),
+    ...(p.readOnly ? { readOnly: true } : {}),
+    ...(p.watermark !== undefined ? { watermark: p.watermark } : {}),
+    ...(p.savePassword === false ? { savePassword: false } : {}),
+    ...(p.visibleDatabasePatterns?.length ? { visibleDatabasePatterns: p.visibleDatabasePatterns } : {}),
   }
 }
 

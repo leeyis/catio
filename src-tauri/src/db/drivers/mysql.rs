@@ -44,8 +44,15 @@ impl MySqlDriver {
         let db = args.database.clone().unwrap_or_default();
         let opts = build_mysql_opts(args)?;
         let pool = Pool::new(opts.clone());
-        // Validate by acquiring a connection
-        let _conn = pool.get_conn().await.map_err(|e| {
+        // Validate by acquiring a connection (honoring optional connect_timeout_secs)
+        let conn_res = if let Some(secs) = args.connect_timeout_secs.filter(|s| *s > 0) {
+            tokio::time::timeout(std::time::Duration::from_secs(secs), pool.get_conn())
+                .await
+                .map_err(|_| DbError::ConnectFailed(format!("MySQL connection timed out after {secs}s")))?
+        } else {
+            pool.get_conn().await
+        };
+        let _conn = conn_res.map_err(|e| {
             let s = e.to_string();
             if s.contains("Access denied") {
                 DbError::AuthFailed
@@ -106,25 +113,45 @@ fn build_mysql_query(options: Option<&str>, ssl: bool, insecure: bool) -> String
 /// 该根证书(URL 查询串无法表达自定义 CA,只能经 `SslOpts::with_root_certs`)。
 /// 对齐 dbx 的 ssl + ca_cert_path 能力;无 CA / 无 TLS 时行为与原 URL 路径一致。
 fn build_mysql_opts(args: &ConnectArgs) -> Result<Opts, DbError> {
-    let insecure = args.ssl_reject_unauthorized == Some(false);
-    let query = build_mysql_query(args.options.as_deref(), args.ssl, insecure);
+    let ssl_enabled = match args.ssl_mode.as_deref().map(|m| m.trim().to_ascii_lowercase()) {
+        Some(ref m) if m == "disable" || m == "disabled" => false,
+        Some(ref m) if !m.is_empty() => true,
+        _ => args.ssl,
+    };
+    let insecure = args.ssl_reject_unauthorized == Some(false)
+        && !matches!(
+            args.ssl_mode.as_deref().map(|m| m.trim().to_ascii_lowercase()).as_deref(),
+            Some("verify-ca" | "verify_ca" | "verify-full" | "verify_full" | "verify-identity")
+        );
+    let query = build_mysql_query(args.options.as_deref(), ssl_enabled, insecure);
     // Parse ONLY non-secret driver options as a URL. Credentials and database names
     // are typed fields, never URL-interpolated (@, /, #, %, Unicode stay literal).
     let opts = Opts::from_url(&format!("mysql://localhost{query}"))
         .map_err(|_| DbError::ConnectFailed("Invalid MySQL advanced connection options".into()))?;
-    let opts: Opts = OptsBuilder::from_opts(opts)
-        .ip_or_hostname(args.host.clone()).tcp_port(args.port)
-        .user(Some(args.user.clone())).pass(args.secret.clone()).db_name(args.database.clone()).into();
+    let builder = OptsBuilder::from_opts(opts)
+        .ip_or_hostname(args.host.clone())
+        .tcp_port(args.port)
+        .user(Some(args.user.clone()))
+        .pass(args.secret.clone())
+        .db_name(args.database.clone());
+    let opts: Opts = builder.into();
 
-    // 自定义 CA 仅在 TLS 开启时有意义。require_ssl=true 时 from_url 已产出 SslOpts,
-    // 在其基础上追加根证书路径(保留 verify_ca/verify_identity 等已解析的开关)。
+    // 自定义 CA 与 mTLS 客户端证书仅在 TLS 开启时注入到 SslOpts。
     let ca = args.ca_cert_path.as_deref().map(str::trim).filter(|p| !p.is_empty());
-    if args.ssl {
+    let mtls = if ssl_enabled { args.client_mtls_paths()? } else { None };
+    if ssl_enabled && (ca.is_some() || mtls.is_some()) {
+        let mut ssl = opts.ssl_opts().cloned().unwrap_or_default();
         if let Some(path) = ca {
-            let base_ssl = opts.ssl_opts().cloned().unwrap_or_default();
-            let ssl = base_ssl.with_root_certs(vec![std::path::PathBuf::from(path).into()]);
-            return Ok(OptsBuilder::from_opts(opts).ssl_opts(ssl).into());
+            ssl = ssl.with_root_certs(vec![std::path::PathBuf::from(path).into()]);
         }
+        if let Some((cert_path, key_path)) = mtls {
+            let identity = mysql_async::ClientIdentity::new(
+                std::path::PathBuf::from(cert_path).into(),
+                std::path::PathBuf::from(key_path).into(),
+            );
+            ssl = ssl.with_client_identity(Some(identity));
+        }
+        return Ok(OptsBuilder::from_opts(opts).ssl_opts(ssl).into());
     }
     Ok(opts)
 }
@@ -1191,6 +1218,7 @@ mod opts_ca_tests {
             ssl_reject_unauthorized: None,
             transport: None,
             tls_server_name: None,
+            ..Default::default()
         }
     }
 

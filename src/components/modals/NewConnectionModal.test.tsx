@@ -752,4 +752,94 @@ describe('NewConnectionModal — WU-01 dual-mode shell & SSH / Proxy transport',
     fireEvent.click(screen.getByText('HTTP 代理'))
     expect(screen.getByTestId('transport-route-preview').textContent).toContain('HTTP')
   })
+
+  it('WU-02: enforces SSL mode & sslNoVerify mutual exclusion, disables certs on disable, and disables SQL Server mTLS', async () => {
+    render(<NewConnectionModal onClose={() => {}} initialKind="db" />)
+
+    // Go to SSL / TLS tab and enable SSL
+    fireEvent.click(screen.getByTestId('db-tab-ssl'))
+    const enableSsl = screen.getByTestId('ssl-enable-checkbox') as HTMLInputElement
+    fireEvent.click(enableSsl)
+
+    const modeSelect = screen.getByTestId('ssl-mode-select') as HTMLSelectElement
+    const caInput = screen.getByTestId('ssl-ca-cert-input') as HTMLInputElement
+    const certInput = screen.getByTestId('ssl-client-cert-input') as HTMLInputElement
+    const keyInput = screen.getByTestId('ssl-client-key-input') as HTMLInputElement
+    const noVerify = screen.getByTestId('ssl-no-verify-checkbox') as HTMLInputElement
+
+    // Default sslMode is verify-full; checking sslNoVerify downgrades mode to require
+    expect(modeSelect.value).toBe('verify-full')
+    fireEvent.click(noVerify)
+    expect(noVerify.checked).toBe(true)
+    expect(modeSelect.value).toBe('require')
+
+    // Switching back to verify-full or verify-ca automatically unchecks sslNoVerify
+    fireEvent.change(modeSelect, { target: { value: 'verify-ca' } })
+    expect(noVerify.checked).toBe(false)
+
+    // Switching to disable disables CA/client cert/key inputs & noVerify
+    fireEvent.change(modeSelect, { target: { value: 'disable' } })
+    expect(caInput.disabled).toBe(true)
+    expect(certInput.disabled).toBe(true)
+    expect(keyInput.disabled).toBe(true)
+    expect(noVerify.disabled).toBe(true)
+
+    // Switch back to verify-full and switch engine to SQL Server -> client cert/key disabled
+    fireEvent.change(modeSelect, { target: { value: 'verify-full' } })
+    fireEvent.click(screen.getByTestId('db-tab-basic'))
+    fireEvent.click(screen.getByRole('button', { name: /PostgreSQL/i }))
+    fireEvent.click(screen.getByRole('button', { name: /SQL Server/i }))
+    fireEvent.click(screen.getByTestId('db-tab-ssl'))
+    expect((screen.getByTestId('ssl-client-cert-input') as HTMLInputElement).disabled).toBe(true)
+    expect((screen.getByTestId('ssl-client-key-input') as HTMLInputElement).disabled).toBe(true)
+  })
+
+  it('WU-02: parses pasted URI, supports custom_jdbc, persists safety & timeout fields, and shows edit-mode PROD badge', async () => {
+    // 1. Create mode: Paste URI + Safety & Timeouts save
+    const { unmount } = render(<NewConnectionModal onClose={() => {}} initialKind="db" />)
+
+    fireEvent.click(screen.getByTestId('btn-paste-uri'))
+    fireEvent.change(screen.getByTestId('uri-paste-input'), {
+      target: { value: 'postgresql://readonly:topsecret@orders-db.internal:5433/orders?sslmode=require' },
+    })
+    fireEvent.click(screen.getByTestId('uri-paste-apply'))
+
+    // Verify URI populated host/port/user/database & SSL
+    fireEvent.click(screen.getByTestId('db-tab-ssl'))
+    expect((screen.getByTestId('ssl-enable-checkbox') as HTMLInputElement).checked).toBe(true)
+    expect((screen.getByTestId('ssl-mode-select') as HTMLSelectElement).value).toBe('require')
+
+    // Enable PROD + ReadOnly + disable SavePassword in Safety & Timeouts tab
+    fireEvent.click(screen.getByTestId('db-tab-safety'))
+    fireEvent.click(screen.getByTestId('toggle-is-production').querySelector('[role="switch"]')!)
+    fireEvent.click(screen.getByTestId('toggle-read-only').querySelector('[role="switch"]')!)
+    fireEvent.click(screen.getByTestId('toggle-save-password').querySelector('[role="switch"]')!)
+
+    // Save & Connect
+    fireEvent.click(screen.getByRole('button', { name: /保存并连接/ }))
+    await waitFor(() => expect(h.dbConnect).toHaveBeenCalledTimes(1))
+    const saved = h.saveDbConnection.mock.calls[0][0]
+    expect(saved.host).toBe('orders-db.internal')
+    expect(saved.port).toBe(5433)
+    expect(saved.user).toBe('readonly')
+    expect(saved.database).toBe('orders')
+    expect(saved.isProduction).toBe(true)
+    expect(saved.readOnly).toBe(true)
+    expect(saved.watermark).toBe(true)
+    expect(saved.savePassword).toBe(false)
+    expect(JSON.stringify(saved)).not.toContain('topsecret')
+    unmount()
+
+    // 2. Edit mode of a PROD profile shows restrained outline PROD badge in modal header
+    render(<NewConnectionModal onClose={() => {}} editProfile={saved} />)
+    expect(screen.getByTestId('conn-modal-prod-badge').textContent).toBe('PROD')
+  })
+
+  it('WU-02: custom_jdbc engine shows custom JDBC fields without built-in driver download card', () => {
+    render(<NewConnectionModal onClose={() => {}} initialKind="db" />)
+    fireEvent.click(screen.getByRole('button', { name: /PostgreSQL/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Custom JDBC/i }))
+    expect(screen.getByTestId('custom-jdbc-section')).toBeTruthy()
+    expect(screen.queryByText(/未安装 JDBC 驱动/)).toBeNull()
+  })
 })

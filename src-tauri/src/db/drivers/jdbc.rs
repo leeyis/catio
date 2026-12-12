@@ -146,23 +146,83 @@ fn enrich_connect_message(msg: &str) -> String {
 
 impl JdbcDriver {
     pub async fn connect(args: &ConnectArgs) -> Result<Self, DbError> {
-        let profile = args.driver_profile.as_deref().ok_or_else(|| {
-            DbError::ConnectFailed("JDBC connections require a driver_profile (engine id)".into())
-        })?;
+        let profile = args.driver_profile.as_deref().unwrap_or("");
         let database = args.database.clone().unwrap_or_default();
-        let target = jdbc_config::build(profile, &args.host, args.port, &database)?;
+        let custom_url = args
+            .custom_jdbc_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let custom_class = args
+            .custom_jdbc_class
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        let connection = json!({
+        let target = if profile == "custom_jdbc" || custom_url.is_some() {
+            jdbc_config::build_custom(custom_url, custom_class)?
+        } else if !profile.is_empty() {
+            jdbc_config::build(profile, &args.host, args.port, &database)?
+        } else {
+            return Err(DbError::ConnectFailed(
+                "JDBC connections require a driver_profile or customJdbcUrl".into(),
+            ));
+        };
+
+        // Validate optional mTLS pair before spawning JVM sidecar.
+        let mtls = if args.ssl { args.client_mtls_paths()? } else { None };
+        let mut jar_paths = driver_jar_paths();
+        for raw_jar in &args.custom_jdbc_jars {
+            let trimmed = raw_jar.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            if p.extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("jar"))
+                != Some(true)
+            {
+                return Err(DbError::ConnectFailed(format!(
+                    "Custom JDBC driver path must be a .jar file: {trimmed}"
+                )));
+            }
+            if !jar_is_usable(&p) {
+                return Err(DbError::ConnectFailed(format!(
+                    "Custom JDBC driver JAR not found or empty: {trimmed}"
+                )));
+            }
+            let normalized = de_verbatim(p).to_string_lossy().into_owned();
+            if !jar_paths.contains(&normalized) {
+                jar_paths.push(normalized);
+            }
+        }
+
+        let mut connection = json!({
             "connection_string": target.url,
             "jdbc_driver_class": target.driver_class,
-            "jdbc_driver_paths": driver_jar_paths(),
+            "jdbc_driver_paths": jar_paths,
             "username": args.user,
             "password": args.secret.clone().unwrap_or_default(),
             "database": database,
             // 达梦等数据库首次握手较慢(DBeaver 能连成功但耗时偏长),
             // plugin 默认 30s 在弱网/冷启动时偶尔不够,放宽到 60s。
-            "connect_timeout_secs": 60,
+            "connect_timeout_secs": args.connect_timeout_secs.filter(|s| *s > 0).unwrap_or(60),
+            "ssl": args.ssl,
         });
+        if let Some(ref mode) = args.ssl_mode {
+            connection["ssl_mode"] = json!(mode);
+        }
+        if let Some(ref ca) = args.ca_cert_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            connection["ca_cert_path"] = json!(ca);
+        }
+        if let Some((cert, key)) = mtls {
+            connection["client_cert_path"] = json!(cert);
+            connection["client_key_path"] = json!(key);
+        }
+        if let Some(reject) = args.ssl_reject_unauthorized {
+            connection["ssl_reject_unauthorized"] = json!(reject);
+        }
 
         let jar = plugin_jar_path()?;
         let mut cmd = Command::new(java_bin());
@@ -180,8 +240,9 @@ impl JdbcDriver {
                  或设置 JAVA_HOME / CATIO_JAVA_BIN。", java_bin()))
         })?;
         let proc=JdbcProcess::new(child)?;
+        let is_h2 = profile == "h2" || target.url.to_ascii_lowercase().starts_with("jdbc:h2:");
         let mut driver=Self{proc,operation:Arc::new(tokio::sync::Mutex::new(())),session_id:String::new(),owns_process:true,
-            closed:Arc::new(AtomicBool::new(false)),can_cancel:profile=="h2",connection,database,
+            closed:Arc::new(AtomicBool::new(false)),can_cancel:is_h2,connection,database,
             caps:crate::db::capabilities::capabilities_for(DatabaseType::Jdbc)};
         // Validate connectivity now (also primes the cached JDBC connection).
         let info = driver.rpc("connect", json!({})).await?;

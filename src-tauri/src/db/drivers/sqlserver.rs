@@ -96,8 +96,21 @@ impl Drop for PendingTransaction {
     }
 }
 
+/// SQL Server (`tiberius 0.12.3`) does not support TLS client certificates (mTLS).
+/// Fail closed with `DbError::Unsupported` whenever `client_cert_path` or `client_key_path` is set,
+/// matching `capabilities.mtls == false`.
+pub(crate) fn validate_sqlserver_mtls(args: &ConnectArgs) -> Result<(), DbError> {
+    if args.has_client_mtls() {
+        return Err(DbError::Unsupported(
+            "SQL Server driver (tiberius 0.12) does not support mTLS client certificates".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl SqlServerDriver {
     pub async fn connect(args: &ConnectArgs) -> Result<Self, DbError> {
+        validate_sqlserver_mtls(args)?;
         let port = args.port;
         let host = args.host.clone();
         let user = args.user.clone();
@@ -126,8 +139,12 @@ impl SqlServerDriver {
             SqlServerTrust::Verify => {}
         }
 
-        let tcp = TcpStream::connect((host.as_str(), port))
+        let connect_timeout = std::time::Duration::from_secs(
+            args.connect_timeout_secs.filter(|s| *s > 0).unwrap_or(30),
+        );
+        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port)))
             .await
+            .map_err(|_| DbError::ConnectFailed("SQL Server TCP connection timed out".into()))?
             .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
         let tcp=tcp.into_std().map_err(|e|DbError::ConnectFailed(e.to_string()))?;
         let shutdown=tcp.try_clone().map_err(|e|DbError::ConnectFailed(e.to_string()))?;
@@ -190,6 +207,7 @@ mod trust_tests {
             ssl_reject_unauthorized: None,
             transport: None,
             tls_server_name: None,
+            ..Default::default()
         }
     }
 

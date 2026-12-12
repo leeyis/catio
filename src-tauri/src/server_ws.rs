@@ -132,6 +132,36 @@ impl OwnedWsAgentSink {
     }
 }
 
+/// Transport-agnostic `EventSink` scoped to one authenticated web user.
+///
+/// Every `db://` event (`db://connection-liveness`, `db://sql-file-changed`,
+/// `db://task-progress`, `db://sql-file-progress`, …) on the web head MUST pass
+/// an `OwnedWsEventSink` — NEVER bare `st.ws.clone()` — so fixed topic names
+/// cannot broadcast one user's database events to another user's WebSocket.
+pub struct OwnedWsEventSink {
+    hub: Arc<WsHub>,
+    owner_id: String,
+}
+
+impl OwnedWsEventSink {
+    pub fn new(hub: Arc<WsHub>, owner_id: impl Into<String>) -> Self {
+        Self {
+            hub,
+            owner_id: owner_id.into(),
+        }
+    }
+
+    pub fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+}
+
+impl EventSink for OwnedWsEventSink {
+    fn emit(&self, topic: &str, payload: Value) {
+        self.hub.emit_to_owner(&self.owner_id, topic, payload);
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::agent::AgentEventSink for OwnedWsAgentSink {
     async fn emit(
@@ -201,5 +231,32 @@ mod tests {
         hub.unregister(b);
         hub.emit("term://chan-1", json!({}));
         let _ = b;
+    }
+
+    #[test]
+    fn owned_ws_event_sink_isolates_db_events_by_owner() {
+        let hub = Arc::new(WsHub::default());
+        let (tx_alice, mut rx_alice) = channel(16);
+        let (tx_bob, mut rx_bob) = channel(16);
+        let alice = hub.register(tx_alice, Some("101".into()));
+        let bob = hub.register(tx_bob, Some("202".into()));
+
+        // Both users subscribe to the SAME fixed `db://connection-liveness` topic.
+        hub.subscribe(alice, "db://connection-liveness");
+        hub.subscribe(bob, "db://connection-liveness");
+
+        let alice_sink: Arc<dyn EventSink> = Arc::new(OwnedWsEventSink::new(hub.clone(), "101"));
+        alice_sink.emit(
+            "db://connection-liveness",
+            json!({ "connId": "conn-alice", "status": "healthy" }),
+        );
+
+        let got = rx_alice.try_recv().expect("alice must receive her own db event");
+        assert_eq!(got["topic"], "db://connection-liveness");
+        assert_eq!(got["payload"]["connId"], "conn-alice");
+        assert!(
+            rx_bob.try_recv().is_err(),
+            "bob MUST NOT receive alice's db://connection-liveness event"
+        );
     }
 }

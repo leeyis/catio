@@ -3,7 +3,7 @@ use serde::{Serialize,Deserialize};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
 #[serde(rename_all="camelCase")]
-pub enum TransactionState { Idle, Active, Manual, Failed, Unknown }
+pub enum TransactionState { Idle, Active, Manual, Failed, AutoRolledBack, Unknown }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]

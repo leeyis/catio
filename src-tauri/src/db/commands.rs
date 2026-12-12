@@ -46,6 +46,56 @@ pub struct ConnectResult {
     pub capabilities: Capabilities,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestInfoEntry {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestInfo {
+    pub version: String,
+    pub latency_ms: u64,
+    pub db_type: crate::db::DatabaseType,
+    pub capabilities: Capabilities,
+    pub read_only: bool,
+    pub is_production: bool,
+    pub tls_active: bool,
+    pub mtls_configured: bool,
+    pub server_info: Vec<ConnectionTestInfoEntry>,
+}
+
+/// Execute optional user-configured `init_script` right after connecting, BEFORE wrapping
+/// in `GuardedDriver` (so session settings like `SET statement_timeout` work even when `read_only=true`).
+pub(crate) async fn run_init_script(drv: &dyn Driver, args: &ConnectArgs) -> Result<(), DbError> {
+    let Some(script) = args
+        .init_script
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    if matches!(
+        drv.db_type(),
+        crate::db::DatabaseType::Redis
+            | crate::db::DatabaseType::Mongodb
+            | crate::db::DatabaseType::Elasticsearch
+    ) {
+        drv.query(script, 0).await?;
+        return Ok(());
+    }
+    let stmts = crate::db::sql_file::split_sql_statements_for_database(script, drv.db_type());
+    for stmt in stmts {
+        if !stmt.trim().is_empty() {
+            drv.query(&stmt, 0).await?;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn db_connect(
     args: ConnectArgs,
@@ -56,9 +106,12 @@ pub async fn db_connect(
     let drv: std::sync::Arc<dyn driver::Driver> =
         std::sync::Arc::new(driver::connect_managed(&args, Some(kh_dir.as_path())).await?);
     let version = drv.test().await?;
+    run_init_script(drv.as_ref(), &args).await?;
     let caps = drv.capabilities();
     let id = CONN_IDS.next();
-    mgr.insert(id.clone(), drv).await;
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app));
+    mgr.insert_from_args(id.clone(), drv, &args, Some(sink)).await;
     Ok(ConnectResult { conn_id: id, version, capabilities: caps })
 }
 
@@ -109,6 +162,149 @@ pub async fn db_test_transport(
 ) -> Result<crate::db::transport::TransportTestResult, DbError> {
     let kh_dir = app_data_dir(&app)?;
     crate::db::transport::test_transport(&transport, &target_host, target_port, Some(kh_dir.as_path())).await
+}
+
+/// Transport-agnostic core for `db_test_connection_info` (rich diagnostics, drops ephemeral driver).
+pub async fn db_test_connection_info_core(
+    args: ConnectArgs,
+    known_hosts_dir: Option<&std::path::Path>,
+) -> Result<ConnectionTestInfo, DbError> {
+    let started = Instant::now();
+    let drv = driver::connect_managed(&args, known_hosts_dir).await?;
+    let version = drv.test().await?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let capabilities = drv.capabilities();
+    let mut server_info = vec![
+        ConnectionTestInfoEntry { key: "version".into(), value: version.clone() },
+        ConnectionTestInfoEntry { key: "engine".into(), value: format!("{:?}", args.db_type) },
+    ];
+    if let Ok(Some(ns)) = drv.default_namespace().await {
+        server_info.push(ConnectionTestInfoEntry { key: "defaultNamespace".into(), value: ns });
+    }
+    let tls_active = args.ssl
+        || args
+            .ssl_mode
+            .as_deref()
+            .is_some_and(|m| !matches!(m.trim().to_ascii_lowercase().as_str(), "" | "disable" | "disabled"));
+    let mtls_configured = args.has_client_mtls();
+    drv.close();
+    drop(drv);
+    tokio::task::yield_now().await;
+    Ok(ConnectionTestInfo {
+        version,
+        latency_ms,
+        db_type: args.db_type,
+        capabilities,
+        read_only: args.read_only,
+        is_production: args.is_production,
+        tls_active,
+        mtls_configured,
+        server_info,
+    })
+}
+
+#[tauri::command]
+pub async fn db_test_connection_info(
+    args: ConnectArgs,
+    app: tauri::AppHandle,
+) -> Result<ConnectionTestInfo, DbError> {
+    let kh_dir = app_data_dir(&app)?;
+    db_test_connection_info_core(args, Some(kh_dir.as_path())).await
+}
+
+#[tauri::command]
+pub async fn db_unlock_writes(
+    conn_id: String,
+    duration_secs: u64,
+    reason: Option<String>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::safety::WriteUnlockState, DbError> {
+    mgr.unlock_writes(&conn_id, duration_secs, reason).await
+}
+
+#[tauri::command]
+pub async fn db_lock_writes(
+    conn_id: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::safety::WriteUnlockState, DbError> {
+    mgr.lock_writes(&conn_id).await
+}
+
+#[tauri::command]
+pub async fn db_write_unlock_state(
+    conn_id: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::safety::WriteUnlockState, DbError> {
+    mgr.write_unlock_state(&conn_id).await
+}
+
+#[tauri::command]
+pub async fn db_connection_parameters(
+    conn_id: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::safety::ConnectionParametersInfo, DbError> {
+    mgr.connection_parameters(&conn_id).await
+}
+
+/// Transport-agnostic core for changing an expired database password.
+/// Never logs or persists old or new credentials.
+pub async fn db_change_expired_password_core(
+    args: ConnectArgs,
+    new_password: String,
+    known_hosts_dir: Option<&std::path::Path>,
+) -> Result<String, DbError> {
+    use crate::db::dialect::quote_ident;
+    use crate::db::DatabaseType as DT;
+
+    if new_password.is_empty() {
+        return Err(DbError::QueryFailed("New password must not be empty".into()));
+    }
+    if !matches!(args.db_type, DT::Postgres | DT::Mysql | DT::Sqlserver | DT::Jdbc) {
+        return Err(DbError::Unsupported(
+            "Expired password rotation is not supported for this engine".into(),
+        ));
+    }
+    let escaped_pw = new_password.replace('\'', "''");
+    let sql = match args.db_type {
+        DT::Postgres => {
+            if args.user.trim().is_empty() {
+                return Err(DbError::QueryFailed("Username is required to change password".into()));
+            }
+            format!("ALTER USER {} WITH PASSWORD '{escaped_pw}'", quote_ident(DT::Postgres, &args.user))
+        }
+        DT::Mysql => format!("ALTER USER USER() IDENTIFIED BY '{escaped_pw}'"),
+        DT::Sqlserver => {
+            if args.user.trim().is_empty() {
+                return Err(DbError::QueryFailed("Login name is required to change password".into()));
+            }
+            format!("ALTER LOGIN {} WITH PASSWORD = '{escaped_pw}'", quote_ident(DT::Sqlserver, &args.user))
+        }
+        DT::Jdbc => {
+            if args.user.trim().is_empty() {
+                return Err(DbError::QueryFailed("Username is required to change password".into()));
+            }
+            format!("ALTER USER {} IDENTIFIED BY \"{escaped_pw}\"", quote_ident(DT::Jdbc, &args.user))
+        }
+        _ => unreachable!(),
+    };
+
+    let drv = driver::connect_managed(&args, known_hosts_dir).await?;
+    let res = drv.query(&sql, 0).await;
+    drv.close();
+    drop(drv);
+    tokio::task::yield_now().await;
+    res?;
+    Ok("Password updated".into())
+}
+
+#[tauri::command]
+pub async fn db_change_expired_password(
+    args: ConnectArgs,
+    new_password: String,
+    app: tauri::AppHandle,
+) -> Result<String, DbError> {
+    let kh_dir = app_data_dir(&app)?;
+    db_change_expired_password_core(args, new_password, Some(kh_dir.as_path())).await
 }
 
 #[tauri::command]
@@ -352,6 +548,7 @@ pub async fn db_keyspace_info(conn_id: String, schema: String,
 pub async fn db_redis_edit(conn_id: String, edit: crate::db::drivers::redis_command::RedisEdit,
     confirm: Option<bool>, mgr: tauri::State<'_, ConnManager>) -> Result<u64, DbError> {
     use crate::db::drivers::redis_command::{argv_to_command_string, build_confirmed_edit_argv, rows_affected_from_result};
+    mgr.assert_write_allowed(&conn_id, "redis edit", None).await?;
     let drv = mgr.get(&conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
     if drv.db_type() != crate::db::DatabaseType::Redis {
         return Err(DbError::Unsupported("db_redis_edit 仅支持 Redis 引擎".into()));
@@ -428,6 +625,8 @@ pub async fn db_preview_dml(conn_id: String, req: EditRequest,
 #[tauri::command]
 pub async fn db_apply_edits(conn_id: String, reqs: Vec<EditRequest>,
     mgr: tauri::State<'_, ConnManager>) -> Result<u64, DbError> {
+    let target_schema = reqs.first().and_then(|r| r.schema.as_deref());
+    mgr.assert_write_allowed(&conn_id, "apply grid edits", target_schema).await?;
     let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id))?;
     crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await
 }
@@ -437,6 +636,7 @@ pub async fn db_apply_edits(conn_id: String, reqs: Vec<EditRequest>,
 #[tauri::command]
 pub async fn db_exec_batch(conn_id: String, statements: Vec<String>,
     mgr: tauri::State<'_, ConnManager>) -> Result<u64, DbError> {
+    mgr.assert_write_allowed(&conn_id, "execute batch statements", None).await?;
     let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id))?;
     if !drv.capabilities().writable {
         return Err(DbError::Unsupported("read-only engine".into()));
@@ -451,15 +651,16 @@ pub async fn db_exec_batch(conn_id: String, statements: Vec<String>,
     drv.exec_batch(&stmts).await
 }
 
-/// 危险操作的统一前置：取连接、确认可写引擎。对象管理（DROP/RENAME/TRUNCATE/复制
-/// 表结构）都要改写数据库结构，只读引擎一律拒绝；具体引擎的能力差异由 db_admin_sql
-/// 的纯函数兜底（返回 Unsupported）。
+/// 危险操作的统一前置：取连接、确认可写引擎与只读门禁。对象管理（DROP/RENAME/TRUNCATE/复制
+/// 表结构）都要改写数据库结构，只读引擎或受只读锁保护的连接一律拒绝；具体引擎的能力差异由
+/// db_admin_sql 的纯函数兜底（返回 Unsupported）。
 pub(crate) async fn writable_drv(conn_id: &str, mgr: &ConnManager)
     -> Result<std::sync::Arc<dyn driver::Driver>, DbError> {
     let drv = mgr.get(conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.to_string()))?;
     if !drv.capabilities().writable {
         return Err(DbError::Unsupported("read-only engine".into()));
     }
+    mgr.assert_write_allowed(conn_id, "object administration write", None).await?;
     Ok(drv)
 }
 
@@ -839,6 +1040,7 @@ pub async fn db_import_table(
     batch_size: Option<usize>, allow_destructive: Option<bool>,
     parse_options: Option<crate::db::table_import::ImportParseOptions>, source_fingerprint: Option<String>, mgr: tauri::State<'_, ConnManager>,
 ) -> Result<ImportSummary, DbError> {
+    mgr.assert_write_allowed(&conn_id, "import table", schema.as_deref()).await?;
     let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id))?;
     let meta = tokio::fs::metadata(&file_path).await.map_err(|e| DbError::Io(e.to_string()))?;
     crate::db::table_import::check_import_size(meta.len() as usize).map_err(DbError::QueryFailed)?;
@@ -874,6 +1076,7 @@ pub async fn db_transfer_table(
     mgr: tauri::State<'_, ConnManager>, app: tauri::AppHandle,
 ) -> Result<TransferSummary, DbError> {
     use tauri::Emitter;
+    mgr.assert_write_allowed(&target_conn_id, "transfer table to target", target_schema.as_deref()).await?;
     let source = mgr.get(&source_conn_id).await.ok_or(DbError::NotFound(source_conn_id.clone()))?;
     let target = mgr.get(&target_conn_id).await.ok_or(DbError::NotFound(target_conn_id.clone()))?;
     if source_conn_id == target_conn_id && source_schema == target_schema && source_table == target_table {
@@ -1083,6 +1286,7 @@ pub async fn db_run_sql_file(req: crate::db::sql_file::SqlFileRequest,
     mgr: tauri::State<'_, ConnManager>, state: tauri::State<'_, crate::db::SqlFileState>,
     app: tauri::AppHandle) -> Result<crate::db::sql_file::SqlFileProgress,DbError> {
     use tauri::Emitter;
+    mgr.assert_write_allowed(&req.conn_id, "run SQL file", None).await?;
     // Keep this RAII guard alive through preparation, execution AND physical cleanup.
     let guard=state.register(&req.conn_id,&req.execution_id)?;
     let drv=mgr.get(&req.conn_id).await.ok_or_else(||DbError::NotFound(req.conn_id.clone()))?;
