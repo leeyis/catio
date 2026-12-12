@@ -204,6 +204,20 @@ public final class CatioJdbcPlugin {
             case "executeUpdate" -> executeUpdate(connection, requireText(params, "sql"));
             case "getIndexes" -> getIndexes(connection, optionalText(params, "database"), optionalText(params, "schema"), requireText(params, "table"));
             case "getForeignKeys" -> getForeignKeys(connection, optionalText(params, "database"), optionalText(params, "schema"), requireText(params, "table"));
+            case "getTriggers" -> getTriggers(connection, optionalText(params, "database"), optionalText(params, "schema"), requireText(params, "table"));
+            case "getConstraints" -> getConstraints(connection, optionalText(params, "database"), optionalText(params, "schema"), requireText(params, "table"));
+            case "getTableDdl" -> getTableDdl(
+                connection,
+                optionalText(params, "database"),
+                optionalText(params, "schema"),
+                requireText(params, "table"),
+                params.path("includeStorage").asBoolean(true)
+            );
+            case "listExtendedObjects" -> listExtendedObjects(
+                connection,
+                optionalText(params, "database"),
+                optionalText(params, "schema")
+            );
             case "listDatabases" -> listDatabases(connection);
             case "listSchemas" -> listSchemas(connection, optionalText(params, "database"));
             case "listTables" -> listTables(connection, optionalText(params, "database"), optionalText(params, "schema"));
@@ -449,6 +463,7 @@ public final class CatioJdbcPlugin {
     private static ArrayNode indexes(DatabaseMetaData meta, String catalog, String schema, String table) throws SQLException {
         Map<String, ObjectNode> indexes = new LinkedHashMap<>();
         Map<String, TreeMap<Integer, String>> columns = new LinkedHashMap<>();
+        Map<String, TreeMap<Integer, ObjectNode>> columnDefs = new LinkedHashMap<>();
         try (ResultSet rs = meta.getIndexInfo(catalog, schema, table, false, false)) {
             while (rs.next()) {
                 String name = rs.getString("INDEX_NAME"), column = rs.getString("COLUMN_NAME");
@@ -456,11 +471,29 @@ public final class CatioJdbcPlugin {
                 ObjectNode item = indexes.computeIfAbsent(name, k -> MAPPER.createObjectNode().put("name", k));
                 item.put("unique", !rs.getBoolean("NON_UNIQUE"));
                 item.put("method", rs.getShort("TYPE") == DatabaseMetaData.tableIndexHashed ? "hash" : "btree");
-                columns.computeIfAbsent(name, k -> new TreeMap<>()).put(rs.getInt("ORDINAL_POSITION"), column);
+                String filterCond = rs.getString("FILTER_CONDITION");
+                if (filterCond != null && !filterCond.isBlank()) {
+                    item.put("predicate", filterCond.trim());
+                }
+                int ordinal = rs.getInt("ORDINAL_POSITION");
+                columns.computeIfAbsent(name, k -> new TreeMap<>()).put(ordinal, column);
+                ObjectNode cdef = MAPPER.createObjectNode();
+                cdef.put("name", column);
+                String ascDesc = rs.getString("ASC_OR_DESC");
+                if ("A".equalsIgnoreCase(ascDesc)) cdef.put("order", "ASC");
+                else if ("D".equalsIgnoreCase(ascDesc)) cdef.put("order", "DESC");
+                columnDefs.computeIfAbsent(name, k -> new TreeMap<>()).put(ordinal, cdef);
             }
         } catch (SQLFeatureNotSupportedException unsupported) { return MAPPER.createArrayNode(); }
         ArrayNode result = MAPPER.createArrayNode();
-        indexes.forEach((name, item) -> { item.put("columns", String.join(", ", columns.get(name).values())); result.add(item); });
+        indexes.forEach((name, item) -> {
+            item.put("columns", String.join(", ", columns.get(name).values()));
+            ArrayNode defs = MAPPER.createArrayNode();
+            TreeMap<Integer, ObjectNode> map = columnDefs.get(name);
+            if (map != null) map.values().forEach(defs::add);
+            item.set("column_defs", defs);
+            result.add(item);
+        });
         return result;
     }
 
@@ -1354,6 +1387,658 @@ public final class CatioJdbcPlugin {
             }
         }
         return keys;
+    }
+
+    // --- WU-09: Triggers, Constraints, Native Table DDL, and Extended Objects (Oracle / DM / DB2 / H2) ---
+
+    private static boolean isDmUrl(String url) {
+        return url != null && url.regionMatches(true, 0, "jdbc:dm:", 0, 8);
+    }
+
+    private static boolean isDb2Url(String url) {
+        return url != null && url.regionMatches(true, 0, "jdbc:db2:", 0, 9);
+    }
+
+    private static boolean isH2Url(String url) {
+        return url != null && url.regionMatches(true, 0, "jdbc:h2:", 0, 8);
+    }
+
+    private static String quoteAnsiIdentifier(String identifier) {
+        return "\"" + identifier.replace("\"", "\"\"") + "\"";
+    }
+
+    private static String normalizeTriggerTiming(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String upper = raw.trim().toUpperCase(Locale.ROOT);
+        if (upper.contains("INSTEAD") || upper.equals("I")) return "INSTEAD OF";
+        if (upper.contains("BEFORE") || upper.equals("B")) return "BEFORE";
+        if (upper.contains("AFTER") || upper.equals("A")) return "AFTER";
+        return upper;
+    }
+
+    private static String normalizeDb2TriggerEvent(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case "I" -> "INSERT";
+            case "U" -> "UPDATE";
+            case "D" -> "DELETE";
+            default -> raw.trim().toUpperCase(Locale.ROOT);
+        };
+    }
+
+    private static JsonNode getTriggers(JsonNode connection, String database, String schema, String table) throws SQLException {
+        Connection conn = openConnection(connection);
+        String url = jdbcUrl(connection);
+        JdbcDriverQuirks quirks = driverQuirks(connection);
+        ArrayNode result = MAPPER.createArrayNode();
+
+        if (quirks.useOracleMetadata()) {
+            String owner = oracleEffectiveSchema(conn, schema);
+            String resolvedTable = oracleResolveTable(conn, owner, table);
+            String sql =
+                "SELECT TRIGGER_NAME, TRIGGER_TYPE, TRIGGERING_EVENT " +
+                "FROM ALL_TRIGGERS WHERE TABLE_OWNER = ? AND TABLE_NAME = ? ORDER BY TRIGGER_NAME";
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, sql)) {
+                ps.setString(1, owner);
+                ps.setString(2, resolvedTable);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ObjectNode item = result.addObject();
+                        item.put("name", rs.getString(1));
+                        putNullable(item, "timing", normalizeTriggerTiming(rs.getString(2)));
+                        putNullable(item, "event", emptyToNull(rs.getString(3)));
+                    }
+                }
+            } catch (SQLException ignored) {
+            }
+            return result;
+        }
+
+        if (isDb2Url(url)) {
+            String effectiveSchema = emptyToNull(schema);
+            if (effectiveSchema == null) {
+                try { effectiveSchema = conn.getSchema(); } catch (Throwable ignored) {}
+            }
+            String sql =
+                "SELECT TRIGNAME, TRIGTIME, TRIGEVENT " +
+                "FROM SYSCAT.TRIGGERS WHERE TABSCHEMA = ? AND TABNAME = ? ORDER BY TRIGNAME";
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, sql)) {
+                ps.setString(1, effectiveSchema == null ? "" : effectiveSchema.trim());
+                ps.setString(2, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ObjectNode item = result.addObject();
+                        item.put("name", rs.getString(1).trim());
+                        putNullable(item, "timing", normalizeTriggerTiming(rs.getString(2)));
+                        putNullable(item, "event", normalizeDb2TriggerEvent(rs.getString(3)));
+                    }
+                }
+            } catch (SQLException ignored) {
+            }
+            return result;
+        }
+
+        if (isH2Url(url)) {
+            String effectiveSchema = emptyToNull(schema);
+            if (effectiveSchema == null) effectiveSchema = "PUBLIC";
+            // H2 2.x follows SQL:2016 INFORMATION_SCHEMA.TRIGGERS (EVENT_OBJECT_SCHEMA / EVENT_OBJECT_TABLE / ACTION_TIMING / EVENT_MANIPULATION).
+            String h2v2Sql =
+                "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION " +
+                "FROM INFORMATION_SCHEMA.TRIGGERS " +
+                "WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ? ORDER BY TRIGGER_NAME";
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, h2v2Sql)) {
+                ps.setString(1, effectiveSchema);
+                ps.setString(2, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ObjectNode item = result.addObject();
+                        item.put("name", rs.getString(1));
+                        putNullable(item, "timing", normalizeTriggerTiming(rs.getString(2)));
+                        putNullable(item, "event", emptyToNull(rs.getString(3)));
+                    }
+                }
+                return result;
+            } catch (SQLException ignoredV2) {
+                // Legacy H2 1.x fallback
+                String h2v1Sql =
+                    "SELECT TRIGGER_NAME, TRIGGER_TYPE, IS_BEFORE " +
+                    "FROM INFORMATION_SCHEMA.TRIGGERS " +
+                    "WHERE TRIGGER_SCHEMA = ? AND TABLE_NAME = ? ORDER BY TRIGGER_NAME";
+                try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, h2v1Sql)) {
+                    ps.setString(1, effectiveSchema);
+                    ps.setString(2, table);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            ObjectNode item = result.addObject();
+                            item.put("name", rs.getString(1));
+                            String eventType = emptyToNull(rs.getString(2));
+                            boolean isBefore = false;
+                            try { isBefore = rs.getBoolean(3); } catch (SQLException ignored) {}
+                            item.put("timing", isBefore ? "BEFORE" : "AFTER");
+                            putNullable(item, "event", eventType);
+                        }
+                    }
+                } catch (SQLException ignored) {
+                }
+            }
+            return result;
+        }
+
+        // Generic ANSI INFORMATION_SCHEMA.TRIGGERS fallback
+        String effectiveSchema = resolveSchemaPattern(conn.getMetaData(), database, schema, quirks);
+        String sql =
+            "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION " +
+            "FROM INFORMATION_SCHEMA.TRIGGERS " +
+            "WHERE (? IS NULL OR EVENT_OBJECT_SCHEMA = ?) AND EVENT_OBJECT_TABLE = ? " +
+            "ORDER BY TRIGGER_NAME";
+        try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, sql)) {
+            ps.setString(1, effectiveSchema);
+            ps.setString(2, effectiveSchema);
+            ps.setString(3, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    ObjectNode item = result.addObject();
+                    item.put("name", rs.getString(1));
+                    putNullable(item, "timing", normalizeTriggerTiming(rs.getString(2)));
+                    putNullable(item, "event", emptyToNull(rs.getString(3)));
+                }
+            }
+        } catch (SQLException ignored) {
+        }
+        return result;
+    }
+
+    private static JsonNode getConstraints(JsonNode connection, String database, String schema, String table) throws SQLException {
+        Connection conn = openConnection(connection);
+        String url = jdbcUrl(connection);
+        JdbcDriverQuirks quirks = driverQuirks(connection);
+        ArrayNode result = MAPPER.createArrayNode();
+
+        if (quirks.useOracleMetadata()) {
+            String owner = oracleEffectiveSchema(conn, schema);
+            String resolvedTable = oracleResolveTable(conn, owner, table);
+            Map<String, List<String>> colsByConstraint = new LinkedHashMap<>();
+            String colSql =
+                "SELECT CONSTRAINT_NAME, COLUMN_NAME FROM ALL_CONS_COLUMNS " +
+                "WHERE OWNER = ? AND TABLE_NAME = ? ORDER BY CONSTRAINT_NAME, POSITION";
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, colSql)) {
+                ps.setString(1, owner);
+                ps.setString(2, resolvedTable);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        colsByConstraint
+                            .computeIfAbsent(rs.getString(1), k -> new ArrayList<>())
+                            .add(rs.getString(2));
+                    }
+                }
+            } catch (SQLException ignored) {
+            }
+            // SEARCH_CONDITION is LONG in Oracle — select it first!
+            String sql =
+                "SELECT SEARCH_CONDITION, CONSTRAINT_NAME, CONSTRAINT_TYPE, STATUS " +
+                "FROM ALL_CONSTRAINTS WHERE OWNER = ? AND TABLE_NAME = ? " +
+                "AND CONSTRAINT_TYPE IN ('C', 'U', 'P') ORDER BY CONSTRAINT_NAME";
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, sql)) {
+                ps.setString(1, owner);
+                ps.setString(2, resolvedTable);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String searchCond = rs.getString(1);
+                        String name = rs.getString(2);
+                        String typeCode = rs.getString(3);
+                        String status = rs.getString(4);
+                        String kind = switch (typeCode == null ? "" : typeCode.trim().toUpperCase(Locale.ROOT)) {
+                            case "C" -> "CHECK";
+                            case "U" -> "UNIQUE";
+                            case "P" -> "PRIMARY KEY";
+                            default -> typeCode == null ? "CHECK" : typeCode;
+                        };
+                        List<String> cols = colsByConstraint.getOrDefault(name, List.of());
+                        String expr = searchCond != null && !searchCond.isBlank()
+                            ? searchCond.trim()
+                            : (cols.isEmpty() ? "" : "(" + String.join(", ", cols) + ")");
+                        ObjectNode item = result.addObject();
+                        item.put("name", name);
+                        item.put("kind", kind);
+                        item.put("expression", expr);
+                        ArrayNode colsNode = item.putArray("columns");
+                        cols.forEach(colsNode::add);
+                        item.put("enforced", !"DISABLED".equalsIgnoreCase(status));
+                    }
+                }
+            } catch (SQLException ignored) {
+            }
+            return result;
+        }
+
+        if (isDb2Url(url)) {
+            String effectiveSchema = emptyToNull(schema);
+            if (effectiveSchema == null) {
+                try { effectiveSchema = conn.getSchema(); } catch (Throwable ignored) {}
+            }
+            Map<String, List<String>> colsByConstraint = new LinkedHashMap<>();
+            String colSql =
+                "SELECT CONSTNAME, COLNAME FROM SYSCAT.KEYCOLUSE " +
+                "WHERE TABSCHEMA = ? AND TABNAME = ? ORDER BY CONSTNAME, COLSEQ";
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, colSql)) {
+                ps.setString(1, effectiveSchema == null ? "" : effectiveSchema.trim());
+                ps.setString(2, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        colsByConstraint
+                            .computeIfAbsent(rs.getString(1).trim(), k -> new ArrayList<>())
+                            .add(rs.getString(2).trim());
+                    }
+                }
+            } catch (SQLException ignored) {
+            }
+            String sql =
+                "SELECT tc.CONSTNAME, tc.TYPE, ck.TEXT, tc.ENFORCED " +
+                "FROM SYSCAT.TABCONST tc " +
+                "LEFT JOIN SYSCAT.CHECKS ck ON ck.TABSCHEMA = tc.TABSCHEMA AND ck.TABNAME = tc.TABNAME AND ck.CONSTNAME = tc.CONSTNAME " +
+                "WHERE tc.TABSCHEMA = ? AND tc.TABNAME = ? AND tc.TYPE IN ('K', 'U', 'P') ORDER BY tc.CONSTNAME";
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, sql)) {
+                ps.setString(1, effectiveSchema == null ? "" : effectiveSchema.trim());
+                ps.setString(2, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String name = rs.getString(1).trim();
+                        String typeCode = rs.getString(2).trim().toUpperCase(Locale.ROOT);
+                        String text = rs.getString(3);
+                        String enforced = rs.getString(4);
+                        String kind = switch (typeCode) {
+                            case "K" -> "CHECK";
+                            case "U" -> "UNIQUE";
+                            case "P" -> "PRIMARY KEY";
+                            default -> typeCode;
+                        };
+                        List<String> cols = colsByConstraint.getOrDefault(name, List.of());
+                        String expr = text != null && !text.isBlank()
+                            ? text.trim()
+                            : (cols.isEmpty() ? "" : "(" + String.join(", ", cols) + ")");
+                        ObjectNode item = result.addObject();
+                        item.put("name", name);
+                        item.put("kind", kind);
+                        item.put("expression", expr);
+                        ArrayNode colsNode = item.putArray("columns");
+                        cols.forEach(colsNode::add);
+                        item.put("enforced", !"N".equalsIgnoreCase(enforced));
+                    }
+                }
+            } catch (SQLException ignored) {
+            }
+            return result;
+        }
+
+        // H2 & generic ANSI SQL INFORMATION_SCHEMA.TABLE_CONSTRAINTS + CHECK_CONSTRAINTS + KEY_COLUMN_USAGE
+        String effectiveSchema = isH2Url(url)
+            ? (emptyToNull(schema) == null ? "PUBLIC" : schema)
+            : resolveSchemaPattern(conn.getMetaData(), database, schema, quirks);
+
+        Map<String, List<String>> colsByConstraint = new LinkedHashMap<>();
+        String kcuSql =
+            "SELECT CONSTRAINT_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE " +
+            "WHERE (? IS NULL OR TABLE_SCHEMA = ?) AND TABLE_NAME = ? ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION";
+        try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, kcuSql)) {
+            ps.setString(1, effectiveSchema);
+            ps.setString(2, effectiveSchema);
+            ps.setString(3, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    colsByConstraint
+                        .computeIfAbsent(rs.getString(1), k -> new ArrayList<>())
+                        .add(rs.getString(2));
+                }
+            }
+        } catch (SQLException ignored) {
+        }
+
+        String tcSql =
+            "SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, cc.CHECK_CLAUSE " +
+            "FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc " +
+            "LEFT JOIN INFORMATION_SCHEMA.CHECK_CONSTRAINTS cc " +
+            "  ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME " +
+            "WHERE (? IS NULL OR tc.TABLE_SCHEMA = ?) AND tc.TABLE_NAME = ? " +
+            "  AND tc.CONSTRAINT_TYPE IN ('CHECK', 'UNIQUE', 'PRIMARY KEY') " +
+            "ORDER BY tc.CONSTRAINT_NAME";
+        try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, tcSql)) {
+            ps.setString(1, effectiveSchema);
+            ps.setString(2, effectiveSchema);
+            ps.setString(3, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String name = rs.getString(1);
+                    String kind = rs.getString(2);
+                    String clause = rs.getString(3);
+                    List<String> cols = colsByConstraint.getOrDefault(name, List.of());
+                    String expr = clause != null && !clause.isBlank()
+                        ? clause.trim()
+                        : (cols.isEmpty() ? "" : "(" + String.join(", ", cols) + ")");
+                    ObjectNode item = result.addObject();
+                    item.put("name", name);
+                    item.put("kind", kind);
+                    item.put("expression", expr);
+                    ArrayNode colsNode = item.putArray("columns");
+                    cols.forEach(colsNode::add);
+                    item.put("enforced", true);
+                }
+            }
+        } catch (SQLException ignored) {
+        }
+        return result;
+    }
+
+    static String stripOracleStorageClauses(String ddl) {
+        if (ddl == null || ddl.isBlank()) return "";
+        String cleaned = ddl.trim();
+        // Remove Oracle / DM physical storage clauses appended after closing column list
+        cleaned = cleaned.replaceAll("(?is)\\s+SEGMENT\\s+CREATION\\s+(IMMEDIATE|DEFERRED)", "");
+        cleaned = cleaned.replaceAll("(?is)\\s+PCTFREE\\s+\\d+", "");
+        cleaned = cleaned.replaceAll("(?is)\\s+PCTUSED\\s+\\d+", "");
+        cleaned = cleaned.replaceAll("(?is)\\s+INITRANS\\s+\\d+", "");
+        cleaned = cleaned.replaceAll("(?is)\\s+MAXTRANS\\s+\\d+", "");
+        cleaned = cleaned.replaceAll("(?is)\\s+(NO)?COMPRESS(\\s+BASIC|\\s+FOR\\s+\\w+)?", "");
+        cleaned = cleaned.replaceAll("(?is)\\s+(NO)?LOGGING", "");
+        cleaned = cleaned.replaceAll("(?is)\\s+STORAGE\\s*\\([^)]*\\)", "");
+        cleaned = cleaned.replaceAll("(?is)\\s+TABLESPACE\\s+(\"[^\"]+\"|[A-Za-z0-9_$#]+)", "");
+        cleaned = cleaned.replaceAll("[ \\t]+\\n", "\n").replaceAll("\\n{3,}", "\n\n").trim();
+        return cleaned;
+    }
+
+    static String stripH2StorageClauses(String ddl) {
+        if (ddl == null || ddl.isBlank()) return "";
+        return ddl
+            .replaceAll("(?i)\\bCREATE\\s+(CACHED|MEMORY)\\s+TABLE\\b", "CREATE TABLE")
+            .trim();
+    }
+
+    private static JsonNode getTableDdl(
+        JsonNode connection,
+        String database,
+        String schema,
+        String table,
+        boolean includeStorage
+    ) throws SQLException {
+        Connection conn = openConnection(connection);
+        String url = jdbcUrl(connection);
+        JdbcDriverQuirks quirks = driverQuirks(connection);
+
+        // 1. H2 native DDL via SCRIPT SIMPLE NODATA TABLE <schema>.<table>
+        if (isH2Url(url)) {
+            String effectiveSchema = emptyToNull(schema);
+            if (effectiveSchema == null) effectiveSchema = "PUBLIC";
+            String target = quoteAnsiIdentifier(effectiveSchema) + "." + quoteAnsiIdentifier(table);
+            StringBuilder ddl = new StringBuilder();
+            try (Statement stmt = SessionRuntime.createTrackedStatement(conn);
+                 ResultSet rs = stmt.executeQuery("SCRIPT NODATA TABLE " + target)) {
+                while (rs.next()) {
+                    String line = rs.getString(1);
+                    if (line == null || line.isBlank()) continue;
+                    String trimmed = line.trim();
+                    String upper = trimmed.toUpperCase(Locale.ROOT);
+                    if (upper.startsWith("--") || upper.startsWith("SET ")
+                        || upper.startsWith("CREATE USER ") || upper.startsWith("CREATE SCHEMA ")
+                        || upper.startsWith("CREATE SEQUENCE ")) {
+                        continue;
+                    }
+                    if (!ddl.isEmpty()) ddl.append("\n");
+                    ddl.append(trimmed);
+                }
+            }
+            String text = includeStorage ? ddl.toString().trim() : stripH2StorageClauses(ddl.toString());
+            ObjectNode res = MAPPER.createObjectNode();
+            if (!text.isEmpty()) {
+                res.put("source", "native");
+                res.put("ddl", text);
+                res.putArray("warnings");
+                res.put("engine_detail", "H2 SCRIPT NODATA");
+                return res;
+            }
+        }
+
+        // 2. Oracle / DM (达梦) native DDL via DBMS_METADATA.GET_DDL (with DM SP_TABLEDEF fallback)
+        if (quirks.useOracleMetadata()) {
+            String owner = oracleEffectiveSchema(conn, schema);
+            String resolvedTable = oracleResolveTable(conn, owner, table);
+            String rawDdl = null;
+            String detail = isDmUrl(url) ? "DM DBMS_METADATA" : "DBMS_METADATA.GET_DDL";
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, "SELECT DBMS_METADATA.GET_DDL('TABLE', ?, ?) FROM DUAL")) {
+                ps.setString(1, resolvedTable);
+                ps.setString(2, owner);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        rawDdl = rs.getString(1);
+                    }
+                }
+            } catch (SQLException e) {
+                if (isDmUrl(url)) {
+                    // DM fallback: SP_TABLEDEF(owner, table) returns DDL rows
+                    StringBuilder sb = new StringBuilder();
+                    try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, "CALL SP_TABLEDEF(?, ?)")) {
+                        ps.setString(1, owner);
+                        ps.setString(2, resolvedTable);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            while (rs.next()) {
+                                String part = rs.getString(1);
+                                if (part != null) sb.append(part);
+                            }
+                        }
+                        if (!sb.isEmpty()) {
+                            rawDdl = sb.toString();
+                            detail = "DM SP_TABLEDEF";
+                        }
+                    } catch (SQLException ignored) {
+                    }
+                }
+            }
+            if (rawDdl != null && !rawDdl.isBlank()) {
+                String finalDdl = includeStorage ? rawDdl.trim() : stripOracleStorageClauses(rawDdl);
+                ObjectNode res = MAPPER.createObjectNode();
+                res.put("source", "native");
+                res.put("ddl", finalDdl);
+                res.putArray("warnings");
+                res.put("engine_detail", detail);
+                return res;
+            }
+        }
+
+        // 3. DB2 native catalog assembly (SYSCAT.COLUMNS + SYSCAT.TABLES + SYSCAT.TABCONST/CHECKS)
+        if (isDb2Url(url)) {
+            String effectiveSchema = emptyToNull(schema);
+            if (effectiveSchema == null) {
+                try { effectiveSchema = conn.getSchema(); } catch (Throwable ignored) {}
+            }
+            String s = effectiveSchema == null ? "" : effectiveSchema.trim();
+            List<String> colDefs = new ArrayList<>();
+            List<String> comments = new ArrayList<>();
+            String colSql =
+                "SELECT COLNAME, TYPENAME, LENGTH, SCALE, NULLS, DEFAULT, REMARKS " +
+                "FROM SYSCAT.COLUMNS WHERE TABSCHEMA = ? AND TABNAME = ? ORDER BY COLNO";
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, colSql)) {
+                ps.setString(1, s);
+                ps.setString(2, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String col = rs.getString(1).trim();
+                        String ty = rs.getString(2).trim();
+                        int len = rs.getInt(3);
+                        int scale = rs.getInt(4);
+                        String nulls = rs.getString(5);
+                        String def = rs.getString(6);
+                        String rem = rs.getString(7);
+                        String typeSpec = ty;
+                        if (ty.equalsIgnoreCase("VARCHAR") || ty.equalsIgnoreCase("CHARACTER") || ty.equalsIgnoreCase("CHAR") || ty.equalsIgnoreCase("VARGRAPHIC")) {
+                            typeSpec = ty + "(" + len + ")";
+                        } else if (ty.equalsIgnoreCase("DECIMAL") || ty.equalsIgnoreCase("NUMERIC")) {
+                            typeSpec = ty + "(" + len + "," + scale + ")";
+                        }
+                        StringBuilder line = new StringBuilder("  ").append(quoteAnsiIdentifier(col)).append(" ").append(typeSpec);
+                        if ("N".equalsIgnoreCase(nulls)) line.append(" NOT NULL");
+                        if (def != null && !def.isBlank()) line.append(" DEFAULT ").append(def.trim());
+                        colDefs.add(line.toString());
+                        if (rem != null && !rem.isBlank()) {
+                            comments.add("COMMENT ON COLUMN " + quoteAnsiIdentifier(s) + "." + quoteAnsiIdentifier(table)
+                                + "." + quoteAnsiIdentifier(col) + " IS '" + rem.replace("'", "''") + "';");
+                        }
+                    }
+                }
+            } catch (SQLException ignored) {
+            }
+            if (!colDefs.isEmpty()) {
+                String tbspace = null;
+                String tabRemark = null;
+                try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, "SELECT TBSPACE, REMARKS FROM SYSCAT.TABLES WHERE TABSCHEMA = ? AND TABNAME = ?")) {
+                    ps.setString(1, s);
+                    ps.setString(2, table);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            tbspace = emptyToNull(rs.getString(1));
+                            tabRemark = emptyToNull(rs.getString(2));
+                        }
+                    }
+                } catch (SQLException ignored) {
+                }
+                StringBuilder sb = new StringBuilder();
+                sb.append("CREATE TABLE ").append(quoteAnsiIdentifier(s)).append(".").append(quoteAnsiIdentifier(table)).append(" (\n");
+                sb.append(String.join(",\n", colDefs)).append("\n)");
+                if (includeStorage && tbspace != null) {
+                    sb.append(" IN ").append(quoteAnsiIdentifier(tbspace.trim()));
+                }
+                sb.append(";");
+                if (tabRemark != null) {
+                    sb.append("\nCOMMENT ON TABLE ").append(quoteAnsiIdentifier(s)).append(".").append(quoteAnsiIdentifier(table))
+                        .append(" IS '").append(tabRemark.replace("'", "''")).append("';");
+                }
+                for (String c : comments) sb.append("\n").append(c);
+                ObjectNode res = MAPPER.createObjectNode();
+                res.put("source", "native");
+                res.put("ddl", sb.toString());
+                res.putArray("warnings");
+                res.put("engine_detail", "DB2 SYSCAT");
+                return res;
+            }
+        }
+
+        // 4. Fallback signaling Rust driver to reconstruct from introspected metadata
+        ObjectNode fallback = MAPPER.createObjectNode();
+        fallback.put("source", "reconstructed");
+        fallback.put("ddl", "");
+        ArrayNode warnings = fallback.putArray("warnings");
+        warnings.add("Native table DDL is not exposed by this JDBC driver; falling back to metadata reconstruction.");
+        return fallback;
+    }
+
+    private static JsonNode listExtendedObjects(JsonNode connection, String database, String schema) throws SQLException {
+        Connection conn = openConnection(connection);
+        String url = jdbcUrl(connection);
+        JdbcDriverQuirks quirks = driverQuirks(connection);
+        ObjectNode out = MAPPER.createObjectNode();
+        ArrayNode matViews = out.putArray("materialized_views");
+        ArrayNode sequences = out.putArray("sequences");
+        ArrayNode customTypes = out.putArray("custom_types");
+        out.putArray("extensions");
+        out.putArray("rules");
+        out.putArray("events");
+        ArrayNode synonyms = out.putArray("synonyms");
+
+        if (quirks.useOracleMetadata()) {
+            String owner = oracleEffectiveSchema(conn, schema);
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, "SELECT MVIEW_NAME FROM ALL_MVIEWS WHERE OWNER = ? ORDER BY MVIEW_NAME")) {
+                ps.setString(1, owner);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ObjectNode n = matViews.addObject();
+                        n.put("name", rs.getString(1));
+                        n.put("schema", owner);
+                    }
+                }
+            } catch (SQLException ignored) {}
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, "SELECT SEQUENCE_NAME, INCREMENT_BY FROM ALL_SEQUENCES WHERE SEQUENCE_OWNER = ? ORDER BY SEQUENCE_NAME")) {
+                ps.setString(1, owner);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ObjectNode n = sequences.addObject();
+                        n.put("name", rs.getString(1));
+                        n.put("schema", owner);
+                        n.put("detail", "increment " + rs.getString(2));
+                    }
+                }
+            } catch (SQLException ignored) {}
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, "SELECT TYPE_NAME, TYPECODE FROM ALL_TYPES WHERE OWNER = ? ORDER BY TYPE_NAME")) {
+                ps.setString(1, owner);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ObjectNode n = customTypes.addObject();
+                        n.put("name", rs.getString(1));
+                        n.put("schema", owner);
+                        putNullable(n, "detail", emptyToNull(rs.getString(2)));
+                    }
+                }
+            } catch (SQLException ignored) {}
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, "SELECT SYNONYM_NAME, TABLE_OWNER || '.' || TABLE_NAME FROM ALL_SYNONYMS WHERE OWNER = ? ORDER BY SYNONYM_NAME")) {
+                ps.setString(1, owner);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ObjectNode n = synonyms.addObject();
+                        n.put("name", rs.getString(1));
+                        n.put("schema", owner);
+                        putNullable(n, "detail", emptyToNull(rs.getString(2)));
+                    }
+                }
+            } catch (SQLException ignored) {}
+            return out;
+        }
+
+        if (isDb2Url(url)) {
+            String effectiveSchema = emptyToNull(schema);
+            if (effectiveSchema == null) {
+                try { effectiveSchema = conn.getSchema(); } catch (Throwable ignored) {}
+            }
+            String s = effectiveSchema == null ? "" : effectiveSchema.trim();
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, "SELECT SEQNAME FROM SYSCAT.SEQUENCES WHERE SEQSCHEMA = ? AND SEQTYPE = 'S' ORDER BY SEQNAME")) {
+                ps.setString(1, s);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ObjectNode n = sequences.addObject();
+                        n.put("name", rs.getString(1).trim());
+                        n.put("schema", s);
+                    }
+                }
+            } catch (SQLException ignored) {}
+            try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, "SELECT TABNAME FROM SYSCAT.TABLES WHERE TABSCHEMA = ? AND TYPE = 'S' ORDER BY TABNAME")) {
+                ps.setString(1, s);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ObjectNode n = matViews.addObject();
+                        n.put("name", rs.getString(1).trim());
+                        n.put("schema", s);
+                    }
+                }
+            } catch (SQLException ignored) {}
+            return out;
+        }
+
+        // H2 & generic ANSI INFORMATION_SCHEMA.SEQUENCES
+        String effectiveSchema = isH2Url(url)
+            ? (emptyToNull(schema) == null ? "PUBLIC" : schema)
+            : resolveSchemaPattern(conn.getMetaData(), database, schema, quirks);
+        String seqSql =
+            "SELECT SEQUENCE_NAME, START_VALUE, INCREMENT FROM INFORMATION_SCHEMA.SEQUENCES " +
+            "WHERE (? IS NULL OR SEQUENCE_SCHEMA = ?) ORDER BY SEQUENCE_NAME";
+        try (PreparedStatement ps = SessionRuntime.prepareTracked(conn, seqSql)) {
+            ps.setString(1, effectiveSchema);
+            ps.setString(2, effectiveSchema);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    ObjectNode n = sequences.addObject();
+                    n.put("name", rs.getString(1));
+                    putNullable(n, "schema", effectiveSchema);
+                    n.put("detail", "start " + rs.getString(2) + ", inc " + rs.getString(3));
+                }
+            }
+        } catch (SQLException ignored) {
+        }
+        return out;
     }
 
     private static Object readValue(ResultSet rs, ResultSetMetaData meta, int index) throws SQLException {

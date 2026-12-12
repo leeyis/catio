@@ -199,6 +199,62 @@ impl Driver for ClickhouseDriver {
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .unwrap_or_default();
 
+        // ---- partitions (system.parts, best-effort) ----
+        let part_sql = format!(
+            "SELECT partition, sum(rows) AS rows_est, sum(bytes_on_disk) AS size_bytes \
+             FROM system.parts \
+             WHERE database = '{}' AND table = '{}' AND active = 1 \
+             GROUP BY partition ORDER BY partition",
+            schema.replace('\'', "\\'"),
+            table.replace('\'', "\\'")
+        );
+        let partitions: Vec<crate::db::driver::PartitionDef> = ch_query(&self.http, &part_sql)
+            .await
+            .map(|r| {
+                r.data
+                    .iter()
+                    .filter_map(|row| {
+                        let pname = row.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if pname.is_empty() || pname == "tuple()" {
+                            return None;
+                        }
+                        let rows_est = row.get(1).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+                        let size_bytes = row.get(2).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+                        Some(crate::db::driver::PartitionDef {
+                            name: pname.clone(),
+                            strategy: Some("PARTITION BY".into()),
+                            expression: pname,
+                            rows_estimate: rows_est,
+                            size_bytes,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // ---- table options (system.tables) ----
+        let opt_sql = format!(
+            "SELECT engine, partition_key, sorting_key FROM system.tables \
+             WHERE database = '{}' AND name = '{}' LIMIT 1",
+            schema.replace('\'', "\\'"),
+            table.replace('\'', "\\'")
+        );
+        let options: Option<crate::db::driver::TableOptions> = ch_query(&self.http, &opt_sql)
+            .await
+            .ok()
+            .and_then(|r| r.data.into_iter().next())
+            .map(|row| {
+                let engine = row.first().and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+                let partition_by = row.get(1).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+                let sorting = row.get(2).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| format!("ORDER BY {s}"));
+                crate::db::driver::TableOptions {
+                    engine,
+                    partition_by,
+                    storage_parameters: sorting.into_iter().collect(),
+                    ..Default::default()
+                }
+            });
+
         // ClickHouse has no foreign keys or triggers
         Ok(TableStructure {
             comment,
@@ -206,7 +262,76 @@ impl Driver for ClickhouseDriver {
             indexes: Vec::<IndexDef>::new(),
             fks: Vec::<ForeignKeyDef>::new(),
             triggers: Vec::new(),
+            constraints: Vec::new(),
+            partitions,
+            options,
         })
+    }
+
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<crate::db::driver::NativeDdlResult, DbError> {
+        let qtable = crate::db::dialect::qualified_table(DatabaseType::Clickhouse, true, Some(schema), table);
+        let sql = format!("SHOW CREATE TABLE {qtable}");
+        if let Ok(res) = ch_query(&self.http, &sql).await {
+            if let Some(raw) = res
+                .data
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                let formatted = if include_storage {
+                    raw.trim().to_string()
+                } else {
+                    crate::db::native_ddl::strip_clickhouse_storage_options(raw)
+                };
+                let ddl = if formatted.ends_with(';') { formatted } else { format!("{formatted};") };
+                return Ok(crate::db::driver::NativeDdlResult {
+                    source: "native".into(),
+                    ddl,
+                    warnings: Vec::new(),
+                    engine_detail: Some("SHOW CREATE TABLE".into()),
+                });
+            }
+        }
+        let st = self.table_structure(schema, table).await?;
+        Ok(crate::db::native_ddl::reconstruct_table_ddl(
+            DatabaseType::Clickhouse,
+            Some(schema),
+            table,
+            &st,
+            include_storage,
+        ))
+    }
+
+    async fn list_extended_objects(
+        &self,
+        schema: &str,
+    ) -> Result<crate::db::driver::ExtendedObjects, DbError> {
+        let mut ext = crate::db::driver::ExtendedObjects::default();
+        let sql = format!(
+            "SELECT name, comment FROM system.tables WHERE database = '{}' AND engine = 'MaterializedView' ORDER BY name",
+            schema.replace('\'', "\\'")
+        );
+        if let Ok(res) = ch_query(&self.http, &sql).await {
+            for row in res.data {
+                let name = row.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let comment = row.get(1).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+                if !name.is_empty() {
+                    ext.materialized_views.push(crate::db::driver::ExtendedObjectItem {
+                        name,
+                        schema: Some(schema.to_string()),
+                        detail: Some("MaterializedView".into()),
+                        comment,
+                    });
+                }
+            }
+        }
+        Ok(ext)
     }
 
     async fn er_relations(&self, _schema: &str) -> Result<Vec<ErRelation>, DbError> {

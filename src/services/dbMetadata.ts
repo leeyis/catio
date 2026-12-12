@@ -1,7 +1,7 @@
 import { DATA } from './mockData'
 import { dbErrMsg } from './dbError'
 import { rpc,isTauri,isServer } from './transport'
-import type { Schema,SchemaNamespace } from './types'
+import type { ExtendedObjects, Schema, SchemaNamespace } from './types'
 
 export const SCHEMA_INVALIDATED_EVENT='catio-schema-invalidated'
 const TTL=60_000
@@ -22,7 +22,7 @@ async function cached<T>(connId:string,key:string,load:()=>Promise<T>):Promise<T
 }
 export function cacheMetadataRequest<T>(connId:string,key:string,load:()=>Promise<T>):Promise<T>{return cached(connId,key,load)}
 export function invalidateSchemaCache(connId?:string,options:{schema?:string;announce?:boolean}={}){
-  if(connId&&options.schema){const cache=caches.get(connId);for(const kind of ['namespace','columns','relations'])cache?.requests.delete(`${kind}:${options.schema}`)}
+  if(connId&&options.schema){const cache=caches.get(connId);for(const kind of ['namespace','columns','relations','extended'])cache?.requests.delete(`${kind}:${options.schema}`)}
   else if(connId)caches.delete(connId);else caches.clear()
   if(options.announce!==false&&typeof window!=='undefined')window.dispatchEvent(new CustomEvent(SCHEMA_INVALIDATED_EVENT,{detail:{connId,schema:options.schema}}))
 }
@@ -40,8 +40,11 @@ function objectsToNamespace(raw:Objects):SchemaNamespace {
 }
 export async function loadSchemaNamespace(connId:string,name:string):Promise<SchemaNamespace>{
   if(!isTauri()&&!isServer())return DATA.schema.schemas.find(ns=>ns.name===name)??{name,tables:[],views:[],functions:[]}
-  const raw=await cached<Objects>(connId,`namespace:${name}`,()=>rpc('db_schema_namespace',{connId,schema:name}))
-  return objectsToNamespace(raw)
+  const [raw, extended] = await Promise.all([
+    cached<Objects>(connId,`namespace:${name}`,()=>rpc('db_schema_namespace',{connId,schema:name})),
+    cached<ExtendedObjects|undefined>(connId,`extended:${name}`,()=>rpc<ExtendedObjects>('db_list_extended_objects',{connId,schema:name}).catch(()=>undefined)),
+  ])
+  return { ...objectsToNamespace(raw), ...(extended ? { extended } : {}) }
 }
 export async function getSchema(connId:string,options:{lazy?:boolean}={}):Promise<Schema>{
   if(!isTauri()&&!isServer())return DATA.schema

@@ -44,10 +44,12 @@ describe('TablePane comment mapping', () => {
 
   it('puts data and supported metadata views on a single keyboard-accessible tab row', async () => {
     tablePreview.mockResolvedValue({ columns: [], rows: [] })
-    tableStructure.mockResolvedValue({ comment: '', columns: [], indexes: [], fks: [] })
+    tableStructure.mockResolvedValue({ comment: '', columns: [], indexes: [], fks: [], constraints: [], triggers: [], partitions: [] })
     wrap(<TablePane conn={conn} connId="c1" caps={caps} schema="public" table="orders" />)
     expect(screen.getAllByRole('tablist')).toHaveLength(1)
-    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Data', 'Columns', 'Indexes', 'Foreign keys', 'Triggers', 'DDL'])
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual([
+      'Data', 'Columns', 'Indexes', 'Foreign keys', 'Constraints', 'Triggers', 'Partitions', 'DDL',
+    ])
     const grid = screen.getByTestId('datagrid-stub')
     expect(screen.queryByTestId('structure-stub')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('tab', { name: 'Indexes' }))
@@ -55,8 +57,12 @@ describe('TablePane comment mapping', () => {
     expect(structure).toHaveTextContent('indexes')
     fireEvent.keyDown(screen.getByRole('tab', { name: 'Indexes' }), { key: 'ArrowRight' })
     expect(screen.getByRole('tab', { name: 'Foreign keys' })).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByTestId('structure-stub')).toBe(structure)
-    fireEvent.click(screen.getByRole('tab', { name: 'Data' }))
+    fireEvent.keyDown(screen.getByRole('tab', { name: 'Foreign keys' }), { key: 'ArrowRight' })
+    expect(screen.getByRole('tab', { name: 'Constraints' })).toHaveAttribute('aria-selected', 'true')
+    fireEvent.keyDown(screen.getByRole('tab', { name: 'Constraints' }), { key: 'End' })
+    expect(screen.getByRole('tab', { name: 'DDL' })).toHaveAttribute('aria-selected', 'true')
+    fireEvent.keyDown(screen.getByRole('tab', { name: 'DDL' }), { key: 'Home' })
+    expect(screen.getByRole('tab', { name: 'Data' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByTestId('datagrid-stub')).toBe(grid)
     expect(structure).not.toBeVisible()
   })
@@ -64,38 +70,38 @@ describe('TablePane comment mapping', () => {
   it.each(['mongodb', 'elasticsearch'])('does not expose SQL metadata tabs for %s', async engine => {
     tablePreview.mockResolvedValue({ columns: [], rows: [] })
     tableStructure.mockResolvedValue({ comment: '', columns: [], indexes: [], fks: [] })
-    wrap(<TablePane conn={{ ...conn, engine }} connId="c1" caps={{ ...caps, structureEdit: false, er: false, views: false, nativeDdl: false, triggers: false, constraints: false }} schema="public" table="orders" />)
+    wrap(<TablePane conn={{ ...conn, engine }} connId="c1" caps={{ ...caps, structureEdit: false, er: false, views: false, nativeDdl: false, triggers: false, constraints: false, partitions: false }} schema="public" table="orders" />)
     expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Data', 'Columns', 'Indexes'])
   })
 
   it('gates metadata tabs from capabilities rather than hardcoded engine names', async () => {
     tablePreview.mockResolvedValue({ columns: [], rows: [] })
     tableStructure.mockResolvedValue({ comment: '', columns: [], indexes: [], fks: [] })
-    // Even with engine='postgres', explicit nativeDdl=false hides FKs, Triggers and DDL.
+    // Even with engine='postgres', explicit nativeDdl=false hides FKs, Constraints, Triggers, Partitions and DDL.
     const { rerender } = wrap(
       <TablePane
         conn={{ ...conn, engine: 'postgres' }}
         connId="c1"
-        caps={{ ...caps, nativeDdl: false, triggers: false, er: false, constraints: false }}
+        caps={{ ...caps, nativeDdl: false, triggers: false, er: false, constraints: false, partitions: false }}
         schema="public"
         table="orders"
       />,
     )
     expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Data', 'Columns', 'Indexes'])
 
-    // With nativeDdl=true but triggers=false, Triggers is hidden while Foreign keys and DDL stay.
+    // With nativeDdl=true, constraints=true, triggers=false, partitions=false -> Constraints stays, Triggers & Partitions hidden.
     rerender(
       <LanguageProvider><DataProvider>
         <TablePane
           conn={{ ...conn, engine: 'postgres' }}
           connId="c1"
-          caps={{ ...caps, nativeDdl: true, triggers: false, er: true, constraints: true }}
+          caps={{ ...caps, nativeDdl: true, triggers: false, er: true, constraints: true, partitions: false }}
           schema="public"
           table="orders"
         />
       </DataProvider></LanguageProvider>,
     )
-    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Data', 'Columns', 'Indexes', 'Foreign keys', 'DDL'])
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Data', 'Columns', 'Indexes', 'Foreign keys', 'Constraints', 'DDL'])
   })
 
   it('attaches structure comments to the DataGrid columns by column name', async () => {

@@ -8,7 +8,9 @@ import { useQuerySessionWork } from '../../state/querySessionWork'
 import { DatabaseWorkProvider,useDatabaseDraftWork,hasPendingDatabaseWork,hasBusyDatabaseDraftWork } from '../../state/databaseDraftWork'
 import { SqlConsole, ERDiagram } from '../dbviews'
 import { CreateObjectModal } from '../dbviews/CreateObjectModal'
-import { ObjectAdminModal } from '../dbviews/ObjectAdminModal'
+import { ObjectAdminModal, type ObjectAdminOp } from '../dbviews/ObjectAdminModal'
+import { ObjectDependenciesPanel } from '../dbviews/ObjectDependenciesPanel'
+import { ProcedureRunModal } from '../dbviews/ProcedureRunModal'
 import { useWriteGuard } from '../dbviews/WriteUnlockModal'
 import { DatabaseExportDialog, type DatabaseExportRequest, type DatabaseExportOutcome } from '../dbviews/DatabaseExportDialog'
 import { isServer } from '../../services/transport'
@@ -32,7 +34,32 @@ import {
   type PersistedWorkbenchTab,
 } from '../../state/dbWorkspacePersistence'
 import { listActiveDbConnections, useActiveDbConnections } from '../../state/dbConnections'
-import { runQuery, dropObject, renameObject, truncateTable, duplicateTableStructure, tableStructure, exportDatabaseSql, exportFile, sqlLibSaveFile, dbErrMsg, preferredNamespace, type DbCapabilities, type SqlLibraryFile } from '../../services/db'
+import {
+  runQuery,
+  dropObject,
+  renameObject,
+  truncateTable,
+  emptyTable,
+  duplicateTableStructure,
+  duplicateTableWithData,
+  vacuumTable,
+  refreshMaterializedView,
+  createDatabase,
+  dropDatabase,
+  alterDatabase,
+  attachDatabase,
+  createSchema,
+  dropSchema,
+  tableStructure,
+  exportDatabaseSql,
+  exportFile,
+  sqlLibSaveFile,
+  dbErrMsg,
+  preferredNamespace,
+  type DbCapabilities,
+  type DbObjectType,
+  type SqlLibraryFile,
+} from '../../services/db'
 import type { Connection, SchemaNamespace } from '../../services/types'
 
 export interface DbWorkbenchProps {
@@ -231,8 +258,12 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
 
   // Open CREATE TABLE/VIEW form modal (null → closed). Carries the target schema + kind.
   const [createObj, setCreateObj] = useState<{ schema: string; kind: 'table' | 'view' } | null>(null)
-  // 对象管理(删除/重命名/清空表/复制表结构)的目标 + 操作,驱动 ObjectAdminModal。
-  const [adminObj, setAdminObj] = useState<{ op: 'drop' | 'rename' | 'truncate' | 'duplicate'; objectType: 'TABLE' | 'VIEW'; schema: string; name: string } | null>(null)
+  // 对象管理（13 项数据库/Schema/表管理命令），驱动 ObjectAdminModal。
+  const [adminObj, setAdminObj] = useState<{ op: ObjectAdminOp; objectType: DbObjectType; schema: string; name: string } | null>(null)
+  // WU-09: 对象依赖关系 & 表统计信息弹窗
+  const [inspectObj, setInspectObj] = useState<{ schema: string; name: string; objectType: string; initialTab: 'deps' | 'stats' } | null>(null)
+  // WU-09: 从对象树直接运行存储过程/函数弹窗
+  const [execProc, setExecProc] = useState<{ schema: string; name: string; kind: 'function' | 'procedure' } | null>(null)
   // 对象管理操作的结果提示(成功 toast / 失败错误)。
   const [adminMsg, setAdminMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
   // 整库导出对话框的目标 schema(null → 关闭)。
@@ -663,6 +694,29 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
         active={activeTab?.kind === 'table' ? { schema: activeTab.schema, table: activeTab.table } : null}
         onNewQuery={(schema) => newQuery(undefined, schema ?? namespace?.name)} onOpenER={openER} onOpenCompare={connId && canDataCompare ? openCompare : undefined} onOpenCommands={()=>setCommandsOpen(true)} onNewObjectTemplate={onNewObjectTemplate} onRefresh={refreshSchema}
         onObjectAdmin={connId ? (op, objectType, schema, name) => setAdminObj({ op, objectType, schema, name }) : undefined}
+        onSchemaAdmin={connId ? (op, schema) => setAdminObj({ op, objectType: 'TABLE', schema, name: schema }) : undefined}
+        onRefreshMaterializedView={connId ? async (schema, name) => {
+          try {
+            const outcome = await guard.runGuarded(
+              {
+                connId,
+                connName: conn.name,
+                actionLabel: `${t('workbench.objAdmin.refreshMview')} ${schema}.${name}`,
+                risk: 'standard',
+                readOnly: conn.readOnly,
+                isProduction: conn.prod,
+                savePassword: conn.savePassword,
+              },
+              () => refreshMaterializedView(connId, schema, name, false),
+            )
+            if (!outcome.executed) return
+            setAdminMsg({ kind: 'ok', text: t('workbench.objAdmin.okRefreshMview') })
+          } catch (e) {
+            setAdminMsg({ kind: 'err', text: t('workbench.objAdmin.failed', { msg: dbErrMsg(e) }) })
+          }
+        } : undefined}
+        onInspectObject={connId ? (schema, name, objectType, initialTab = 'deps') => setInspectObj({ schema, name, objectType, initialTab }) : undefined}
+        onExecuteProcedure={connId ? (schema, name, kind) => setExecProc({ schema, name, kind }) : undefined}
         onTransferData={connId ? (schema, table) => setTransferSource({ schema, table }) : undefined}
         onExportDatabase={connId && canExportDatabase ? (schema) => setExportSchema(schema) : undefined}
         onOpenDbSearch={connId ? (schema) => setSearchModalSchema(schema) : undefined}
@@ -675,6 +729,8 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
         disabledSql={!caps.sqlConsole} disabledEr={!caps.er}
         canSqlConsole={caps.sqlConsole} canEr={caps.er} canStructureEdit={caps.structureEdit}
         canViews={caps.views} canFunctions={caps.functions} canDataCompare={canDataCompare}
+        canSchemas={caps.schemas} canMaterializedViews={!!caps.materializedViews} canSequences={!!caps.sequences}
+        isFileDb={['sqlite', 'duckdb'].includes((conn.engine ?? '').toLowerCase())}
         collapsed={effectiveCollapsed} onToggleCollapse={() => setSidebarCollapsed(c => !c)}
         onEditConnection={onEditConnection}
         schemas={connId ? namespaces : undefined} connId={connId??undefined} onLoadNamespace={metadata.loadNamespace} conn={connId ? conn : undefined} live={!!connId} loading={schemaLoading} />
@@ -764,7 +820,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
                 <TablePane conn={conn} connId={connId} caps={caps} schema={tb.schema} table={tb.table} density={density} />
               )}
               {tb.kind === 'object' && (
-                <ObjectPane canEdit={caps.writable&&caps.structureEdit} connId={connId} connName={conn.name} schema={tb.schema} name={tb.name} objKind={tb.objKind} engine={conn.engineId ?? conn.engine} />
+                <ObjectPane canEdit={caps.writable&&caps.structureEdit} connId={connId} connName={conn.name} schema={tb.schema} name={tb.name} objKind={tb.objKind} engine={conn.engineId ?? conn.engine} readOnly={conn.readOnly} isProduction={conn.prod} savePassword={conn.savePassword} />
               )}
               {tb.kind === 'sql' && (
                 <SqlConsole density={density} fresh queryN={tb.qid} writable={caps.writable} connId={connId ?? undefined}
@@ -848,7 +904,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
             }}
           />
         )}
-        {/* 对象管理(删除/重命名/清空表/复制表结构)确认弹窗 — 仅 live 连接。 */}
+        {/* 对象管理确认弹窗（涵盖 13 项数据库/Schema/表管理命令，全部走 useWriteGuard）— 仅 live 连接。 */}
         {adminObj && connId && (
           <ObjectAdminModal
             op={adminObj.op}
@@ -856,9 +912,9 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
             schema={adminObj.schema}
             name={adminObj.name}
             onCancel={() => setAdminObj(null)}
-            onConfirm={async payload => {
+            onConfirm={async (payload, extra) => {
               const { op, objectType, schema, name } = adminObj
-              const risk = op === 'drop' || op === 'truncate' ? 'high' : 'standard'
+              const risk = ['drop', 'truncate', 'empty', 'dropDatabase', 'dropSchema'].includes(op) ? 'high' : 'standard'
               try {
                 const outcome = await guard.runGuarded(
                   {
@@ -873,20 +929,74 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
                   async () => {
                     if (op === 'drop') await dropObject(connId, objectType, schema, name)
                     else if (op === 'truncate') await truncateTable(connId, schema, name)
+                    else if (op === 'empty') await emptyTable(connId, schema, name)
                     else if (op === 'rename') await renameObject(connId, objectType, schema, name, payload ?? '')
-                    else await duplicateTableStructure(connId, schema, name, payload ?? '')
+                    else if (op === 'duplicate') await duplicateTableStructure(connId, schema, name, payload ?? '')
+                    else if (op === 'duplicateWithData') await duplicateTableWithData(connId, schema, name, payload ?? '')
+                    else if (op === 'vacuum') await vacuumTable(connId, { schema, table: name, full: extra?.full, analyze: extra?.analyze })
+                    else if (op === 'createDatabase') await createDatabase(connId, { name: payload ?? '', charset: extra?.charset, collation: extra?.collation, owner: extra?.owner })
+                    else if (op === 'dropDatabase') await dropDatabase(connId, name, false)
+                    else if (op === 'alterDatabase') await alterDatabase(connId, { name, newName: payload, charset: extra?.charset, collation: extra?.collation, owner: extra?.owner })
+                    else if (op === 'attachDatabase') await attachDatabase(connId, { path: extra?.path ?? payload ?? '', alias: extra?.alias ?? '', readOnly: extra?.readOnly })
+                    else if (op === 'createSchema') await createSchema(connId, { name: payload ?? '', ifNotExists: true })
+                    else if (op === 'dropSchema') await dropSchema(connId, { name, ifExists: false, cascade: extra?.cascade })
                   },
                 )
                 if (!outcome.executed) return
                 setAdminObj(null)
-                const okKey = op === 'drop' ? 'okDrop' : op === 'truncate' ? 'okTruncate' : op === 'rename' ? 'okRename' : 'okDuplicate'
-                setAdminMsg({ kind: 'ok', text: t('workbench.objAdmin.' + okKey) })
+                const okKeyMap: Record<ObjectAdminOp, string> = {
+                  drop: 'okDrop',
+                  truncate: 'okTruncate',
+                  empty: 'okEmpty',
+                  rename: 'okRename',
+                  duplicate: 'okDuplicate',
+                  duplicateWithData: 'okDuplicateWithData',
+                  vacuum: 'okVacuum',
+                  createDatabase: 'okCreateDatabase',
+                  dropDatabase: 'okDropDatabase',
+                  alterDatabase: 'okAlterDatabase',
+                  attachDatabase: 'okAttachDatabase',
+                  createSchema: 'okCreateSchema',
+                  dropSchema: 'okDropSchema',
+                }
+                setAdminMsg({ kind: 'ok', text: t('workbench.objAdmin.' + okKeyMap[op]) })
                 refreshSchema()
               } catch (e) {
                 setAdminObj(null)
                 setAdminMsg({ kind: 'err', text: t('workbench.objAdmin.failed', { msg: dbErrMsg(e) }) })
               }
             }}
+          />
+        )}
+        {/* WU-09: 对象依赖关系与表统计信息面板 */}
+        {inspectObj && connId && (
+          <ObjectDependenciesPanel
+            connId={connId}
+            schema={inspectObj.schema}
+            name={inspectObj.name}
+            objectType={inspectObj.objectType}
+            initialTab={inspectObj.initialTab}
+            onNavigateObject={(s, n, ty) => {
+              setInspectObj(null)
+              const targetSchema = s || namespace?.name || ''
+              if (ty.toUpperCase().includes('VIEW')) pickObject(targetSchema, n, 'view', true)
+              else pickTable(targetSchema, n, true)
+            }}
+            onClose={() => setInspectObj(null)}
+          />
+        )}
+        {/* WU-09: 存储过程/函数参数化执行弹窗 */}
+        {execProc && connId && (
+          <ProcedureRunModal
+            connId={connId}
+            connName={conn.name}
+            schema={execProc.schema}
+            name={execProc.name}
+            kind={execProc.kind}
+            readOnly={conn.readOnly}
+            isProduction={conn.prod}
+            savePassword={conn.savePassword}
+            onClose={() => setExecProc(null)}
           />
         )}
         {/* 整库导出对话框 — 仅 live + 支持 SQL(DDL/INSERT)的连接。 */}

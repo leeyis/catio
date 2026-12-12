@@ -556,6 +556,7 @@ impl Driver for MongoDriver {
                 columns: key_fields,
                 unique,
                 method: "btree".into(),
+                ..Default::default()
             });
         }
 
@@ -565,6 +566,7 @@ impl Driver for MongoDriver {
             indexes,
             fks: vec![],
             triggers: vec![],
+            ..Default::default()
         })
     }
 

@@ -577,3 +577,91 @@ async fn distinct_values_and_fk_preview_enforce_ownership_and_anti_injection() {
     assert_eq!(st, 400, "bob must be blocked on fk preview: {body}");
     assert_eq!(body["kind"], json!("NotFound"), "body={body}");
 }
+
+#[tokio::test]
+async fn server_wu09_native_ddl_deps_stats_and_admin_ops_roundtrip() {
+    let (cl, base) = authed().await;
+    let conn = connect_mem(&cl, &base).await;
+
+    let (st, _) = invoke(&cl, &base, "db_query", json!({
+        "connId": conn,
+        "sql": "CREATE TABLE accounts (id INT PRIMARY KEY, balance INT CHECK (balance >= 0))"
+    })).await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(&cl, &base, "db_query", json!({
+        "connId": conn,
+        "sql": "INSERT INTO accounts VALUES (1, 100), (2, 250)"
+    })).await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(&cl, &base, "db_query", json!({
+        "connId": conn,
+        "sql": "CREATE VIEW v_rich AS SELECT id FROM accounts WHERE balance > 200"
+    })).await;
+    assert_eq!(st, 200);
+
+    // 1. db_table_ddl
+    let (st, ddl) = invoke(&cl, &base, "db_table_ddl", json!({
+        "connId": conn, "schema": "main", "table": "accounts", "includeStorage": true
+    })).await;
+    assert_eq!(st, 200, "{ddl}");
+    assert_eq!(ddl["source"], json!("native"));
+    assert!(ddl["ddl"].as_str().unwrap().contains("CHECK (balance >= 0)"), "{ddl}");
+
+    // 2. db_list_extended_objects
+    let (st, ext) = invoke(&cl, &base, "db_list_extended_objects", json!({
+        "connId": conn, "schema": "main"
+    })).await;
+    assert_eq!(st, 200, "{ext}");
+    assert!(ext["sequences"].is_array());
+
+    // 3. db_object_dependencies
+    let (st, deps) = invoke(&cl, &base, "db_object_dependencies", json!({
+        "connId": conn, "schema": "main", "name": "accounts", "objectType": "TABLE"
+    })).await;
+    assert_eq!(st, 200, "{deps}");
+    assert!(
+        deps.as_array().unwrap().iter().any(|d| d["name"] == "v_rich" && d["direction"] == "referenced_by"),
+        "expected v_rich dependency: {deps}"
+    );
+
+    // 4. db_table_stats
+    let (st, stats) = invoke(&cl, &base, "db_table_stats", json!({
+        "connId": conn, "schema": "main", "table": "accounts"
+    })).await;
+    assert_eq!(st, 200, "{stats}");
+    assert_eq!(stats["rowCountEstimate"], json!(2));
+
+    // 5. db_duplicate_table_with_data -> copies both structure and rows
+    let (st, _) = invoke(&cl, &base, "db_duplicate_table_with_data", json!({
+        "connId": conn, "schema": "main", "source": "accounts", "target": "accounts_copy"
+    })).await;
+    assert_eq!(st, 200);
+    let (st, cnt) = invoke(&cl, &base, "db_query", json!({
+        "connId": conn, "sql": "SELECT COUNT(*) FROM accounts_copy"
+    })).await;
+    assert_eq!(st, 200, "{cnt}");
+    assert_eq!(cnt["rows"][0][0], json!(2));
+
+    // 6. db_empty_table (DELETE FROM)
+    let (st, _) = invoke(&cl, &base, "db_empty_table", json!({
+        "connId": conn, "schema": "main", "table": "accounts_copy"
+    })).await;
+    assert_eq!(st, 200);
+    let (st, cnt2) = invoke(&cl, &base, "db_query", json!({
+        "connId": conn, "sql": "SELECT COUNT(*) FROM accounts_copy"
+    })).await;
+    assert_eq!(st, 200, "{cnt2}");
+    assert_eq!(cnt2["rows"][0][0], json!(0));
+
+    // 7. db_vacuum_table
+    let (st, vac) = invoke(&cl, &base, "db_vacuum_table", json!({
+        "connId": conn, "schema": "main", "table": "accounts"
+    })).await;
+    assert_eq!(st, 200, "{vac}");
+
+    // 8. db_attach_database :memory:
+    let (st, att) = invoke(&cl, &base, "db_attach_database", json!({
+        "connId": conn, "path": ":memory:", "alias": "aux_srv"
+    })).await;
+    assert_eq!(st, 200, "{att}");
+}

@@ -1951,3 +1951,459 @@ pub async fn db_fetch_fk_preview(
     );
     Ok(res)
 }
+
+// ── WU-09: Native DDL, extended objects, dependencies, stats & 11 admin ops ──
+
+pub(crate) async fn table_ddl_core(
+    conn_id: &str,
+    schema: &str,
+    table: &str,
+    include_storage: bool,
+    mgr: &ConnManager,
+) -> Result<driver::NativeDdlResult, DbError> {
+    let drv = mgr
+        .get(conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.to_string()))?;
+    drv.table_ddl(schema, table, include_storage).await
+}
+
+pub(crate) async fn list_extended_objects_core(
+    conn_id: &str,
+    schema: &str,
+    mgr: &ConnManager,
+) -> Result<driver::ExtendedObjects, DbError> {
+    let drv = mgr
+        .get(conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.to_string()))?;
+    drv.list_extended_objects(schema).await
+}
+
+pub(crate) async fn object_dependencies_core(
+    conn_id: &str,
+    schema: &str,
+    name: &str,
+    object_type: Option<&str>,
+    mgr: &ConnManager,
+) -> Result<Vec<driver::ObjectDependency>, DbError> {
+    let drv = mgr
+        .get(conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.to_string()))?;
+    crate::db::native_ddl::object_dependencies_for(drv.as_ref(), schema, name, object_type).await
+}
+
+pub(crate) async fn table_stats_core(
+    conn_id: &str,
+    schema: &str,
+    table: &str,
+    mgr: &ConnManager,
+) -> Result<driver::TableStats, DbError> {
+    let drv = mgr
+        .get(conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.to_string()))?;
+    crate::db::native_ddl::table_stats_for(drv.as_ref(), schema, table).await
+}
+
+pub(crate) async fn create_database_core(
+    conn_id: &str,
+    name: String,
+    charset: Option<String>,
+    collation: Option<String>,
+    owner: Option<String>,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_create_database_sql(db_admin_sql::CreateDatabaseSqlOptions {
+        database_type: drv.db_type(),
+        name,
+        charset,
+        collation,
+        owner,
+    })
+    .map_err(DbError::Unsupported)?;
+    let r = drv.query(&sql, 0).await?;
+    Ok(r.rows_affected.unwrap_or(0))
+}
+
+pub(crate) async fn drop_database_core(
+    conn_id: &str,
+    name: String,
+    if_exists: bool,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_drop_database_sql(db_admin_sql::DropDatabaseSqlOptions {
+        database_type: drv.db_type(),
+        name,
+        if_exists,
+    })
+    .map_err(DbError::Unsupported)?;
+    drop_or_absent(drv.query(&sql, 0).await)
+}
+
+pub(crate) async fn alter_database_core(
+    conn_id: &str,
+    name: String,
+    new_name: Option<String>,
+    charset: Option<String>,
+    collation: Option<String>,
+    owner: Option<String>,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_alter_database_sql(db_admin_sql::AlterDatabaseSqlOptions {
+        database_type: drv.db_type(),
+        name,
+        new_name,
+        charset,
+        collation,
+        owner,
+    })
+    .map_err(DbError::Unsupported)?;
+    let r = drv.query(&sql, 0).await?;
+    Ok(r.rows_affected.unwrap_or(0))
+}
+
+pub(crate) async fn attach_database_core(
+    conn_id: &str,
+    path: String,
+    alias: String,
+    read_only: bool,
+    web_mode: bool,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_attach_database_sql(
+        db_admin_sql::AttachDatabaseSqlOptions {
+            database_type: drv.db_type(),
+            path,
+            alias,
+            read_only,
+        },
+        web_mode,
+    )
+    .map_err(DbError::Unsupported)?;
+    let r = drv.query(&sql, 0).await?;
+    Ok(r.rows_affected.unwrap_or(0))
+}
+
+pub(crate) async fn create_schema_core(
+    conn_id: &str,
+    name: String,
+    if_not_exists: bool,
+    authorization: Option<String>,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_create_schema_sql(db_admin_sql::CreateSchemaSqlOptions {
+        database_type: drv.db_type(),
+        name,
+        if_not_exists,
+        authorization,
+    })
+    .map_err(DbError::Unsupported)?;
+    let r = drv.query(&sql, 0).await?;
+    Ok(r.rows_affected.unwrap_or(0))
+}
+
+pub(crate) async fn drop_schema_core(
+    conn_id: &str,
+    name: String,
+    if_exists: bool,
+    cascade: bool,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_drop_schema_sql(db_admin_sql::DropSchemaSqlOptions {
+        database_type: drv.db_type(),
+        name,
+        if_exists,
+        cascade,
+    })
+    .map_err(DbError::Unsupported)?;
+    drop_or_absent(drv.query(&sql, 0).await)
+}
+
+pub(crate) async fn empty_table_core(
+    conn_id: &str,
+    schema: Option<String>,
+    table: String,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_empty_table_sql(TableAdminSqlOptions {
+        database_type: drv.db_type(),
+        schema,
+        table_name: table,
+    })
+    .map_err(DbError::Unsupported)?;
+    let r = drv.query(&sql, 0).await?;
+    Ok(r.rows_affected.unwrap_or(0))
+}
+
+pub(crate) async fn duplicate_table_with_data_core(
+    conn_id: &str,
+    schema: Option<String>,
+    source: String,
+    target: String,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_duplicate_table_with_data_sql(DuplicateTableStructureSqlOptions {
+        database_type: drv.db_type(),
+        schema,
+        source_name: source,
+        target_name: target,
+    })
+    .map_err(DbError::Unsupported)?;
+    let r = drv.query(&sql, 0).await?;
+    Ok(r.rows_affected.unwrap_or(0))
+}
+
+pub(crate) async fn refresh_materialized_view_core(
+    conn_id: &str,
+    schema: Option<String>,
+    name: String,
+    concurrently: bool,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_refresh_materialized_view_sql(
+        db_admin_sql::RefreshMaterializedViewSqlOptions {
+            database_type: drv.db_type(),
+            schema,
+            name,
+            concurrently,
+        },
+    )
+    .map_err(DbError::Unsupported)?;
+    let r = drv.query(&sql, 0).await?;
+    Ok(r.rows_affected.unwrap_or(0))
+}
+
+pub(crate) async fn vacuum_table_core(
+    conn_id: &str,
+    schema: Option<String>,
+    table: Option<String>,
+    full: bool,
+    analyze: bool,
+    mgr: &ConnManager,
+) -> Result<u64, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_vacuum_table_sql(db_admin_sql::VacuumTableSqlOptions {
+        database_type: drv.db_type(),
+        schema,
+        table_name: table,
+        full,
+        analyze,
+    })
+    .map_err(DbError::Unsupported)?;
+    let r = drv.query(&sql, 0).await?;
+    Ok(r.rows_affected.unwrap_or(0))
+}
+
+pub(crate) async fn execute_procedure_core(
+    conn_id: &str,
+    schema: Option<String>,
+    name: String,
+    kind: Option<String>,
+    params: Vec<db_admin_sql::ProcedureParamValue>,
+    max_rows: u32,
+    mgr: &ConnManager,
+) -> Result<QueryResult, DbError> {
+    let drv = writable_drv(conn_id, mgr).await?;
+    let sql = db_admin_sql::build_execute_procedure_sql(db_admin_sql::ExecuteProcedureSqlOptions {
+        database_type: drv.db_type(),
+        schema,
+        name,
+        kind,
+        params,
+    })
+    .map_err(DbError::Unsupported)?;
+    drv.query(&sql, max_rows).await
+}
+
+#[tauri::command]
+pub async fn db_table_ddl(
+    conn_id: String,
+    schema: String,
+    table: String,
+    include_storage: Option<bool>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<driver::NativeDdlResult, DbError> {
+    table_ddl_core(&conn_id, &schema, &table, include_storage.unwrap_or(true), &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_list_extended_objects(
+    conn_id: String,
+    schema: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<driver::ExtendedObjects, DbError> {
+    list_extended_objects_core(&conn_id, &schema, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_object_dependencies(
+    conn_id: String,
+    schema: String,
+    name: String,
+    object_type: Option<String>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<Vec<driver::ObjectDependency>, DbError> {
+    object_dependencies_core(&conn_id, &schema, &name, object_type.as_deref(), &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_table_stats(
+    conn_id: String,
+    schema: String,
+    table: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<driver::TableStats, DbError> {
+    table_stats_core(&conn_id, &schema, &table, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_create_database(
+    conn_id: String,
+    name: String,
+    charset: Option<String>,
+    collation: Option<String>,
+    owner: Option<String>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    create_database_core(&conn_id, name, charset, collation, owner, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_drop_database(
+    conn_id: String,
+    name: String,
+    if_exists: Option<bool>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    drop_database_core(&conn_id, name, if_exists.unwrap_or(false), &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_alter_database(
+    conn_id: String,
+    name: String,
+    new_name: Option<String>,
+    charset: Option<String>,
+    collation: Option<String>,
+    owner: Option<String>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    alter_database_core(&conn_id, name, new_name, charset, collation, owner, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_attach_database(
+    conn_id: String,
+    path: String,
+    alias: String,
+    read_only: Option<bool>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    attach_database_core(&conn_id, path, alias, read_only.unwrap_or(false), false, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_create_schema(
+    conn_id: String,
+    name: String,
+    if_not_exists: Option<bool>,
+    authorization: Option<String>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    create_schema_core(&conn_id, name, if_not_exists.unwrap_or(false), authorization, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_drop_schema(
+    conn_id: String,
+    name: String,
+    if_exists: Option<bool>,
+    cascade: Option<bool>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    drop_schema_core(&conn_id, name, if_exists.unwrap_or(false), cascade.unwrap_or(false), &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_empty_table(
+    conn_id: String,
+    schema: Option<String>,
+    table: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    empty_table_core(&conn_id, schema, table, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_duplicate_table_with_data(
+    conn_id: String,
+    schema: Option<String>,
+    source: String,
+    target: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    duplicate_table_with_data_core(&conn_id, schema, source, target, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_refresh_materialized_view(
+    conn_id: String,
+    schema: Option<String>,
+    name: String,
+    concurrently: Option<bool>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    refresh_materialized_view_core(&conn_id, schema, name, concurrently.unwrap_or(false), &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_vacuum_table(
+    conn_id: String,
+    schema: Option<String>,
+    table: Option<String>,
+    full: Option<bool>,
+    analyze: Option<bool>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<u64, DbError> {
+    vacuum_table_core(&conn_id, schema, table, full.unwrap_or(false), analyze.unwrap_or(false), &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_execute_procedure(
+    conn_id: String,
+    schema: Option<String>,
+    name: String,
+    kind: Option<String>,
+    params: Vec<db_admin_sql::ProcedureParamValue>,
+    max_rows: Option<u32>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<QueryResult, DbError> {
+    let mut res = execute_procedure_core(
+        &conn_id,
+        schema,
+        name,
+        kind,
+        params,
+        max_rows.unwrap_or(1000),
+        &mgr,
+    )
+    .await?;
+    mgr.externalize_large_values(
+        &conn_id,
+        None,
+        &mut res,
+        crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD,
+    );
+    Ok(res)
+}

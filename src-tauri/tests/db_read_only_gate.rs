@@ -491,6 +491,51 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
                 }
             }),
         ),
+        // WU-09: All 11 new management/write commands MUST enforce the read-only gate!
+        (
+            "db_create_database",
+            json!({ "connId": ro_conn, "name": "ro_new_db" }),
+        ),
+        (
+            "db_drop_database",
+            json!({ "connId": ro_conn, "name": "ro_old_db" }),
+        ),
+        (
+            "db_alter_database",
+            json!({ "connId": ro_conn, "name": "ro_old_db", "newName": "ro_renamed_db" }),
+        ),
+        (
+            "db_attach_database",
+            json!({ "connId": ro_conn, "path": ":memory:", "alias": "ro_aux" }),
+        ),
+        (
+            "db_create_schema",
+            json!({ "connId": ro_conn, "name": "ro_new_schema" }),
+        ),
+        (
+            "db_drop_schema",
+            json!({ "connId": ro_conn, "name": "ro_old_schema" }),
+        ),
+        (
+            "db_empty_table",
+            json!({ "connId": ro_conn, "table": "orders" }),
+        ),
+        (
+            "db_duplicate_table_with_data",
+            json!({ "connId": ro_conn, "source": "orders", "target": "orders_full_copy" }),
+        ),
+        (
+            "db_refresh_materialized_view",
+            json!({ "connId": ro_conn, "name": "mv_orders" }),
+        ),
+        (
+            "db_vacuum_table",
+            json!({ "connId": ro_conn, "table": "orders" }),
+        ),
+        (
+            "db_execute_procedure",
+            json!({ "connId": ro_conn, "name": "sp_orders", "params": [] }),
+        ),
     ];
 
     for (cmd, args) in write_routes {

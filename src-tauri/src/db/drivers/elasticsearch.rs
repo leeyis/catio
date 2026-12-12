@@ -269,6 +269,7 @@ impl Driver for ElasticsearchDriver {
             indexes: Vec::<IndexDef>::new(),
             fks: Vec::<ForeignKeyDef>::new(),
             triggers: Vec::new(),
+            ..Default::default()
         })
     }
 

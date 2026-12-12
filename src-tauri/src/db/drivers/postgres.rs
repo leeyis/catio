@@ -1259,7 +1259,8 @@ impl Driver for PostgresDriver {
              array_agg(COALESCE(a.attname, pg_get_indexdef(ix.indexrelid, k.n::int, true)) \
                ORDER BY k.n) AS columns, \
              ix.indisunique AS is_unique, \
-             am.amname AS index_type \
+             am.amname AS index_type, \
+             pg_get_expr(ix.indpred, ix.indrelid) AS predicate \
              FROM pg_index ix \
              JOIN pg_class t ON t.oid = ix.indrelid \
              JOIN pg_class i ON i.oid = ix.indexrelid \
@@ -1275,11 +1276,16 @@ impl Driver for PostgresDriver {
 
         let indexes: Vec<IndexDef> = idx_rows.iter().map(|r| {
             let cols: Vec<String> = r.try_get::<_, Vec<String>>(1).unwrap_or_default();
+            let cols_csv = cols.join(", ");
+            let column_defs = crate::db::native_ddl::build_index_column_defs(&cols_csv, &columns);
+            let predicate = r.try_get::<_, Option<String>>(4).ok().flatten().filter(|s| !s.trim().is_empty());
             IndexDef {
                 name: r.get::<_, String>(0),
-                columns: cols.join(", "),
+                columns: cols_csv,
                 unique: r.try_get::<_, bool>(2).unwrap_or(false),
                 method: r.try_get::<_, String>(3).unwrap_or_else(|_| "btree".into()),
+                column_defs,
+                predicate,
             }
         }).collect();
 
@@ -1317,7 +1323,346 @@ impl Driver for PostgresDriver {
             .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
             .unwrap_or_default();
 
-        Ok(TableStructure { comment, columns, indexes, fks, triggers })
+        // ---- constraints (CHECK / UNIQUE / PRIMARY KEY / EXCLUDE) ----
+        let constraints: Vec<crate::db::driver::ConstraintDef> = match client
+            .query(
+                "SELECT con.conname, con.contype::text, pg_get_constraintdef(con.oid, true), con.convalidated \
+                 FROM pg_catalog.pg_constraint con \
+                 JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 AND con.contype IN ('c', 'u', 'p', 'x') \
+                 ORDER BY con.conname",
+                &[&schema, &table],
+            )
+            .await
+        {
+            Ok(rows) => rows
+                .iter()
+                .map(|r| {
+                    let contype: String = r.try_get(1).unwrap_or_default();
+                    let kind = match contype.as_str() {
+                        "c" => "CHECK",
+                        "u" => "UNIQUE",
+                        "p" => "PRIMARY KEY",
+                        "x" => "EXCLUDE",
+                        other => other,
+                    };
+                    crate::db::driver::ConstraintDef {
+                        name: r.try_get::<_, String>(0).unwrap_or_default(),
+                        kind: kind.to_string(),
+                        expression: r.try_get::<_, String>(2).unwrap_or_default(),
+                        columns: Vec::new(),
+                        enforced: r.try_get::<_, bool>(3).ok(),
+                    }
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+        // ---- partitions (declarative PG 10+ partitioning) ----
+        let partitions: Vec<crate::db::driver::PartitionDef> = match client
+            .query(
+                "SELECT child.relname, \
+                 pg_get_expr(child.relpartbound, child.oid), \
+                 child.reltuples::bigint, \
+                 pg_total_relation_size(child.oid)::bigint, \
+                 pg_get_partkeydef(parent.oid) \
+                 FROM pg_catalog.pg_inherits inh \
+                 JOIN pg_catalog.pg_class parent ON parent.oid = inh.inhparent \
+                 JOIN pg_catalog.pg_namespace pn ON pn.oid = parent.relnamespace \
+                 JOIN pg_catalog.pg_class child ON child.oid = inh.inhrelid \
+                 WHERE pn.nspname = $1 AND parent.relname = $2 AND child.relispartition \
+                 ORDER BY child.relname",
+                &[&schema, &table],
+            )
+            .await
+        {
+            Ok(rows) => rows
+                .iter()
+                .map(|r| {
+                    let partkey: Option<String> = r.try_get::<_, Option<String>>(4).ok().flatten();
+                    let strategy = partkey
+                        .as_deref()
+                        .and_then(|k| k.split('(').next())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    crate::db::driver::PartitionDef {
+                        name: r.try_get::<_, String>(0).unwrap_or_default(),
+                        strategy,
+                        expression: r.try_get::<_, Option<String>>(1).ok().flatten().unwrap_or_default(),
+                        rows_estimate: r.try_get::<_, Option<i64>>(2).ok().flatten(),
+                        size_bytes: r.try_get::<_, Option<i64>>(3).ok().flatten(),
+                    }
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+        // ---- table options (partition key, reloptions, tablespace) ----
+        let options: Option<crate::db::driver::TableOptions> = match client
+            .query_opt(
+                "SELECT pg_get_partkeydef(c.oid), c.reloptions, ts.spcname \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 LEFT JOIN pg_catalog.pg_tablespace ts ON ts.oid = c.reltablespace \
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                &[&schema, &table],
+            )
+            .await
+        {
+            Ok(Some(r)) => {
+                let partition_by = r.try_get::<_, Option<String>>(0).ok().flatten().filter(|s| !s.is_empty());
+                let storage_parameters = r.try_get::<_, Option<Vec<String>>>(1).ok().flatten().unwrap_or_default();
+                let tablespace = r.try_get::<_, Option<String>>(2).ok().flatten().filter(|s| !s.is_empty());
+                if partition_by.is_some() || !storage_parameters.is_empty() || tablespace.is_some() {
+                    Some(crate::db::driver::TableOptions {
+                        partition_by,
+                        storage_parameters,
+                        tablespace,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        Ok(TableStructure {
+            comment,
+            columns,
+            indexes,
+            fks,
+            triggers,
+            constraints,
+            partitions,
+            options,
+        })
+    }
+
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<crate::db::driver::NativeDdlResult, DbError> {
+        let st = self.table_structure(schema, table).await?;
+        let client = self.pool.get().await.map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let qtable = crate::db::dialect::qualified_table(DatabaseType::Postgres, true, Some(schema), table);
+
+        let mut body: Vec<String> = Vec::new();
+        for col in &st.columns {
+            let mut line = format!("  {} {}", crate::db::dialect::quote_ident(DatabaseType::Postgres, &col.name), col.type_name);
+            if !col.nullable {
+                line.push_str(" NOT NULL");
+            }
+            if let Some(def) = col.default.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                line.push_str(&format!(" DEFAULT {def}"));
+            }
+            body.push(line);
+        }
+        // Native pg_get_constraintdef rows for PK/UNIQUE/CHECK/EXCLUDE + FK
+        if let Ok(con_rows) = client
+            .query(
+                "SELECT con.conname, pg_get_constraintdef(con.oid, true) \
+                 FROM pg_catalog.pg_constraint con \
+                 JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 \
+                 ORDER BY CASE con.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'f' THEN 2 ELSE 3 END, con.conname",
+                &[&schema, &table],
+            )
+            .await
+        {
+            for r in con_rows {
+                let cname: String = r.try_get(0).unwrap_or_default();
+                let cdef: String = r.try_get(1).unwrap_or_default();
+                if !cdef.is_empty() {
+                    body.push(format!(
+                        "  CONSTRAINT {} {cdef}",
+                        crate::db::dialect::quote_ident(DatabaseType::Postgres, &cname)
+                    ));
+                }
+            }
+        }
+
+        let mut ddl = format!("CREATE TABLE {qtable} (\n{}\n)", body.join(",\n"));
+        if let Some(opts) = &st.options {
+            if let Some(part) = opts.partition_by.as_deref().filter(|s| !s.is_empty()) {
+                ddl.push_str(&format!(" PARTITION BY {part}"));
+            }
+            if include_storage {
+                if !opts.storage_parameters.is_empty() {
+                    ddl.push_str(&format!("\nWITH ({})", opts.storage_parameters.join(", ")));
+                }
+                if let Some(ts) = opts.tablespace.as_deref().filter(|s| !s.is_empty()) {
+                    ddl.push_str(&format!(
+                        "\nTABLESPACE {}",
+                        crate::db::dialect::quote_ident(DatabaseType::Postgres, ts)
+                    ));
+                }
+            }
+        }
+        ddl.push(';');
+
+        // Native index definitions (excluding constraint-backed indexes already emitted above)
+        if let Ok(idx_rows) = client
+            .query(
+                "SELECT pg_get_indexdef(ix.indexrelid) \
+                 FROM pg_catalog.pg_index ix \
+                 JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+                 LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = ix.indexrelid \
+                 WHERE n.nspname = $1 AND t.relname = $2 AND con.oid IS NULL \
+                 ORDER BY ix.indexrelid",
+                &[&schema, &table],
+            )
+            .await
+        {
+            for r in idx_rows {
+                if let Ok(def) = r.try_get::<_, String>(0) {
+                    ddl.push_str(&format!("\n{def};"));
+                }
+            }
+        }
+
+        // Partition child declarations
+        for part in &st.partitions {
+            let qpart = crate::db::dialect::qualified_table(DatabaseType::Postgres, true, Some(schema), &part.name);
+            if !part.expression.is_empty() {
+                ddl.push_str(&format!("\nCREATE TABLE {qpart} PARTITION OF {qtable} {};", part.expression));
+            }
+        }
+
+        // Table & column comments
+        if !st.comment.trim().is_empty() {
+            ddl.push_str(&format!(
+                "\nCOMMENT ON TABLE {qtable} IS {};",
+                crate::db::dialect::quote_literal(st.comment.trim())
+            ));
+        }
+        for col in &st.columns {
+            if !col.comment.trim().is_empty() {
+                ddl.push_str(&format!(
+                    "\nCOMMENT ON COLUMN {qtable}.{} IS {};",
+                    crate::db::dialect::quote_ident(DatabaseType::Postgres, &col.name),
+                    crate::db::dialect::quote_literal(col.comment.trim())
+                ));
+            }
+        }
+
+        Ok(crate::db::driver::NativeDdlResult {
+            source: "native".into(),
+            ddl,
+            warnings: Vec::new(),
+            engine_detail: Some("pg_catalog".into()),
+        })
+    }
+
+    async fn list_extended_objects(
+        &self,
+        schema: &str,
+    ) -> Result<crate::db::driver::ExtendedObjects, DbError> {
+        let client = self.pool.get().await.map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let mut ext = crate::db::driver::ExtendedObjects::default();
+
+        if let Ok(rows) = client
+            .query(
+                "SELECT matviewname, ispopulated FROM pg_catalog.pg_matviews WHERE schemaname = $1 ORDER BY matviewname",
+                &[&schema],
+            )
+            .await
+        {
+            for r in rows {
+                let name: String = r.try_get(0).unwrap_or_default();
+                let populated: bool = r.try_get(1).unwrap_or(false);
+                ext.materialized_views.push(crate::db::driver::ExtendedObjectItem {
+                    name,
+                    schema: Some(schema.to_string()),
+                    detail: Some(if populated { "populated".into() } else { "unpopulated".into() }),
+                    comment: None,
+                });
+            }
+        }
+
+        if let Ok(rows) = client
+            .query(
+                "SELECT sequencename, data_type::text FROM pg_catalog.pg_sequences WHERE schemaname = $1 ORDER BY sequencename",
+                &[&schema],
+            )
+            .await
+        {
+            for r in rows {
+                ext.sequences.push(crate::db::driver::ExtendedObjectItem {
+                    name: r.try_get(0).unwrap_or_default(),
+                    schema: Some(schema.to_string()),
+                    detail: r.try_get::<_, Option<String>>(1).ok().flatten(),
+                    comment: None,
+                });
+            }
+        }
+
+        if let Ok(rows) = client
+            .query(
+                "SELECT t.typname, CASE t.typtype WHEN 'e' THEN 'ENUM' WHEN 'c' THEN 'COMPOSITE' WHEN 'd' THEN 'DOMAIN' WHEN 'r' THEN 'RANGE' ELSE t.typtype::text END \
+                 FROM pg_catalog.pg_type t \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+                 LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
+                 WHERE n.nspname = $1 AND t.typtype IN ('e', 'c', 'd', 'r') \
+                   AND (c.relkind IS NULL OR c.relkind = 'c') \
+                 ORDER BY t.typname",
+                &[&schema],
+            )
+            .await
+        {
+            for r in rows {
+                ext.custom_types.push(crate::db::driver::ExtendedObjectItem {
+                    name: r.try_get(0).unwrap_or_default(),
+                    schema: Some(schema.to_string()),
+                    detail: r.try_get::<_, Option<String>>(1).ok().flatten(),
+                    comment: None,
+                });
+            }
+        }
+
+        if let Ok(rows) = client
+            .query(
+                "SELECT e.extname, e.extversion \
+                 FROM pg_catalog.pg_extension e \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+                 WHERE n.nspname = $1 ORDER BY e.extname",
+                &[&schema],
+            )
+            .await
+        {
+            for r in rows {
+                ext.extensions.push(crate::db::driver::ExtendedObjectItem {
+                    name: r.try_get(0).unwrap_or_default(),
+                    schema: Some(schema.to_string()),
+                    detail: r.try_get::<_, Option<String>>(1).ok().flatten(),
+                    comment: None,
+                });
+            }
+        }
+
+        if let Ok(rows) = client
+            .query(
+                "SELECT rulename, tablename FROM pg_catalog.pg_rules WHERE schemaname = $1 ORDER BY tablename, rulename",
+                &[&schema],
+            )
+            .await
+        {
+            for r in rows {
+                ext.rules.push(crate::db::driver::ExtendedObjectItem {
+                    name: r.try_get(0).unwrap_or_default(),
+                    schema: Some(schema.to_string()),
+                    detail: r.try_get::<_, Option<String>>(1).ok().flatten(),
+                    comment: None,
+                });
+            }
+        }
+
+        Ok(ext)
     }
 
     async fn er_relations(&self, schema: &str) -> Result<Vec<ErRelation>, DbError> {

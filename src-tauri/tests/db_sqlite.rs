@@ -290,3 +290,109 @@ async fn sqlite_column_distinct_values_includes_null_caps_at_200_and_blocks_inje
     assert_eq!(capped.items.len(), 200);
     assert!(capped.truncated, "expected truncated=true when >200 distinct values exist");
 }
+
+#[tokio::test]
+async fn sqlite_native_ddl_check_partial_index_deps_stats_and_attach_db() {
+    use catio_lib::db::native_ddl::{object_dependencies_for, table_stats_for};
+
+    let drv = connect(&mem_args()).await.expect("connect");
+    drv.query(
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY, code TEXT NOT NULL)",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE TABLE items (\
+            id INTEGER PRIMARY KEY, \
+            parent_id INTEGER REFERENCES parents(id), \
+            price REAL NOT NULL CONSTRAINT chk_price CHECK (price >= 0), \
+            sku TEXT\
+         ) WITHOUT ROWID",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE UNIQUE INDEX idx_items_sku_active ON items (sku DESC) WHERE sku IS NOT NULL",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE VIEW v_expensive_items AS SELECT id, price FROM items WHERE price > 10",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE TRIGGER trg_items_ins AFTER INSERT ON items BEGIN SELECT 1; END",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query("INSERT INTO parents VALUES (1, 'P1')", 0).await.unwrap();
+    drv.query("INSERT INTO items VALUES (1, 1, 25.5, 'SKU-1'), (2, 1, 5.0, NULL)", 0)
+        .await
+        .unwrap();
+
+    // 1. TableStructure includes CHECK constraints, structured index column_defs & partial predicate, and options.
+    let st = drv.table_structure("main", "items").await.unwrap();
+    assert!(
+        st.constraints.iter().any(|c| c.kind == "CHECK" && c.name == "chk_price" && c.expression.contains("price >= 0")),
+        "expected CHECK constraint, got: {:?}",
+        st.constraints
+    );
+    let sku_idx = st
+        .indexes
+        .iter()
+        .find(|i| i.name == "idx_items_sku_active")
+        .expect("partial unique index");
+    assert_eq!(sku_idx.predicate.as_deref(), Some("sku IS NOT NULL"));
+    assert_eq!(sku_idx.column_defs.len(), 1);
+    assert_eq!(sku_idx.column_defs[0].name, "sku");
+    assert_eq!(sku_idx.column_defs[0].order.as_deref(), Some("DESC"));
+    assert_eq!(sku_idx.column_defs[0].nullable, Some(true));
+    assert!(
+        st.options.as_ref().is_some_and(|o| o.storage_parameters.iter().any(|p| p == "WITHOUT ROWID")),
+        "expected WITHOUT ROWID in options: {:?}",
+        st.options
+    );
+
+    // 2. Native DDL includes CHECK, index, trigger, and toggles WITHOUT ROWID with include_storage.
+    let ddl_full = drv.table_ddl("main", "items", true).await.unwrap();
+    assert_eq!(ddl_full.source, "native");
+    assert!(ddl_full.ddl.contains("WITHOUT ROWID"), "{}", ddl_full.ddl);
+    assert!(ddl_full.ddl.contains("CHECK (price >= 0)"), "{}", ddl_full.ddl);
+    assert!(ddl_full.ddl.contains("idx_items_sku_active"), "{}", ddl_full.ddl);
+    assert!(ddl_full.ddl.contains("trg_items_ins"), "{}", ddl_full.ddl);
+
+    let ddl_no_storage = drv.table_ddl("main", "items", false).await.unwrap();
+    assert_eq!(ddl_no_storage.source, "native");
+    assert!(!ddl_no_storage.ddl.to_ascii_uppercase().contains("WITHOUT ROWID"), "{}", ddl_no_storage.ddl);
+
+    // 3. Dependencies & stats.
+    let deps = object_dependencies_for(drv.as_ref(), "main", "items", Some("TABLE"))
+        .await
+        .unwrap();
+    assert!(
+        deps.iter().any(|d| d.direction == "depends_on" && d.name == "parents"),
+        "expected FK dependency on parents: {deps:?}"
+    );
+    assert!(
+        deps.iter().any(|d| d.direction == "referenced_by" && d.name == "v_expensive_items"),
+        "expected view dependency: {deps:?}"
+    );
+    assert!(
+        deps.iter().any(|d| d.direction == "referenced_by" && d.name == "trg_items_ins"),
+        "expected trigger dependency: {deps:?}"
+    );
+
+    let stats = table_stats_for(drv.as_ref(), "main", "items").await.unwrap();
+    assert_eq!(stats.row_count_estimate, Some(2));
+
+    // 4. ATTACH DATABASE shows up in list_schemas.
+    drv.query("ATTACH DATABASE ':memory:' AS \"aux_mem\"", 0).await.unwrap();
+    let schemas = drv.list_schemas().await.unwrap();
+    assert!(schemas.iter().any(|s| s == "aux_mem"), "expected aux_mem in {schemas:?}");
+}

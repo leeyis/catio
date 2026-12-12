@@ -583,3 +583,58 @@ async fn web_sql_library_is_isolated_per_user_and_rejects_arbitrary_host_paths()
     })).await;
     assert_ne!(st, 200, "bob must not run db_search_structure on alice's conn: {body}");
 }
+
+#[tokio::test]
+async fn web_attach_database_blocks_host_paths_and_enforces_ownership() {
+    let base = start().await;
+    let (alice, bob) = alice_and_bob(&base).await;
+
+    let (st, alice_conn_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{alice_conn_body}");
+    let alice_conn = alice_conn_body["connId"].as_str().unwrap().to_string();
+
+    // P0 Web security redline: arbitrary host paths (especially catio.db) MUST be rejected!
+    for bad_path in [
+        "catio.db",
+        "./catio.db",
+        "../catio.db",
+        "data/catio.db",
+        "/etc/passwd",
+        "/tmp/evil.sqlite",
+        "file:catio.db?mode=ro",
+        "",
+    ] {
+        let (st, body) = invoke(&alice, &base, "db_attach_database", json!({
+            "connId": alice_conn,
+            "path": bad_path,
+            "alias": "pwn"
+        })).await;
+        assert_eq!(st, 400, "web db_attach_database must reject host path `{bad_path}`: {body}");
+        assert_eq!(body["kind"], "Unsupported", "expected Unsupported for `{bad_path}`: {body}");
+    }
+
+    // `:memory:` IS allowed in Web mode for the connection owner.
+    let (st, ok_body) = invoke(&alice, &base, "db_attach_database", json!({
+        "connId": alice_conn,
+        "path": ":memory:",
+        "alias": "aux_mem"
+    })).await;
+    assert_eq!(st, 200, "web db_attach_database :memory: must succeed: {ok_body}");
+
+    // Cross-user isolation: Bob MUST NOT call WU-09 metadata or admin commands on Alice's connId.
+    for (cmd, payload) in [
+        ("db_attach_database", json!({ "connId": alice_conn, "path": ":memory:", "alias": "bob_aux" })),
+        ("db_table_ddl", json!({ "connId": alice_conn, "schema": "main", "table": "t", "includeStorage": true })),
+        ("db_list_extended_objects", json!({ "connId": alice_conn, "schema": "main" })),
+        ("db_object_dependencies", json!({ "connId": alice_conn, "schema": "main", "name": "t" })),
+        ("db_table_stats", json!({ "connId": alice_conn, "schema": "main", "table": "t" })),
+        ("db_empty_table", json!({ "connId": alice_conn, "table": "t" })),
+        ("db_vacuum_table", json!({ "connId": alice_conn, "table": "t" })),
+    ] {
+        let (st, body) = invoke(&bob, &base, cmd, payload).await;
+        assert_eq!(st, 400, "bob must be denied `{cmd}` on alice's conn: {body}");
+        assert_eq!(body["kind"], "NotFound", "expected NotFound for bob on `{cmd}`: {body}");
+    }
+}

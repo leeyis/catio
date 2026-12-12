@@ -8,9 +8,15 @@ import { ObjectPane } from './ObjectPane'
 // string and observe the save call.
 const objectSource = vi.fn()
 const saveObjectSource = vi.fn()
+const executeProcedure = vi.fn()
+const objectDependencies = vi.fn()
+const tableStats = vi.fn()
 vi.mock('../../services/db', () => ({
   objectSource: (...a: unknown[]) => objectSource(...a),
   saveObjectSource: (...a: unknown[]) => saveObjectSource(...a),
+  executeProcedure: (...a: unknown[]) => executeProcedure(...a),
+  objectDependencies: (...a: unknown[]) => objectDependencies(...a),
+  tableStats: (...a: unknown[]) => tableStats(...a),
   dbErrMsg: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }))
 
@@ -108,5 +114,54 @@ describe('ObjectPane 源码编辑保存', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
     expect(await screen.findByText(/Save failed: boom/)).toBeInTheDocument()
+  })
+})
+
+describe('ObjectPane WU-09 存储过程执行与依赖关系面板', () => {
+  beforeAll(async () => { await i18n.changeLanguage('en') })
+  beforeEach(() => {
+    objectSource.mockReset()
+    executeProcedure.mockReset()
+    objectDependencies.mockReset()
+    tableStats.mockReset()
+  })
+
+  it('opens ProcedureRunModal for functions/procedures, executes with typed params, and renders results', async () => {
+    objectSource.mockResolvedValue('CREATE FUNCTION calc_tax(amount numeric) RETURNS numeric AS $$ SELECT amount * 0.1 $$ LANGUAGE sql;')
+    executeProcedure.mockResolvedValue({ columns: [{ name: 'calc_tax', type: 'numeric' }], rows: [[42.5]] })
+    wrap(<ObjectPane connId="c1" schema="public" name="calc_tax" objKind="function" />)
+    await screen.findByTestId('sql-editor')
+
+    fireEvent.click(screen.getByTestId('obj-execute-btn'))
+    expect(await screen.findByTestId('procedure-run-modal')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('proc-add-param'))
+    fireEvent.change(screen.getByTestId('proc-param-name-0'), { target: { value: 'amount' } })
+    fireEvent.change(screen.getByTestId('proc-param-type-0'), { target: { value: 'number' } })
+    fireEvent.change(screen.getByTestId('proc-param-val-0'), { target: { value: '425' } })
+    fireEvent.click(screen.getByTestId('proc-run-submit'))
+
+    await waitFor(() => expect(executeProcedure).toHaveBeenCalledWith('c1', {
+      schema: 'public',
+      name: 'calc_tax',
+      kind: 'function',
+      params: [{ name: 'amount', value: 425, sqlType: 'NUMERIC' }],
+    }))
+    expect(await screen.findByTestId('proc-run-result')).toHaveTextContent('42.5')
+  })
+
+  it('opens ObjectDependenciesPanel and renders depends_on and referenced_by items', async () => {
+    objectSource.mockResolvedValue('CREATE VIEW v_orders AS SELECT * FROM orders;')
+    objectDependencies.mockResolvedValue([
+      { direction: 'depends_on', schema: 'public', name: 'orders', objectType: 'TABLE' },
+      { direction: 'referenced_by', schema: 'public', name: 'v_orders_summary', objectType: 'VIEW' },
+    ])
+    wrap(<ObjectPane connId="c1" schema="public" name="v_orders" objKind="view" />)
+    await screen.findByTestId('sql-editor')
+    expect(screen.queryByTestId('obj-execute-btn')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('obj-deps-btn'))
+    const modal = await screen.findByTestId('object-dependencies-modal')
+    expect(modal).toHaveTextContent('public.orders')
+    expect(modal).toHaveTextContent('public.v_orders_summary')
   })
 })

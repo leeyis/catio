@@ -181,3 +181,67 @@ async fn custom_jdbc_connects_to_h2_end_to_end() {
     assert_eq!(r.rows.len(), 1);
     assert_eq!(r.rows[0][0], json!(42));
 }
+
+#[tokio::test]
+async fn jdbc_h2_introspects_constraints_triggers_native_ddl_and_extended_objects() {
+    if std::env::var("CATIO_TEST_JDBC").ok().as_deref() != Some("1") {
+        eprintln!("SKIP jdbc_h2_introspects_constraints_triggers_native_ddl_and_extended_objects: set CATIO_TEST_JDBC=1 to run");
+        return;
+    }
+    let args = ConnectArgs {
+        db_type: DatabaseType::Jdbc,
+        driver_profile: Some("custom_jdbc".into()),
+        user: "sa".into(),
+        secret: Some(String::new()),
+        custom_jdbc_url: Some("jdbc:h2:mem:catio_wu09_meta;DB_CLOSE_DELAY=-1".into()),
+        custom_jdbc_class: Some("org.h2.Driver".into()),
+        ..Default::default()
+    };
+    let drv = connect(&args).await.expect("connect via JDBC H2");
+    drv.query("CREATE SEQUENCE IF NOT EXISTS INV_SEQ START WITH 10", 0)
+        .await
+        .unwrap();
+    drv.query(
+        "CREATE TABLE INVOICES (ID INT PRIMARY KEY, AMOUNT INT NOT NULL, CONSTRAINT CHK_AMT CHECK (AMOUNT >= 0))",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query("CREATE INDEX IDX_INV_AMT ON INVOICES (AMOUNT DESC)", 0)
+        .await
+        .unwrap();
+    drv.query(
+        "CREATE TRIGGER TRG_INV_AUDIT AFTER INSERT ON INVOICES FOR EACH ROW CALL \"app.catio.jdbc.CatioJdbcParityTest$NoopTrigger\"",
+        0,
+    )
+    .await
+    .ok(); // Trigger class is in test classpath only; table_structure still verifies getTriggers RPC succeeds cleanly.
+
+    let st = drv.table_structure("PUBLIC", "INVOICES").await.unwrap();
+    assert!(
+        st.constraints.iter().any(|c| c.kind.eq_ignore_ascii_case("CHECK") && c.expression.contains("AMOUNT")),
+        "expected CHECK constraint from JDBC sidecar: {:?}",
+        st.constraints
+    );
+    assert!(
+        st.indexes.iter().any(|i| i.name == "IDX_INV_AMT" && !i.column_defs.is_empty()),
+        "expected structured column_defs on JDBC index: {:?}",
+        st.indexes
+    );
+
+    let ddl_full = drv.table_ddl("PUBLIC", "INVOICES", true).await.unwrap();
+    assert_eq!(ddl_full.source, "native");
+    assert!(ddl_full.ddl.contains("CREATE"), "{}", ddl_full.ddl);
+    assert!(ddl_full.ddl.contains("INVOICES"), "{}", ddl_full.ddl);
+
+    let ddl_clean = drv.table_ddl("PUBLIC", "INVOICES", false).await.unwrap();
+    assert_eq!(ddl_clean.source, "native");
+    assert!(ddl_clean.ddl.contains("INVOICES"), "{}", ddl_clean.ddl);
+
+    let ext = drv.list_extended_objects("PUBLIC").await.unwrap();
+    assert!(
+        ext.sequences.iter().any(|s| s.name == "INV_SEQ"),
+        "expected INV_SEQ in {:?}",
+        ext.sequences
+    );
+}

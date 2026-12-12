@@ -97,6 +97,23 @@ export interface SchemaFunction {
   name: string
 }
 
+export interface ExtendedObjectItem {
+  name: string
+  schema?: string
+  detail?: string
+  comment?: string
+}
+
+export interface ExtendedObjects {
+  materializedViews: ExtendedObjectItem[]
+  sequences: ExtendedObjectItem[]
+  customTypes: ExtendedObjectItem[]
+  extensions: ExtendedObjectItem[]
+  rules: ExtendedObjectItem[]
+  events: ExtendedObjectItem[]
+  synonyms: ExtendedObjectItem[]
+}
+
 export interface SchemaNamespace {
   status?: 'unloaded' | 'loading' | 'loaded' | 'error'
   error?: string
@@ -106,6 +123,7 @@ export interface SchemaNamespace {
   tables: SchemaTable[]
   views: SchemaView[]
   functions: SchemaFunction[]
+  extended?: ExtendedObjects
 }
 
 export interface Schema {
@@ -222,11 +240,73 @@ export interface StructColumn {
   comment: string
 }
 
+export interface StructIndexColumn {
+  name: string
+  order?: string | null
+  nullable?: boolean | null
+  expression?: string | null
+}
+
 export interface StructIndex {
   name: string
   cols: string
   unique: boolean
   method: string
+  columnDefs?: StructIndexColumn[]
+  predicate?: string | null
+}
+
+export interface StructConstraint {
+  name: string
+  kind: string
+  expression: string
+  columns?: string[]
+  enforced?: boolean | null
+}
+
+export interface StructPartition {
+  name: string
+  strategy?: string | null
+  expression: string
+  rowsEstimate?: number | null
+  sizeBytes?: number | null
+}
+
+export interface StructTableOptions {
+  engine?: string | null
+  charset?: string | null
+  collation?: string | null
+  tablespace?: string | null
+  autoIncrement?: string | null
+  partitionBy?: string | null
+  storageParameters?: string[]
+}
+
+export interface NativeDdlResult {
+  source: 'native' | 'reconstructed' | string
+  ddl: string
+  warnings: string[]
+  engineDetail?: string | null
+}
+
+export interface ObjectDependency {
+  direction: 'depends_on' | 'referenced_by' | string
+  schema: string
+  name: string
+  objectType: string
+  detail?: string | null
+}
+
+export interface TableStats {
+  schema: string
+  table: string
+  rowCountEstimate?: number | null
+  tableSizeBytes?: number | null
+  indexSizeBytes?: number | null
+  totalSizeBytes?: number | null
+  engine?: string | null
+  comment?: string | null
+  extra?: [string, string][]
 }
 
 export interface StructFk {
@@ -255,6 +335,9 @@ export interface TableStructure {
   /** Trigger list. Optional so older fixtures/callers that predate D1 still type-check;
    *  the live `tableStructure` service always populates it (empty for engines w/o triggers). */
   triggers?: StructTrigger[]
+  constraints?: StructConstraint[]
+  partitions?: StructPartition[]
+  options?: StructTableOptions | null
 }
 
 // ---- ER model ----

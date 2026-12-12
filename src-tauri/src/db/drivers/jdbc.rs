@@ -675,10 +675,47 @@ impl Driver for JdbcDriver {
             Err(_) => String::new(),
         };
         let indexes_value = self.rpc("getIndexes", params.clone()).await?;
-        let keys_value = self.rpc("getForeignKeys", params).await?;
-        let indexes = indexes_value.as_array().into_iter().flatten().map(|index| crate::db::driver::IndexDef {
-            name: index["name"].as_str().unwrap_or("").into(), columns: index["columns"].as_str().unwrap_or("").into(),
-            unique: index["unique"].as_bool().unwrap_or(false), method: index["method"].as_str().unwrap_or("").into(),
+        let keys_value = self.rpc("getForeignKeys", params.clone()).await?;
+        let triggers_value = self.rpc("getTriggers", params.clone()).await.ok();
+        let constraints_value = self.rpc("getConstraints", params).await.ok();
+
+        let indexes = indexes_value.as_array().into_iter().flatten().map(|index| {
+            let cols_str = index["columns"].as_str().unwrap_or("");
+            let column_defs: Vec<crate::db::driver::IndexColumnDef> = index
+                .get("column_defs")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|item| {
+                            let cname = item["name"].as_str().unwrap_or("").to_string();
+                            let nullable = item
+                                .get("nullable")
+                                .and_then(|v| v.as_bool())
+                                .or_else(|| columns.iter().find(|c| c.name.eq_ignore_ascii_case(&cname)).map(|c| c.nullable));
+                            crate::db::driver::IndexColumnDef {
+                                name: cname,
+                                order: item.get("order").and_then(|v| v.as_str()).map(str::to_string),
+                                nullable,
+                                expression: item.get("expression").and_then(|v| v.as_str()).map(str::to_string),
+                            }
+                        })
+                        .collect()
+                })
+                .filter(|v: &Vec<_>| !v.is_empty())
+                .unwrap_or_else(|| crate::db::native_ddl::build_index_column_defs(cols_str, &columns));
+            let predicate = index
+                .get("predicate")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            crate::db::driver::IndexDef {
+                name: index["name"].as_str().unwrap_or("").into(),
+                columns: cols_str.into(),
+                unique: index["unique"].as_bool().unwrap_or(false),
+                method: index["method"].as_str().unwrap_or("").into(),
+                column_defs,
+                predicate,
+            }
         }).collect();
         let fks: Vec<_> = keys_value.as_array().into_iter().flatten().map(|key| crate::db::driver::ForeignKeyDef {
             column: key["column"].as_str().unwrap_or("").into(), references: key["references"].as_str().unwrap_or("").into(),
@@ -688,7 +725,124 @@ impl Driver for JdbcDriver {
         for column in &mut columns {
             if column.key.is_empty() && fks.iter().any(|key| key.column == column.name) { column.key = "FK".into(); }
         }
-        Ok(TableStructure { comment, columns, indexes, fks, triggers: vec![] })
+        let triggers: Vec<crate::db::driver::TriggerDef> = triggers_value
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .map(|t| crate::db::driver::TriggerDef {
+                name: t["name"].as_str().unwrap_or("").into(),
+                timing: t.get("timing").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
+                event: t.get("event").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
+            })
+            .filter(|t| !t.name.is_empty())
+            .collect();
+        let constraints: Vec<crate::db::driver::ConstraintDef> = constraints_value
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .map(|c| crate::db::driver::ConstraintDef {
+                name: c["name"].as_str().unwrap_or("").into(),
+                kind: c["kind"].as_str().unwrap_or("CHECK").into(),
+                expression: c["expression"].as_str().unwrap_or("").into(),
+                columns: c
+                    .get("columns")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                enforced: c.get("enforced").and_then(|v| v.as_bool()),
+            })
+            .filter(|c| !c.name.is_empty())
+            .collect();
+
+        Ok(TableStructure {
+            comment,
+            columns,
+            indexes,
+            fks,
+            triggers,
+            constraints,
+            partitions: Vec::new(),
+            options: None,
+        })
+    }
+
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<crate::db::driver::NativeDdlResult, DbError> {
+        let mut params = self.meta_params(schema);
+        if let Value::Object(ref mut m) = params {
+            m.insert("table".into(), json!(table));
+            m.insert("include_storage".into(), json!(include_storage));
+        }
+        if let Ok(r) = self.rpc("getTableDdl", params).await {
+            if let Some(ddl) = r.get("ddl").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                let source = r.get("source").and_then(|v| v.as_str()).unwrap_or("reconstructed").to_string();
+                let warnings = r
+                    .get("warnings")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let engine_detail = r.get("engine_detail").and_then(|v| v.as_str()).map(str::to_string);
+                return Ok(crate::db::driver::NativeDdlResult {
+                    source,
+                    ddl: ddl.to_string(),
+                    warnings,
+                    engine_detail,
+                });
+            }
+        }
+        let st = self.table_structure(schema, table).await?;
+        Ok(crate::db::native_ddl::reconstruct_table_ddl(
+            DatabaseType::Jdbc,
+            Some(schema),
+            table,
+            &st,
+            include_storage,
+        ))
+    }
+
+    async fn list_extended_objects(
+        &self,
+        schema: &str,
+    ) -> Result<crate::db::driver::ExtendedObjects, DbError> {
+        let mut ext = crate::db::driver::ExtendedObjects::default();
+        if let Ok(r) = self.rpc("listExtendedObjects", self.meta_params(schema)).await {
+            let map_items = |key: &str| -> Vec<crate::db::driver::ExtendedObjectItem> {
+                r.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let name = item.get("name").and_then(|v| v.as_str())?.to_string();
+                                if name.is_empty() {
+                                    return None;
+                                }
+                                Some(crate::db::driver::ExtendedObjectItem {
+                                    name,
+                                    schema: item
+                                        .get("schema")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                        .or_else(|| Some(schema.to_string())),
+                                    detail: item.get("detail").and_then(|v| v.as_str()).map(str::to_string),
+                                    comment: item.get("comment").and_then(|v| v.as_str()).map(str::to_string),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            ext.materialized_views = map_items("materialized_views");
+            ext.sequences = map_items("sequences");
+            ext.custom_types = map_items("custom_types");
+            ext.synonyms = map_items("synonyms");
+        }
+        Ok(ext)
     }
 
     async fn er_relations(&self, schema: &str) -> Result<Vec<ErRelation>, DbError> {

@@ -380,17 +380,36 @@ impl Driver for SqliteDriver {
 
     async fn default_namespace(&self)->Result<Option<String>,DbError>{Ok(Some("main".into()))}
     async fn list_schemas(&self) -> Result<Vec<String>, DbError> {
-        Ok(vec!["main".to_string()])
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare("PRAGMA database_list")
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let rows: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?
+            .filter_map(|r| r.ok())
+            .filter(|name| !name.eq_ignore_ascii_case("temp"))
+            .collect();
+        if rows.is_empty() {
+            Ok(vec!["main".to_string()])
+        } else {
+            Ok(rows)
+        }
     }
 
-    async fn list_tables(&self, _schema: &str) -> Result<Vec<TableInfo>, DbError> {
+    async fn list_tables(&self, schema: &str) -> Result<Vec<TableInfo>, DbError> {
         // adapted from dbx crates/dbx-core/src/db/sqlite.rs list_tables, Apache-2.0
         let conn = self.conn.lock().await;
-        let mut stmt = conn.prepare(
-            "SELECT name, type FROM sqlite_master \
+        let ns = if schema.trim().is_empty() { "main" } else { schema.trim() };
+        let safe_ns = ns.replace('"', "\"\"");
+        let sql = format!(
+            "SELECT name, type FROM \"{safe_ns}\".sqlite_master \
              WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
-             ORDER BY name",
-        ).map_err(|e| DbError::QueryFailed(e.to_string()))?;
+             ORDER BY name"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
         let rows = stmt.query_map([], |row| {
             let name: String = row.get(0)?;
@@ -407,13 +426,15 @@ impl Driver for SqliteDriver {
         Ok(tables)
     }
 
-    async fn table_structure(&self, _schema: &str, table: &str) -> Result<TableStructure, DbError> {
+    async fn table_structure(&self, schema: &str, table: &str) -> Result<TableStructure, DbError> {
         // adapted from dbx crates/dbx-core/src/db/sqlite.rs get_columns/list_indexes/list_foreign_keys, Apache-2.0
         let conn = self.conn.lock().await;
+        let ns = if schema.trim().is_empty() { "main" } else { schema.trim() };
+        let safe_ns = ns.replace('"', "\"\"");
         let safe_table = table.replace('"', "\"\"");
 
         // ---- collect FK columns for key annotation ----
-        let fk_sql = format!("PRAGMA foreign_key_list(\"{}\")", safe_table);
+        let fk_sql = format!("PRAGMA \"{safe_ns}\".foreign_key_list(\"{safe_table}\")");
         let mut fk_stmt = conn.prepare(&fk_sql)
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
@@ -434,53 +455,44 @@ impl Driver for SqliteDriver {
         let fk_cols: std::collections::HashSet<String> =
             fk_rows.iter().map(|(col, _, _, _, _)| col.clone()).collect();
 
-        // ---- indexes via PRAGMA index_list + index_info ----
-        // Collected before columns so we can build uni_cols for key annotation.
-        let idx_list_sql = format!("PRAGMA index_list(\"{}\")", safe_table);
+        // ---- collect raw index SQLs from sqlite_master for partial predicate extraction ----
+        let idx_sql_map: std::collections::HashMap<String, String> = {
+            let mut m = std::collections::HashMap::new();
+            let q = format!(
+                "SELECT name, sql FROM \"{safe_ns}\".sqlite_master \
+                 WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL"
+            );
+            if let Ok(mut st) = conn.prepare(&q) {
+                if let Ok(rows) = st.query_map([table], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    for row in rows.flatten() {
+                        m.insert(row.0, row.1);
+                    }
+                }
+            }
+            m
+        };
+
+        // ---- indexes via PRAGMA index_list + index_xinfo ----
+        let idx_list_sql = format!("PRAGMA \"{safe_ns}\".index_list(\"{safe_table}\")");
         let mut idx_stmt = conn.prepare(&idx_list_sql)
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
-        let idx_list: Vec<(String, bool)> = idx_stmt
+        let idx_list: Vec<(String, bool, bool)> = idx_stmt
             .query_map([], |row| {
                 let name: String = row.get("name")?;
                 let unique: i32 = row.get("unique")?;
-                Ok((name, unique != 0))
+                let partial: i32 = row.get("partial").unwrap_or(0);
+                Ok((name, unique != 0, partial != 0))
             })
             .map_err(|e| DbError::QueryFailed(e.to_string()))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
-        let mut indexes: Vec<IndexDef> = Vec::new();
-        // Columns that belong to a single-column UNIQUE index (for "UNI" key annotation).
-        let mut uni_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (idx_name, unique) in idx_list {
-            let safe_idx = idx_name.replace('"', "\"\"");
-            let col_info_sql = format!("PRAGMA index_info(\"{}\")", safe_idx);
-            let mut ci_stmt = conn.prepare(&col_info_sql)
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-            let col_names: Vec<String> = ci_stmt
-                .query_map([], |row| row.get::<_, String>("name"))
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-            // A single-column unique index makes that column "UNI".
-            if unique && col_names.len() == 1 {
-                uni_cols.insert(col_names[0].clone());
-            }
-            indexes.push(IndexDef {
-                name: idx_name,
-                columns: col_names.join(", "),
-                unique,
-                method: "btree".into(),
-            });
-        }
-
-        // ---- columns via PRAGMA table_info ----
-        let col_sql = format!("PRAGMA table_info(\"{}\")", safe_table);
+        // ---- columns via PRAGMA table_info (needed for index column nullability) ----
+        let col_sql = format!("PRAGMA \"{safe_ns}\".table_info(\"{safe_table}\")");
         let mut col_stmt = conn.prepare(&col_sql)
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
-        let columns: Vec<ColumnDef> = col_stmt
+        let raw_cols: Vec<(String, String, i32, Option<String>, i32)> = col_stmt
             .query_map([], |row| {
                 let name: String = row.get("name")?;
                 let type_name: Option<String> = row.get("type")?;
@@ -491,7 +503,77 @@ impl Driver for SqliteDriver {
             })
             .map_err(|e| DbError::QueryFailed(e.to_string()))?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let col_nullable: std::collections::HashMap<String, bool> = raw_cols
+            .iter()
+            .map(|(n, _, notnull, _, _)| (n.to_ascii_lowercase(), *notnull == 0))
+            .collect();
+
+        let mut indexes: Vec<IndexDef> = Vec::new();
+        let mut uni_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (idx_name, unique, is_partial) in idx_list {
+            let safe_idx = idx_name.replace('"', "\"\"");
+            let xinfo_sql = format!("PRAGMA \"{safe_ns}\".index_xinfo(\"{safe_idx}\")");
+            let mut col_names: Vec<String> = Vec::new();
+            let mut column_defs: Vec<crate::db::driver::IndexColumnDef> = Vec::new();
+
+            if let Ok(mut ci_stmt) = conn.prepare(&xinfo_sql) {
+                let rows_res = ci_stmt.query_map([], |row| {
+                    let cid: i32 = row.get("cid")?;
+                    let name: Option<String> = row.get("name")?;
+                    let desc: i32 = row.get("desc").unwrap_or(0);
+                    let key: i32 = row.get("key").unwrap_or(1);
+                    Ok((cid, name, desc != 0, key != 0))
+                });
+                if let Ok(rows) = rows_res {
+                    for row in rows.flatten() {
+                        let (cid, name_opt, is_desc, is_key) = row;
+                        if !is_key {
+                            continue;
+                        }
+                        let order = Some(if is_desc { "DESC".into() } else { "ASC".into() });
+                        if cid == -2 || name_opt.is_none() {
+                            col_names.push("<expr>".into());
+                            column_defs.push(crate::db::driver::IndexColumnDef {
+                                name: "<expr>".into(),
+                                order,
+                                nullable: None,
+                                expression: Some("<expr>".into()),
+                            });
+                        } else if let Some(cn) = name_opt {
+                            let nullable = col_nullable.get(&cn.to_ascii_lowercase()).copied();
+                            col_names.push(cn.clone());
+                            column_defs.push(crate::db::driver::IndexColumnDef {
+                                name: cn,
+                                order,
+                                nullable,
+                                expression: None,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if unique && !is_partial && col_names.len() == 1 && column_defs.first().is_some_and(|d| d.expression.is_none()) {
+                uni_cols.insert(col_names[0].clone());
+            }
+
+            let predicate = idx_sql_map
+                .get(&idx_name)
+                .and_then(|s| crate::db::native_ddl::extract_index_where_predicate(s))
+                .or_else(|| is_partial.then(|| "WHERE ...".to_string()));
+
+            indexes.push(IndexDef {
+                name: idx_name,
+                columns: col_names.join(", "),
+                unique,
+                method: "btree".into(),
+                column_defs,
+                predicate,
+            });
+        }
+
+        let columns: Vec<ColumnDef> = raw_cols
             .into_iter()
             .map(|(name, type_name, notnull, default, pk)| {
                 // Key precedence: PK > FK > UNI > ""
@@ -516,12 +598,10 @@ impl Driver for SqliteDriver {
             .collect();
 
         // ---- foreign keys ----
-        // SQLite FK 没有可用于 ALTER TABLE DROP 的命名约束(只能整表重建),故 constraint_name 留空;
-        // 前端据此不提供「删除外键」入口(与 T02 拒绝 SQLite DROP FOREIGN KEY 一致)。
         let fks: Vec<ForeignKeyDef> = fk_rows.into_iter().map(|(col, ref_table, ref_col, on_delete, on_update)| {
             ForeignKeyDef {
                 column: col,
-                references: format!("main.{}.{}", ref_table, ref_col),
+                references: format!("{ns}.{ref_table}.{ref_col}"),
                 on_delete,
                 on_update,
                 constraint_name: None,
@@ -529,8 +609,10 @@ impl Driver for SqliteDriver {
         }).collect();
 
         // ---- triggers via sqlite_master ----
-        let trg_sql = "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 ORDER BY name";
-        let mut trg_stmt = conn.prepare(trg_sql)
+        let trg_sql = format!(
+            "SELECT name FROM \"{safe_ns}\".sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 ORDER BY name"
+        );
+        let mut trg_stmt = conn.prepare(&trg_sql)
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         let triggers: Vec<TriggerDef> = trg_stmt
             .query_map([table], |row| row.get::<_, String>(0))
@@ -541,7 +623,121 @@ impl Driver for SqliteDriver {
             .map(|name| TriggerDef { name, timing: None, event: None })
             .collect();
 
-        Ok(TableStructure { comment: String::new(), columns, indexes, fks, triggers })
+        // ---- CHECK constraints & table options via sqlite_master table DDL ----
+        let table_sql: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT sql FROM \"{safe_ns}\".sqlite_master WHERE type = 'table' AND name = ?1"
+                ),
+                [table],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+
+        let constraints = table_sql
+            .as_deref()
+            .map(crate::db::native_ddl::extract_sqlite_check_constraints)
+            .unwrap_or_default();
+
+        let options = table_sql.as_deref().and_then(|ddl| {
+            let upper = ddl.to_ascii_uppercase();
+            let mut params = Vec::new();
+            if upper.contains("WITHOUT ROWID") {
+                params.push("WITHOUT ROWID".to_string());
+            }
+            if upper.ends_with("STRICT") || upper.contains(") STRICT") || upper.contains(", STRICT") {
+                params.push("STRICT".to_string());
+            }
+            if params.is_empty() {
+                None
+            } else {
+                Some(crate::db::driver::TableOptions {
+                    storage_parameters: params,
+                    ..Default::default()
+                })
+            }
+        });
+
+        Ok(TableStructure {
+            comment: String::new(),
+            columns,
+            indexes,
+            fks,
+            triggers,
+            constraints,
+            partitions: Vec::new(),
+            options,
+        })
+    }
+
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<crate::db::driver::NativeDdlResult, DbError> {
+        let conn = self.conn.lock().await;
+        let ns = if schema.trim().is_empty() { "main" } else { schema.trim() };
+        let safe_ns = ns.replace('"', "\"\"");
+        let table_sql: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT sql FROM \"{safe_ns}\".sqlite_master WHERE type IN ('table', 'view') AND name = ?1"
+                ),
+                [table],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+
+        let Some(raw_table_sql) = table_sql.filter(|s| !s.trim().is_empty()) else {
+            drop(conn);
+            let st = self.table_structure(schema, table).await?;
+            return Ok(crate::db::native_ddl::reconstruct_table_ddl(
+                DatabaseType::Sqlite,
+                Some(ns),
+                table,
+                &st,
+                include_storage,
+            ));
+        };
+
+        let mut parts: Vec<String> = Vec::new();
+        let formatted_table = if include_storage {
+            raw_table_sql.trim().to_string()
+        } else {
+            crate::db::native_ddl::strip_sqlite_storage_options(&raw_table_sql)
+        };
+        parts.push(if formatted_table.ends_with(';') {
+            formatted_table
+        } else {
+            format!("{formatted_table};")
+        });
+
+        // Include explicit indexes and triggers for the table
+        let aux_q = format!(
+            "SELECT sql FROM \"{safe_ns}\".sqlite_master \
+             WHERE type IN ('index', 'trigger') AND tbl_name = ?1 AND sql IS NOT NULL \
+             ORDER BY CASE type WHEN 'index' THEN 0 ELSE 1 END, name"
+        );
+        if let Ok(mut stmt) = conn.prepare(&aux_q) {
+            if let Ok(rows) = stmt.query_map([table], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    let s = raw.trim();
+                    if !s.is_empty() {
+                        parts.push(if s.ends_with(';') { s.to_string() } else { format!("{s};") });
+                    }
+                }
+            }
+        }
+
+        Ok(crate::db::driver::NativeDdlResult {
+            source: "native".into(),
+            ddl: parts.join("\n\n"),
+            warnings: Vec::new(),
+            engine_detail: Some("sqlite_master".into()),
+        })
     }
 
     async fn er_relations(&self, schema: &str) -> Result<Vec<ErRelation>, DbError> {

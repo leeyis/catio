@@ -2261,6 +2261,161 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             to_json_val(result)
         }
 
+        // ── WU-09: Native DDL, extended objects, dependencies, stats & 11 admin ops ─
+        "db_table_ddl" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").unwrap_or("");
+            let table = require(&args, "table")?;
+            let include_storage = args
+                .get("includeStorage")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            to_json_val(
+                commands::table_ddl_core(conn_id, schema, table, include_storage, conns).await?,
+            )
+        }
+        "db_list_extended_objects" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").unwrap_or("");
+            to_json_val(commands::list_extended_objects_core(conn_id, schema, conns).await?)
+        }
+        "db_object_dependencies" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").unwrap_or("");
+            let name = require(&args, "name")?;
+            let object_type = opt_str(&args, "objectType");
+            to_json_val(
+                commands::object_dependencies_core(conn_id, schema, name, object_type, conns)
+                    .await?,
+            )
+        }
+        "db_table_stats" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").unwrap_or("");
+            let table = require(&args, "table")?;
+            to_json_val(commands::table_stats_core(conn_id, schema, table, conns).await?)
+        }
+        "db_create_database" => {
+            let conn_id = require(&args, "connId")?;
+            let name = require(&args, "name")?.to_string();
+            let charset = opt_str(&args, "charset").map(str::to_string);
+            let collation = opt_str(&args, "collation").map(str::to_string);
+            let owner = opt_str(&args, "owner").map(str::to_string);
+            Ok(json!(
+                commands::create_database_core(conn_id, name, charset, collation, owner, conns)
+                    .await?
+            ))
+        }
+        "db_drop_database" => {
+            let conn_id = require(&args, "connId")?;
+            let name = require(&args, "name")?.to_string();
+            let if_exists = args.get("ifExists").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!(
+                commands::drop_database_core(conn_id, name, if_exists, conns).await?
+            ))
+        }
+        "db_alter_database" => {
+            let conn_id = require(&args, "connId")?;
+            let name = require(&args, "name")?.to_string();
+            let new_name = opt_str(&args, "newName").map(str::to_string);
+            let charset = opt_str(&args, "charset").map(str::to_string);
+            let collation = opt_str(&args, "collation").map(str::to_string);
+            let owner = opt_str(&args, "owner").map(str::to_string);
+            Ok(json!(
+                commands::alter_database_core(conn_id, name, new_name, charset, collation, owner, conns)
+                    .await?
+            ))
+        }
+        // P0 Web Server security redline: `web_mode = true` restricts `db_attach_database` to `:memory:` ONLY.
+        "db_attach_database" => {
+            let conn_id = require(&args, "connId")?;
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let alias = require(&args, "alias")?.to_string();
+            let read_only = args.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!(
+                commands::attach_database_core(conn_id, path, alias, read_only, true, conns)
+                    .await?
+            ))
+        }
+        "db_create_schema" => {
+            let conn_id = require(&args, "connId")?;
+            let name = require(&args, "name")?.to_string();
+            let if_not_exists = args.get("ifNotExists").and_then(Value::as_bool).unwrap_or(false);
+            let authorization = opt_str(&args, "authorization").map(str::to_string);
+            Ok(json!(
+                commands::create_schema_core(conn_id, name, if_not_exists, authorization, conns)
+                    .await?
+            ))
+        }
+        "db_drop_schema" => {
+            let conn_id = require(&args, "connId")?;
+            let name = require(&args, "name")?.to_string();
+            let if_exists = args.get("ifExists").and_then(Value::as_bool).unwrap_or(false);
+            let cascade = args.get("cascade").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!(
+                commands::drop_schema_core(conn_id, name, if_exists, cascade, conns).await?
+            ))
+        }
+        "db_empty_table" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").map(str::to_string);
+            let table = require(&args, "table")?.to_string();
+            Ok(json!(
+                commands::empty_table_core(conn_id, schema, table, conns).await?
+            ))
+        }
+        "db_duplicate_table_with_data" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").map(str::to_string);
+            let source = require(&args, "source")?.to_string();
+            let target = require(&args, "target")?.to_string();
+            Ok(json!(
+                commands::duplicate_table_with_data_core(conn_id, schema, source, target, conns)
+                    .await?
+            ))
+        }
+        "db_refresh_materialized_view" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").map(str::to_string);
+            let name = require(&args, "name")?.to_string();
+            let concurrently = args.get("concurrently").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!(
+                commands::refresh_materialized_view_core(conn_id, schema, name, concurrently, conns)
+                    .await?
+            ))
+        }
+        "db_vacuum_table" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").map(str::to_string);
+            let table = opt_str(&args, "table").map(str::to_string);
+            let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
+            let analyze = args.get("analyze").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!(
+                commands::vacuum_table_core(conn_id, schema, table, full, analyze, conns).await?
+            ))
+        }
+        "db_execute_procedure" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").map(str::to_string);
+            let name = require(&args, "name")?.to_string();
+            let kind = opt_str(&args, "kind").map(str::to_string);
+            let params: Vec<crate::db::db_admin_sql::ProcedureParamValue> =
+                serde_json::from_value(args.get("params").cloned().unwrap_or(json!([])))
+                    .map_err(estr)?;
+            let max_rows = u32_or(&args, "maxRows", 1000);
+            let mut result = commands::execute_procedure_core(
+                conn_id, schema, name, kind, params, max_rows, conns,
+            )
+            .await?;
+            conns.externalize_large_values(
+                conn_id,
+                Some(actor.id),
+                &mut result,
+                crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD,
+            );
+            to_json_val(result)
+        }
+
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }

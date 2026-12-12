@@ -334,7 +334,23 @@ pub fn run() {
             db::commands::db_search_structure,
             // ── WU-06: DataGrid distinct values & foreign-key preview ────────
             db::commands::db_column_distinct_values,
-            db::commands::db_fetch_fk_preview
+            db::commands::db_fetch_fk_preview,
+            // ── WU-09: Native DDL, extended objects, deps/stats & admin ops ──
+            db::commands::db_table_ddl,
+            db::commands::db_list_extended_objects,
+            db::commands::db_object_dependencies,
+            db::commands::db_table_stats,
+            db::commands::db_create_database,
+            db::commands::db_drop_database,
+            db::commands::db_alter_database,
+            db::commands::db_attach_database,
+            db::commands::db_create_schema,
+            db::commands::db_drop_schema,
+            db::commands::db_empty_table,
+            db::commands::db_duplicate_table_with_data,
+            db::commands::db_refresh_materialized_view,
+            db::commands::db_vacuum_table,
+            db::commands::db_execute_procedure
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

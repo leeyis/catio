@@ -38,3 +38,64 @@ it.each([{live:false},{canSqlConsole:false},{onOpenCompare:undefined}])('keeps u
 it('does not offer a view-creation action when views are unsupported',()=>{
   mount({canViews:false});fireEvent.contextMenu(screen.getByTestId('schema-node:app'));expect(screen.queryByRole('menuitem',{name:'New view'})).not.toBeInTheDocument()
 })
+it('retains all §0.2B #3 mandatory items and adds WU-09 schema/table admin ops and extended objects',()=>{
+  const onSchemaAdmin=vi.fn(),onInspectObject=vi.fn(),onRefreshMview=vi.fn(),onPin=vi.fn()
+  const extendedNs=[{
+    name:'app',open:false,
+    tables:[{name:'orders',rows:'42',cols:5}],
+    views:[{name:'v_view'}],
+    functions:[{name:'f_total'}],
+    extended:{
+      materializedViews:[{name:'mv_daily',detail:'populated'}],
+      sequences:[{name:'order_seq',detail:'bigint'}],
+      customTypes:[{name:'order_status',detail:'ENUM'}],
+      extensions:[{name:'pgcrypto',detail:'1.3'}],
+      rules:[],events:[],synonyms:[],
+    },
+  }]
+  // Server DB with schemas: has ER diagram, New view, Create/Alter/Drop DB, Create/Drop Schema, NO Attach DB
+  const {rerender}=mount({
+    schemas:extendedNs,onSchemaAdmin,onInspectObject,onRefreshMaterializedView:onRefreshMview,onPin,
+    canSchemas:true,canMaterializedViews:true,canSequences:true,isFileDb:false,
+  })
+  fireEvent.contextMenu(screen.getByTestId('schema-node:app'))
+  const schemaLabels=labels()
+  expect(schemaLabels).toContain('ER diagram')
+  expect(schemaLabels).toContain('New view')
+  expect(schemaLabels).toContain('Create database')
+  expect(schemaLabels).toContain('Alter database')
+  expect(schemaLabels).toContain('Drop database')
+  expect(schemaLabels).toContain('Create schema')
+  expect(schemaLabels).toContain('Drop schema')
+  expect(schemaLabels).not.toContain('Attach database')
+  fireEvent.keyDown(screen.getByRole('menu'),{key:'Escape'})
+
+  // Expand schema -> verify extended folders & table menu items
+  fireEvent.click(screen.getByTestId('schema-node:app'))
+  expect(screen.getByTestId('ext-folder:matviews:app')).toBeInTheDocument()
+  expect(screen.getByTestId('ext-folder:sequences:app')).toBeInTheDocument()
+  expect(screen.getByTestId('ext-folder:types:app')).toBeInTheDocument()
+  expect(screen.getByTestId('ext-folder:extensions:app')).toBeInTheDocument()
+
+  // Table menu keeps Copy name, Pin tab, Insert into query, Rename, Drop AND adds Empty, Truncate, Duplicate with data, Vacuum, Dependencies, Stats
+  fireEvent.contextMenu(screen.getByTestId('schema-tbl:app.orders'))
+  const tableLabels=labels()
+  for(const required of ['Copy name','Pin tab','Insert into query','Rename','Drop','Empty table (DELETE)','Truncate','Duplicate with data','Vacuum / Optimize','Dependencies','Table statistics']){
+    expect(tableLabels).toContain(required)
+  }
+  fireEvent.click(screen.getByTestId('leaf-admin-item:empty:TABLE:orders'))
+  expect(cb.admin).toHaveBeenCalledWith('empty','TABLE','app','orders')
+
+  // Materialized view refresh action
+  fireEvent.click(screen.getByTestId('ext-folder:matviews:app'))
+  fireEvent.contextMenu(screen.getByText('mv_daily'))
+  fireEvent.click(screen.getByTestId('leaf-refresh-mview:MATERIALIZED_VIEW:mv_daily'))
+  expect(onRefreshMview).toHaveBeenCalledWith('app','mv_daily')
+
+  // File DB (SQLite/DuckDB): exposes Attach database, hides Create/Drop database
+  rerender(<LanguageProvider><DataProvider><SchemaBrowser connId="c" schemas={extendedNs} live active={null} onPick={cb.pick} onPickObject={cb.object} onNewQuery={cb.query} onOpenER={cb.er} onObjectAdmin={cb.admin} onSchemaAdmin={onSchemaAdmin} onTransferData={cb.transfer} onRefresh={cb.refresh} onNewObjectTemplate={cb.create} erActive={false} sqlActive isFileDb={true} canSchemas={false}/></DataProvider></LanguageProvider>)
+  fireEvent.contextMenu(screen.getByTestId('schema-node:app'))
+  const fileLabels=labels()
+  expect(fileLabels).toContain('Attach database')
+  expect(fileLabels).not.toContain('Create database')
+})

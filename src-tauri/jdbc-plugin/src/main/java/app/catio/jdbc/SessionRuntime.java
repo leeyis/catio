@@ -1,6 +1,7 @@
 package app.catio.jdbc;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.SQLTimeoutException;
@@ -64,6 +65,16 @@ final class SessionRuntime {
         Context current=current();
         activeStatements.put(current.requestId(),new ActiveStatement(current.sessionId(),statement));
         checkCancelled();
+    }
+    static Statement createTrackedStatement(Connection conn) throws SQLException {
+        Statement statement=conn.createStatement();
+        track(statement);
+        return statement;
+    }
+    static PreparedStatement prepareTracked(Connection conn,String sql) throws SQLException {
+        PreparedStatement statement=conn.prepareStatement(sql);
+        track(statement);
+        return statement;
     }
     static boolean cancel(long requestId,String sessionId) throws SQLException {
         ActiveStatement active=activeStatements.get(requestId);

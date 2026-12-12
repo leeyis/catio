@@ -114,4 +114,88 @@ class CatioJdbcParityTest {
         call("commitTransaction", JSON.createObjectNode());
         assertEquals(2, sql("SELECT COUNT(*) FROM T").path("rows").get(0).get(0).asInt());
     }
+
+    @Test void exposesConstraintsTriggersNativeDdlAndExtendedObjects() throws Exception {
+        sql("CREATE SEQUENCE SEQ_ORDER_ID START WITH 100 INCREMENT BY 1");
+        sql("CREATE TABLE ORDERS_META (" +
+            "ID INT PRIMARY KEY, " +
+            "CODE VARCHAR(32) NOT NULL, " +
+            "AMOUNT DECIMAL(12,2) NOT NULL, " +
+            "CONSTRAINT UQ_ORDERS_CODE UNIQUE (CODE), " +
+            "CONSTRAINT CHK_ORDERS_AMOUNT CHECK (AMOUNT >= 0))");
+        sql("COMMENT ON TABLE ORDERS_META IS 'Orders metadata test table'");
+        sql("CREATE TRIGGER TRG_ORDERS_META_INS AFTER INSERT ON ORDERS_META FOR EACH ROW CALL \"app.catio.jdbc.CatioJdbcParityTest$NoopTrigger\"");
+
+        ObjectNode params = JSON.createObjectNode().put("schema", "PUBLIC").put("table", "ORDERS_META");
+
+        JsonNode constraints = call("getConstraints", params.deepCopy());
+        assertTrue(constraints.isArray());
+        boolean foundCheck = false;
+        boolean foundUnique = false;
+        for (JsonNode c : constraints) {
+            if ("CHK_ORDERS_AMOUNT".equalsIgnoreCase(c.path("name").asText())) {
+                foundCheck = true;
+                assertEquals("CHECK", c.path("kind").asText().toUpperCase());
+                assertTrue(c.path("expression").asText().toUpperCase().contains("AMOUNT"), () -> c.toString());
+            }
+            if ("UQ_ORDERS_CODE".equalsIgnoreCase(c.path("name").asText())) {
+                foundUnique = true;
+                assertEquals("UNIQUE", c.path("kind").asText().toUpperCase());
+            }
+        }
+        assertTrue(foundCheck, "CHECK constraint must be returned: " + constraints);
+        assertTrue(foundUnique, "UNIQUE constraint must be returned: " + constraints);
+
+        JsonNode triggers = call("getTriggers", params.deepCopy());
+        assertTrue(triggers.isArray());
+        boolean foundTrigger = false;
+        for (JsonNode tr : triggers) {
+            if ("TRG_ORDERS_META_INS".equalsIgnoreCase(tr.path("name").asText())) {
+                foundTrigger = true;
+                assertTrue(tr.path("event").asText().toUpperCase().contains("INSERT"), () -> tr.toString());
+            }
+        }
+        assertTrue(foundTrigger, "trigger must be returned: " + triggers);
+
+        ObjectNode ddlWithStorage = params.deepCopy().put("includeStorage", true);
+        JsonNode ddlNative = call("getTableDdl", ddlWithStorage);
+        assertEquals("native", ddlNative.path("source").asText());
+        String ddlTextWith = ddlNative.path("ddl").asText();
+        assertTrue(ddlTextWith.toUpperCase().contains("CREATE") && ddlTextWith.toUpperCase().contains("ORDERS_META"), () -> ddlTextWith);
+        assertTrue(ddlTextWith.toUpperCase().contains("AMOUNT") && ddlTextWith.toUpperCase().contains("CHECK"), () -> ddlTextWith);
+
+        ObjectNode ddlNoStorage = params.deepCopy().put("includeStorage", false);
+        JsonNode ddlStripped = call("getTableDdl", ddlNoStorage);
+        assertEquals("native", ddlStripped.path("source").asText());
+        String ddlTextNo = ddlStripped.path("ddl").asText();
+        assertFalse(ddlTextNo.toUpperCase().contains("CREATE CACHED TABLE"), () -> ddlTextNo);
+        assertFalse(ddlTextNo.toUpperCase().contains("CREATE MEMORY TABLE"), () -> ddlTextNo);
+
+        JsonNode ext = call("listExtendedObjects", JSON.createObjectNode().put("schema", "PUBLIC"));
+        assertTrue(ext.path("sequences").isArray());
+        boolean foundSeq = false;
+        for (JsonNode s : ext.path("sequences")) {
+            if ("SEQ_ORDER_ID".equalsIgnoreCase(s.path("name").asText())) foundSeq = true;
+        }
+        assertTrue(foundSeq, "sequence must be returned: " + ext);
+    }
+
+    @Test void stripsOracleAndH2StorageClausesWhenRequested() {
+        String oracleDdl = "CREATE TABLE \"HR\".\"EMP\" (\"ID\" NUMBER NOT NULL) SEGMENT CREATION IMMEDIATE PCTFREE 10 INITRANS 1 LOGGING STORAGE(INITIAL 65536 NEXT 1048576) TABLESPACE \"USERS\"";
+        String strippedOracle = CatioJdbcPlugin.stripOracleStorageClauses(oracleDdl);
+        assertTrue(strippedOracle.contains("CREATE TABLE \"HR\".\"EMP\""));
+        assertFalse(strippedOracle.toUpperCase().contains("TABLESPACE"));
+        assertFalse(strippedOracle.toUpperCase().contains("STORAGE("));
+        assertFalse(strippedOracle.toUpperCase().contains("PCTFREE"));
+
+        String h2Ddl = "CREATE CACHED TABLE \"PUBLIC\".\"T\"(\"ID\" INT PRIMARY KEY);";
+        assertEquals("CREATE TABLE \"PUBLIC\".\"T\"(\"ID\" INT PRIMARY KEY);", CatioJdbcPlugin.stripH2StorageClauses(h2Ddl));
+    }
+
+    public static final class NoopTrigger implements org.h2.api.Trigger {
+        @Override public void init(java.sql.Connection conn, String schemaName, String triggerName, String tableName, boolean before, int type) {}
+        @Override public void fire(java.sql.Connection conn, Object[] oldRow, Object[] newRow) {}
+        @Override public void close() {}
+        @Override public void remove() {}
+    }
 }

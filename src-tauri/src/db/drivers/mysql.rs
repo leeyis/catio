@@ -868,6 +868,104 @@ impl Driver for MySqlDriver {
         };
         Ok(row.map(|r| get_str(&r, text_idx)).unwrap_or_default())
     }
+
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<crate::db::driver::NativeDdlResult, DbError> {
+        let mut conn = self.pool.get_conn().await
+            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        if self.profile.as_deref() == Some("oceanbase-oracle") {
+            let ob_sql = format!(
+                "SELECT DBMS_METADATA.GET_DDL('TABLE', {t}, {s}) FROM DUAL",
+                t = quote_value(table),
+                s = quote_value(schema),
+            );
+            if let Ok(Some(row)) = conn.query_first::<mysql_async::Row, _>(&ob_sql).await {
+                let raw = get_str(&row, 0);
+                if !raw.trim().is_empty() {
+                    let trimmed = raw.trim();
+                    let ddl = if trimmed.ends_with(';') { trimmed.to_string() } else { format!("{trimmed};") };
+                    return Ok(crate::db::driver::NativeDdlResult {
+                        source: "native".into(),
+                        ddl,
+                        warnings: Vec::new(),
+                        engine_detail: Some("DBMS_METADATA.GET_DDL".into()),
+                    });
+                }
+            }
+        } else {
+            let qtable = if schema.trim().is_empty() {
+                format!("`{}`", table.replace('`', "``"))
+            } else {
+                format!("`{}`.`{}`", schema.replace('`', "``"), table.replace('`', "``"))
+            };
+            let show_sql = format!("SHOW CREATE TABLE {qtable}");
+            if let Ok(Some(row)) = conn.query_first::<mysql_async::Row, _>(&show_sql).await {
+                let raw = get_str(&row, 1);
+                if !raw.trim().is_empty() {
+                    let formatted = if include_storage {
+                        raw.trim().to_string()
+                    } else {
+                        crate::db::native_ddl::strip_mysql_storage_options(&raw)
+                    };
+                    let ddl = if formatted.ends_with(';') { formatted } else { format!("{formatted};") };
+                    return Ok(crate::db::driver::NativeDdlResult {
+                        source: "native".into(),
+                        ddl,
+                        warnings: Vec::new(),
+                        engine_detail: Some("SHOW CREATE TABLE".into()),
+                    });
+                }
+            }
+        }
+        drop(conn);
+        let st = self.table_structure(schema, table).await?;
+        Ok(crate::db::native_ddl::reconstruct_table_ddl(
+            DatabaseType::Mysql,
+            Some(schema),
+            table,
+            &st,
+            include_storage,
+        ))
+    }
+
+    async fn list_extended_objects(
+        &self,
+        schema: &str,
+    ) -> Result<crate::db::driver::ExtendedObjects, DbError> {
+        let mut ext = crate::db::driver::ExtendedObjects::default();
+        if self.profile.as_deref() == Some("oceanbase-oracle") {
+            return Ok(ext);
+        }
+        let mut conn = match self.pool.get_conn().await {
+            Ok(c) => c,
+            Err(_) => return Ok(ext),
+        };
+        let ev_sql = format!(
+            "SELECT EVENT_NAME, STATUS, EVENT_COMMENT FROM information_schema.EVENTS \
+             WHERE EVENT_SCHEMA = {} ORDER BY EVENT_NAME",
+            quote_value(schema)
+        );
+        if let Ok(res) = conn.query_iter(&ev_sql).await {
+            if let Ok(rows) = res.collect_and_drop::<mysql_async::Row>().await {
+                for r in rows {
+                    let name = get_str(&r, 0);
+                    if !name.is_empty() {
+                        ext.events.push(crate::db::driver::ExtendedObjectItem {
+                            name,
+                            schema: Some(schema.to_string()),
+                            detail: get_opt_str_by_name(&r, "STATUS"),
+                            comment: get_opt_str_by_name(&r, "EVENT_COMMENT").filter(|s| !s.is_empty()),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(ext)
+    }
 }
 
 // ── Standard MySQL introspection helpers ────────────────────────────────────
@@ -986,11 +1084,15 @@ impl MySqlDriver {
         let indexes: Vec<IndexDef> = idx_rows.iter().map(|r| {
             let unique: bool = row_get::<i32, _>(r, "is_unique").unwrap_or(0) == 1
                 || row_get::<u8, _>(r, "is_unique").unwrap_or(0) == 1;
+            let cols_csv = get_str_by_name(r, "columns");
+            let column_defs = crate::db::native_ddl::build_index_column_defs(&cols_csv, &columns);
             IndexDef {
                 name: get_str_by_name(r, "INDEX_NAME"),
-                columns: get_str_by_name(r, "columns"),
+                columns: cols_csv,
                 unique,
                 method: get_str_by_name(r, "INDEX_TYPE"),
+                column_defs,
+                predicate: None,
             }
         }).collect();
 
@@ -1053,7 +1155,122 @@ impl MySqlDriver {
             .map(|r| get_str(&r, 0))
             .unwrap_or_default();
 
-        Ok(TableStructure { comment, columns, indexes, fks, triggers })
+        // ---- constraints (CHECK / UNIQUE / PRIMARY KEY, best-effort for MySQL 5.7 compat) ----
+        let constraints: Vec<crate::db::driver::ConstraintDef> = {
+            let csql = format!(
+                "SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, cc.CHECK_CLAUSE \
+                 FROM information_schema.TABLE_CONSTRAINTS tc \
+                 LEFT JOIN information_schema.CHECK_CONSTRAINTS cc \
+                   ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+                 WHERE tc.TABLE_SCHEMA = {s} AND tc.TABLE_NAME = {t} \
+                   AND tc.CONSTRAINT_TYPE IN ('CHECK', 'UNIQUE', 'PRIMARY KEY') \
+                 ORDER BY tc.CONSTRAINT_NAME",
+                s = quote_value(schema),
+                t = quote_value(table),
+            );
+            match conn.query_iter(&csql).await {
+                Ok(res) => res
+                    .collect_and_drop::<mysql_async::Row>()
+                    .await
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|r| crate::db::driver::ConstraintDef {
+                                name: get_str(r, 0),
+                                kind: get_str(r, 1),
+                                expression: get_opt_str_by_name(r, "CHECK_CLAUSE").unwrap_or_default(),
+                                columns: Vec::new(),
+                                enforced: Some(true),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        };
+
+        // ---- partitions (information_schema.PARTITIONS, best-effort) ----
+        let partitions: Vec<crate::db::driver::PartitionDef> = {
+            let psql = format!(
+                "SELECT PARTITION_NAME, PARTITION_METHOD, PARTITION_EXPRESSION, PARTITION_DESCRIPTION, TABLE_ROWS, DATA_LENGTH \
+                 FROM information_schema.PARTITIONS \
+                 WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t} AND PARTITION_NAME IS NOT NULL \
+                 ORDER BY PARTITION_ORDINAL_POSITION",
+                s = quote_value(schema),
+                t = quote_value(table),
+            );
+            match conn.query_iter(&psql).await {
+                Ok(res) => res
+                    .collect_and_drop::<mysql_async::Row>()
+                    .await
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|r| {
+                                let method = get_opt_str_by_name(r, "PARTITION_METHOD");
+                                let pexpr = get_opt_str_by_name(r, "PARTITION_EXPRESSION").unwrap_or_default();
+                                let pdesc = get_opt_str_by_name(r, "PARTITION_DESCRIPTION").unwrap_or_default();
+                                let expression = if !pdesc.is_empty() && !pexpr.is_empty() {
+                                    format!("{pexpr} => {pdesc}")
+                                } else if !pdesc.is_empty() {
+                                    pdesc
+                                } else {
+                                    pexpr
+                                };
+                                crate::db::driver::PartitionDef {
+                                    name: get_str(r, 0),
+                                    strategy: method,
+                                    expression,
+                                    rows_estimate: row_get::<i64, _>(r, "TABLE_ROWS"),
+                                    size_bytes: row_get::<i64, _>(r, "DATA_LENGTH"),
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        };
+
+        // ---- table options (ENGINE, COLLATION, AUTO_INCREMENT) ----
+        let options: Option<crate::db::driver::TableOptions> = {
+            let osql = format!(
+                "SELECT ENGINE, TABLE_COLLATION, CAST(AUTO_INCREMENT AS CHAR) \
+                 FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t}",
+                s = quote_value(schema),
+                t = quote_value(table),
+            );
+            conn.query_first::<mysql_async::Row, _>(&osql)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| {
+                    let engine = get_opt_str_by_name(&r, "ENGINE").filter(|s| !s.is_empty());
+                    let collation = get_opt_str_by_name(&r, "TABLE_COLLATION").filter(|s| !s.is_empty());
+                    let charset = collation.as_deref().and_then(|c| c.split('_').next()).map(str::to_string);
+                    let auto_increment = {
+                        let s = get_str(&r, 2);
+                        if s.is_empty() { None } else { Some(s) }
+                    };
+                    crate::db::driver::TableOptions {
+                        engine,
+                        charset,
+                        collation,
+                        auto_increment,
+                        ..Default::default()
+                    }
+                })
+        };
+
+        Ok(TableStructure {
+            comment,
+            columns,
+            indexes,
+            fks,
+            triggers,
+            constraints,
+            partitions,
+            options,
+        })
     }
 
     /// er_relations for standard MySQL.
@@ -1206,11 +1423,15 @@ impl MySqlDriver {
 
         let indexes: Vec<IndexDef> = idx_rows.iter().map(|r| {
             let unique = get_str(r, 2) == "UNIQUE";
+            let cols_csv = get_str(r, 1);
+            let column_defs = crate::db::native_ddl::build_index_column_defs(&cols_csv, &columns);
             IndexDef {
                 name: get_str(r, 0),
-                columns: get_str(r, 1),
+                columns: cols_csv,
                 unique,
                 method: "B-TREE".into(),
+                column_defs,
+                predicate: None,
             }
         }).collect();
 
@@ -1275,7 +1496,14 @@ impl MySqlDriver {
             .map(|r| get_str(&r, 0))
             .unwrap_or_default();
 
-        Ok(TableStructure { comment, columns, indexes, fks, triggers })
+        Ok(TableStructure {
+            comment,
+            columns,
+            indexes,
+            fks,
+            triggers,
+            ..Default::default()
+        })
     }
 
     async fn ob_er_relations(&self, schema: &str) -> Result<Vec<ErRelation>, DbError> {

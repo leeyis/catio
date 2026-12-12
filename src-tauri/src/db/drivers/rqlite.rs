@@ -344,11 +344,15 @@ impl Driver for RqliteDriver {
                 .filter_map(|r| value_by_column(&idx_info.columns, r, "name"))
                 .collect();
 
+            let cols_csv = idx_cols.join(", ");
+            let column_defs = crate::db::native_ddl::build_index_column_defs(&cols_csv, &columns);
             indexes.push(IndexDef {
                 name: idx_name,
-                columns: idx_cols.join(", "),
+                columns: cols_csv,
                 unique: unique != 0,
                 method: "btree".into(),
+                column_defs,
+                predicate: None,
             });
         }
 
@@ -395,7 +399,59 @@ impl Driver for RqliteDriver {
             .map(|name| TriggerDef { name, timing: None, event: None })
             .collect();
 
-        Ok(TableStructure { comment: String::new(), columns, indexes, fks, triggers })
+        Ok(TableStructure {
+            comment: String::new(),
+            columns,
+            indexes,
+            fks,
+            triggers,
+            ..Default::default()
+        })
+    }
+
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<crate::db::driver::NativeDdlResult, DbError> {
+        let res = rqlite_query(
+            &self.http,
+            &format!(
+                "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') AND name = '{}'",
+                table.replace('\'', "''")
+            ),
+        )
+        .await;
+        if let Ok(r) = res {
+            if let Some(raw) = r
+                .values
+                .first()
+                .and_then(|row| value_by_column(&r.columns, row, "sql"))
+                .filter(|s| !s.trim().is_empty())
+            {
+                let formatted = if include_storage {
+                    raw.trim().to_string()
+                } else {
+                    crate::db::native_ddl::strip_sqlite_storage_options(&raw)
+                };
+                let ddl = if formatted.ends_with(';') { formatted } else { format!("{formatted};") };
+                return Ok(crate::db::driver::NativeDdlResult {
+                    source: "native".into(),
+                    ddl,
+                    warnings: Vec::new(),
+                    engine_detail: Some("sqlite_master".into()),
+                });
+            }
+        }
+        let st = self.table_structure(schema, table).await?;
+        Ok(crate::db::native_ddl::reconstruct_table_ddl(
+            DatabaseType::Rqlite,
+            Some(schema),
+            table,
+            &st,
+            include_storage,
+        ))
     }
 
     async fn er_relations(&self, _schema: &str) -> Result<Vec<ErRelation>, DbError> {

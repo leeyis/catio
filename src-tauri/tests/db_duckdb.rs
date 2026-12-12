@@ -77,3 +77,52 @@ async fn duckdb_roundtrip_and_introspect() {
         st.columns
     );
 }
+
+#[tokio::test]
+async fn duckdb_native_ddl_comments_constraints_and_extended_objects() {
+    let drv = connect(&mem_args()).await.expect("connect in-memory DuckDB");
+    drv.query("CREATE SEQUENCE order_seq START 100 INCREMENT 5", 0)
+        .await
+        .unwrap();
+    drv.query("CREATE TYPE order_status AS ENUM ('open', 'paid')", 0)
+        .await
+        .unwrap();
+    drv.query(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total DOUBLE CHECK (total >= 0), status order_status)",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query("COMMENT ON TABLE orders IS 'Customer orders table'", 0)
+        .await
+        .unwrap();
+    drv.query("COMMENT ON COLUMN orders.total IS 'Order total amount'", 0)
+        .await
+        .unwrap();
+
+    let st = drv.table_structure("main", "orders").await.unwrap();
+    assert!(
+        st.constraints.iter().any(|c| c.kind.eq_ignore_ascii_case("CHECK") && c.expression.contains("total")),
+        "expected CHECK constraint in DuckDB structure: {:?}",
+        st.constraints
+    );
+
+    let ddl = drv.table_ddl("main", "orders", true).await.unwrap();
+    assert_eq!(ddl.source, "native");
+    assert!(ddl.ddl.contains("CREATE TABLE"), "{}", ddl.ddl);
+    assert!(ddl.ddl.contains("CHECK"), "{}", ddl.ddl);
+    assert!(ddl.ddl.contains("COMMENT ON TABLE"), "{}", ddl.ddl);
+    assert!(ddl.ddl.contains("COMMENT ON COLUMN"), "{}", ddl.ddl);
+
+    let ext = drv.list_extended_objects("main").await.unwrap();
+    assert!(
+        ext.sequences.iter().any(|s| s.name == "order_seq"),
+        "expected order_seq in {:?}",
+        ext.sequences
+    );
+    assert!(
+        ext.custom_types.iter().any(|t| t.name == "order_status"),
+        "expected order_status in {:?}",
+        ext.custom_types
+    );
+}

@@ -4,7 +4,7 @@ import { invalidateSchemaCache } from './dbMetadata'
 import { classifyAiSqlExecution } from './aiSqlExecutionPolicy'
 export { getSchema, loadSchemaNamespace, preferredNamespace, searchSchemaObjects, cancelMetadataSearch, schemaColumnCatalog, invalidateSchemaCache, SCHEMA_INVALIDATED_EVENT } from './dbMetadata'
 export type { MetadataSearchResult } from './dbMetadata'
-import type { ErRelation, HistoryItem, QueryResult, ResultColumn, Snippet, TableStructure } from './types'
+import type { ErRelation, ExtendedObjects, HistoryItem, NativeDdlResult, ObjectDependency, QueryResult, ResultColumn, Snippet, StructConstraint, StructIndexColumn, StructPartition, StructTableOptions, TableStats, TableStructure } from './types'
 import type { AuthMethod, JumpConfig } from './ssh'
 import type { DbTunnelProfile } from '../state/dbTunnelProfiles'
 import type { RedisEdit } from '../components/dbviews/redisEdit'
@@ -511,10 +511,10 @@ export async function applyEdits(connId: string, reqs: EditRequest[]): Promise<n
 // ---- Object administration (drop / rename / truncate / duplicate) ----
 
 /** Top-level database object kinds that can be dropped/renamed (mirrors Rust `DatabaseObjectType`). */
-export type DbObjectType = 'TABLE' | 'VIEW' | 'PROCEDURE' | 'FUNCTION'
+export type DbObjectType = 'TABLE' | 'VIEW' | 'PROCEDURE' | 'FUNCTION' | 'MATERIALIZED_VIEW' | 'SEQUENCE'
 
 /**
- * Drop a database object (table/view/procedure/function). The backend generates
+ * Drop a database object (table/view/procedure/function/materialized view/sequence). The backend generates
  * dialect-correct `DROP <kind>` SQL and executes it, returning rows affected.
  * Destructive — the UI gates this behind a typed confirmation. Throws outside Tauri.
  */
@@ -524,7 +524,7 @@ export async function dropObject(connId: string, objectType: DbObjectType, schem
 }
 
 /** Table child-object kinds that can be dropped (mirrors Rust `TableChildObjectType`). */
-export type TableChildObjectKind = 'COLUMN' | 'INDEX' | 'FOREIGN_KEY' | 'TRIGGER'
+export type TableChildObjectKind = 'COLUMN' | 'INDEX' | 'FOREIGN_KEY' | 'TRIGGER' | 'CONSTRAINT' | 'PARTITION'
 
 /**
  * Drop a table's child object (index/foreign key/trigger; columns go through the
@@ -873,9 +873,12 @@ export async function tableStructure(connId: string, schema: string, table: stri
   const raw = await rpc<{
     comment?: string
     columns: { name: string; typeName: string; nullable: boolean; default: string | null; key: string; comment?: string }[]
-    indexes: { name: string; columns: string; unique: boolean; method: string }[]
+    indexes: { name: string; columns: string; unique: boolean; method: string; columnDefs?: StructIndexColumn[]; predicate?: string | null }[]
     fks: { column: string; references: string; onDelete: string; onUpdate: string; constraintName?: string | null }[]
     triggers?: { name: string; timing?: string | null; event?: string | null }[]
+    constraints?: StructConstraint[]
+    partitions?: StructPartition[]
+    options?: StructTableOptions | null
   }>('db_table_structure', { connId, schema, table })
   return {
     comment: raw.comment ?? '',
@@ -883,12 +886,22 @@ export async function tableStructure(connId: string, schema: string, table: stri
       name: c.name, type: c.typeName, nullable: c.nullable, default: c.default ?? null,
       key: (c.key === 'PK' || c.key === 'FK' || c.key === 'UNI' ? c.key : ''), extra: '', comment: c.comment ?? '',
     })),
-    indexes: (raw.indexes ?? []).map(i => ({ name: i.name, cols: i.columns, unique: i.unique, method: i.method })),
+    indexes: (raw.indexes ?? []).map(i => ({
+      name: i.name,
+      cols: i.columns,
+      unique: i.unique,
+      method: i.method,
+      ...(i.columnDefs ? { columnDefs: i.columnDefs } : {}),
+      ...(i.predicate !== undefined ? { predicate: i.predicate } : {}),
+    })),
     fks: (raw.fks ?? []).map(f => ({
       col: f.column, ref: f.references, onDelete: f.onDelete, onUpdate: f.onUpdate,
       name: f.constraintName ?? undefined,
     })),
     triggers: (raw.triggers ?? []).map(t => ({ name: t.name, timing: t.timing ?? undefined, event: t.event ?? undefined })),
+    constraints: raw.constraints ?? [],
+    partitions: raw.partitions ?? [],
+    options: raw.options ?? null,
   }
 }
 
@@ -1519,5 +1532,200 @@ export async function fetchFkPreview(
     ...(refSchema ? { refSchema } : {}),
     refTable,
     keyPairs,
+  })
+}
+
+// ---- WU-09: Native DDL, extended objects, dependencies, stats & 11 management ops ----
+
+export interface ProcedureParamValue {
+  name?: string
+  value: unknown
+  sqlType?: string
+}
+
+export async function tableDdl(
+  connId: string,
+  schema: string,
+  table: string,
+  includeStorage = true,
+): Promise<NativeDdlResult> {
+  if (!isTauri() && !isServer()) {
+    return {
+      source: 'reconstructed',
+      ddl: `CREATE TABLE ${schema ? `${schema}.${table}` : table} (...);`,
+      warnings: ['Mock mode reconstructed DDL'],
+      engineDetail: null,
+    }
+  }
+  return rpc<NativeDdlResult>('db_table_ddl', { connId, schema, table, includeStorage })
+}
+
+export async function listExtendedObjects(connId: string, schema: string): Promise<ExtendedObjects> {
+  if (!isTauri() && !isServer()) {
+    return {
+      materializedViews: [],
+      sequences: [],
+      customTypes: [],
+      extensions: [],
+      rules: [],
+      events: [],
+      synonyms: [],
+    }
+  }
+  return rpc<ExtendedObjects>('db_list_extended_objects', { connId, schema })
+}
+
+export async function objectDependencies(
+  connId: string,
+  schema: string,
+  name: string,
+  objectType?: string,
+): Promise<ObjectDependency[]> {
+  if (!isTauri() && !isServer()) return []
+  return rpc<ObjectDependency[]>('db_object_dependencies', {
+    connId,
+    schema,
+    name,
+    ...(objectType ? { objectType } : {}),
+  })
+}
+
+export async function tableStats(connId: string, schema: string, table: string): Promise<TableStats> {
+  if (!isTauri() && !isServer()) {
+    return { schema, table, rowCountEstimate: null, extra: [] }
+  }
+  return rpc<TableStats>('db_table_stats', { connId, schema, table })
+}
+
+export async function createDatabase(
+  connId: string,
+  opts: { name: string; charset?: string; collation?: string; owner?: string },
+): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Creating a database requires an active backend')
+  const res = await rpc<number>('db_create_database', { connId, ...opts })
+  invalidateSchemaCache(connId)
+  return res
+}
+
+export async function dropDatabase(connId: string, name: string, ifExists = false): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Dropping a database requires an active backend')
+  const res = await rpc<number>('db_drop_database', { connId, name, ifExists })
+  invalidateSchemaCache(connId)
+  return res
+}
+
+export async function alterDatabase(
+  connId: string,
+  opts: { name: string; newName?: string; charset?: string; collation?: string; owner?: string },
+): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Altering a database requires an active backend')
+  const res = await rpc<number>('db_alter_database', { connId, ...opts })
+  invalidateSchemaCache(connId)
+  return res
+}
+
+export async function attachDatabase(
+  connId: string,
+  opts: { path: string; alias: string; readOnly?: boolean },
+): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Attaching a database requires an active backend')
+  const res = await rpc<number>('db_attach_database', { connId, ...opts })
+  invalidateSchemaCache(connId)
+  return res
+}
+
+export async function createSchema(
+  connId: string,
+  opts: { name: string; ifNotExists?: boolean; authorization?: string },
+): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Creating a schema requires an active backend')
+  const res = await rpc<number>('db_create_schema', { connId, ...opts })
+  invalidateSchemaCache(connId)
+  return res
+}
+
+export async function dropSchema(
+  connId: string,
+  opts: { name: string; ifExists?: boolean; cascade?: boolean },
+): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Dropping a schema requires an active backend')
+  const res = await rpc<number>('db_drop_schema', { connId, ...opts })
+  invalidateSchemaCache(connId)
+  return res
+}
+
+export async function emptyTable(
+  connId: string,
+  schema: string | undefined,
+  table: string,
+): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Emptying a table requires an active backend')
+  return rpc<number>('db_empty_table', { connId, ...(schema ? { schema } : {}), table })
+}
+
+export async function duplicateTableWithData(
+  connId: string,
+  schema: string | undefined,
+  source: string,
+  target: string,
+): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Duplicating table with data requires an active backend')
+  const res = await rpc<number>('db_duplicate_table_with_data', {
+    connId,
+    ...(schema ? { schema } : {}),
+    source,
+    target,
+  })
+  invalidateSchemaCache(connId, schema ? { schema } : {})
+  return res
+}
+
+export async function refreshMaterializedView(
+  connId: string,
+  schema: string | undefined,
+  name: string,
+  concurrently = false,
+): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Refreshing materialized views requires an active backend')
+  return rpc<number>('db_refresh_materialized_view', {
+    connId,
+    ...(schema ? { schema } : {}),
+    name,
+    concurrently,
+  })
+}
+
+export async function vacuumTable(
+  connId: string,
+  opts: { schema?: string; table?: string; full?: boolean; analyze?: boolean },
+): Promise<number> {
+  if (!isTauri() && !isServer()) throw new Error('Vacuum/Optimize requires an active backend')
+  return rpc<number>('db_vacuum_table', {
+    connId,
+    ...(opts.schema ? { schema: opts.schema } : {}),
+    ...(opts.table ? { table: opts.table } : {}),
+    full: opts.full ?? false,
+    analyze: opts.analyze ?? false,
+  })
+}
+
+export async function executeProcedure(
+  connId: string,
+  opts: {
+    schema?: string
+    name: string
+    kind?: 'procedure' | 'function'
+    params: ProcedureParamValue[]
+    maxRows?: number
+  },
+): Promise<QueryResult> {
+  if (!isTauri() && !isServer()) throw new Error('Executing a routine requires an active backend')
+  return rpc<QueryResult>('db_execute_procedure', {
+    connId,
+    ...(opts.schema ? { schema: opts.schema } : {}),
+    name: opts.name,
+    ...(opts.kind ? { kind: opts.kind } : {}),
+    params: opts.params,
+    maxRows: opts.maxRows ?? 1000,
   })
 }

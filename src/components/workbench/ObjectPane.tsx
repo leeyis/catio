@@ -5,7 +5,10 @@ import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
 import { Btn, IconBtn } from '../atoms'
 import { SqlEditor } from '../dbviews/SqlEditor'
+import { ProcedureRunModal } from '../dbviews/ProcedureRunModal'
+import { ObjectDependenciesPanel } from '../dbviews/ObjectDependenciesPanel'
 import { objectSource, saveObjectSource, dbErrMsg } from '../../services/db'
+import { useWriteGuard } from '../dbviews/WriteUnlockModal'
 import { useReportDatabaseWork } from '../../state/databaseDraftWork'
 
 export interface ObjectPaneProps {
@@ -16,13 +19,19 @@ export interface ObjectPaneProps {
   objKind: 'view' | 'function' | 'procedure'
   engine?: string
   connName?: string
+  readOnly?: boolean
+  isProduction?: boolean
+  savePassword?: boolean
 }
 
-export function ObjectPane({ connId, schema, name, objKind, engine, connName,canEdit=true }: ObjectPaneProps) {
+export function ObjectPane({ connId, schema, name, objKind, engine, connName, canEdit=true, readOnly, isProduction, savePassword }: ObjectPaneProps) {
   const { t } = useTranslation()
+  const guard = useWriteGuard()
   const [src, setSrc] = useState('')
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+  const [runOpen, setRunOpen] = useState(false)
+  const [depsOpen, setDepsOpen] = useState(false)
 
   // 保存态:idle → saving → saved(短暂回弹到 idle);saveErr 单独承载失败提示。
   const [saving, setSaving] = useState(false)
@@ -41,7 +50,19 @@ export function ObjectPane({ connId, schema, name, objKind, engine, connName,can
     setSaveErr(null)
     setSaved(false)
     try {
-      await saveObjectSource(connId, schema, name, objKind, src)
+      const outcome = await guard.runGuarded(
+        {
+          connId,
+          connName,
+          actionLabel: `${t('dbviews.objSave')} ${schema}.${name}`,
+          risk: 'high',
+          readOnly,
+          isProduction,
+          savePassword,
+        },
+        () => saveObjectSource(connId, schema, name, objKind, src),
+      )
+      if (!outcome.executed) return
       setBaseline(src)
       setSaved(true)
       if (savedTimer.current) clearTimeout(savedTimer.current)
@@ -103,6 +124,16 @@ export function ObjectPane({ connId, schema, name, objKind, engine, connName,can
             title={copied ? t('dbviews.copied') : t('dbviews.copyDdl')}
             style={{ color: copied ? 'var(--signal-green)' : undefined, ...(src ? null : { opacity: 0.4, pointerEvents: 'none' }) }}
             onClick={copySrc} />
+          {connId && (
+            <Btn variant="secondary" size="sm" icon="git-branch" testId="obj-deps-btn" onClick={() => setDepsOpen(true)}>
+              {t('dbviews.objDependencies')}
+            </Btn>
+          )}
+          {connId && (objKind === 'function' || objKind === 'procedure') && (
+            <Btn variant="secondary" size="sm" icon="play" testId="obj-execute-btn" onClick={() => setRunOpen(true)}>
+              {t('dbviews.objExecute')}
+            </Btn>
+          )}
           <Btn variant="primary" size="sm" icon="save"
             onClick={save} disabled={!canEdit || saving || !src.trim() || !isDirty}>
             {saving ? t('dbviews.objSaving') : t('dbviews.objSave')}
@@ -122,6 +153,28 @@ export function ObjectPane({ connId, schema, name, objKind, engine, connName,can
               ? <SqlEditor code={src} target={connName || `${schema}.${name}`} engine={engine} defaultSchema={schema} onChange={v => { setSrc(v); if (saveErr) setSaveErr(null); if (saved) setSaved(false) }} />
               : <div className="grow" style={{ display: 'grid', placeItems: 'center', color: 'var(--text-faint)', fontSize: 12 }}>{t('dbviews.noDefinition')}</div>}
       </div>
+      {runOpen && connId && (objKind === 'function' || objKind === 'procedure') && (
+        <ProcedureRunModal
+          connId={connId}
+          connName={connName}
+          schema={schema}
+          name={name}
+          kind={objKind}
+          readOnly={readOnly}
+          isProduction={isProduction}
+          savePassword={savePassword}
+          onClose={() => setRunOpen(false)}
+        />
+      )}
+      {depsOpen && connId && (
+        <ObjectDependenciesPanel
+          connId={connId}
+          schema={schema}
+          name={name}
+          objectType={objKind.toUpperCase()}
+          onClose={() => setDepsOpen(false)}
+        />
+      )}
     </>
   )
 }

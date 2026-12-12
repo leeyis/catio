@@ -33,7 +33,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::capabilities::Capabilities;
 use crate::db::driver::{
-    ConnectArgs, Driver, ErRelation, KeyspaceInfo, StatementBatch, TableInfo, TableStructure,
+    ConnectArgs, Driver, ErRelation, ExtendedObjects, KeyspaceInfo, NativeDdlResult,
+    StatementBatch, TableInfo, TableStructure,
 };
 use crate::db::query_session::{TransactionAction, TransactionState};
 use crate::db::result::QueryResult;
@@ -510,6 +511,17 @@ impl Driver for ManagedDriver {
     }
     async fn keyspace_info(&self, schema: &str) -> Result<KeyspaceInfo, DbError> {
         self.inner.keyspace_info(schema).await
+    }
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<NativeDdlResult, DbError> {
+        self.inner.table_ddl(schema, table, include_storage).await
+    }
+    async fn list_extended_objects(&self, schema: &str) -> Result<ExtendedObjects, DbError> {
+        self.inner.list_extended_objects(schema).await
     }
 }
 

@@ -39,22 +39,36 @@ pub fn verified_unique_key_candidates(structure: &TableStructure) -> Vec<Vec<Str
         if !idx.unique {
             continue;
         }
-        let cols: Vec<String> = idx
-            .columns
-            .split(',')
-            .map(|raw| {
-                let s = raw.trim();
-                let s = s
-                    .strip_suffix(" ASC")
-                    .or_else(|| s.strip_suffix(" DESC"))
-                    .or_else(|| s.strip_suffix(" asc"))
-                    .or_else(|| s.strip_suffix(" desc"))
-                    .unwrap_or(s)
-                    .trim();
-                s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']')).to_string()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
+        // Partial unique indexes (`WHERE ...`) do NOT guarantee global uniqueness across all rows.
+        if idx.predicate.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+            continue;
+        }
+        let cols: Vec<String> = if !idx.column_defs.is_empty() {
+            if idx.column_defs.iter().any(|cd| cd.expression.is_some() || cd.nullable == Some(true)) {
+                continue;
+            }
+            idx.column_defs
+                .iter()
+                .map(|cd| cd.name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            idx.columns
+                .split(',')
+                .map(|raw| {
+                    let s = raw.trim();
+                    let s = s
+                        .strip_suffix(" ASC")
+                        .or_else(|| s.strip_suffix(" DESC"))
+                        .or_else(|| s.strip_suffix(" asc"))
+                        .or_else(|| s.strip_suffix(" desc"))
+                        .unwrap_or(s)
+                        .trim();
+                    s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']')).to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
         if cols.is_empty() {
             continue;
         }
@@ -406,13 +420,15 @@ mod tests {
                 ColumnDef { name: "email".into(), type_name: "text".into(), nullable: true, default: None, key: "UNI".into(), comment: String::new() },
             ],
             indexes: vec![
-                IndexDef { name: "idx_non_unique".into(), columns: "org_id".into(), unique: false, method: "btree".into() },
-                IndexDef { name: "uq_nullable".into(), columns: "email".into(), unique: true, method: "btree".into() },
-                IndexDef { name: "uq_expr".into(), columns: "lower(code)".into(), unique: true, method: "btree".into() },
-                IndexDef { name: "uq_org_code".into(), columns: "org_id, code ASC".into(), unique: true, method: "btree".into() },
+                IndexDef { name: "idx_non_unique".into(), columns: "org_id".into(), unique: false, method: "btree".into(), ..Default::default() },
+                IndexDef { name: "uq_nullable".into(), columns: "email".into(), unique: true, method: "btree".into(), ..Default::default() },
+                IndexDef { name: "uq_expr".into(), columns: "lower(code)".into(), unique: true, method: "btree".into(), ..Default::default() },
+                IndexDef { name: "uq_partial".into(), columns: "org_id, code".into(), unique: true, method: "btree".into(), predicate: Some("code <> ''".into()), ..Default::default() },
+                IndexDef { name: "uq_org_code".into(), columns: "org_id, code ASC".into(), unique: true, method: "btree".into(), ..Default::default() },
             ],
             fks: vec![],
             triggers: vec![],
+            ..Default::default()
         };
         assert_eq!(
             verified_unique_key_candidates(&st),

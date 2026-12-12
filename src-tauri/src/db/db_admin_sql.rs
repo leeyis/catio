@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::DatabaseType;
 use crate::db::capabilities::capabilities_for;
-use crate::db::dialect::{qualified_table, quote_ident};
+use crate::db::dialect::{qualified_table, quote_ident, quote_literal};
+use crate::db::dml::value_to_sql_for;
 
 /// 可被删除/重命名的顶层数据库对象类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,10 +23,11 @@ pub enum DatabaseObjectType {
     View,
     Procedure,
     Function,
+    MaterializedView,
+    Sequence,
 }
 
-/// 可被删除的“表的子对象”类型（索引/外键约束/触发器；列由前端 structureDdl
-/// 的 buildDropColumn 处理，这里也保留 Column 以对齐 dbx 的枚举语义、便于后端兜底）。
+/// 可被删除的“表的子对象”类型（列/索引/外键约束/触发器/约束/分区）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TableChildObjectType {
@@ -33,6 +35,8 @@ pub enum TableChildObjectType {
     Index,
     ForeignKey,
     Trigger,
+    Constraint,
+    Partition,
 }
 
 /// DROP 对象的入参。schema 仅在 schema-aware 引擎且非空时参与限定。
@@ -119,6 +123,8 @@ fn object_type_keyword(object_type: DatabaseObjectType) -> &'static str {
         DatabaseObjectType::View => "VIEW",
         DatabaseObjectType::Procedure => "PROCEDURE",
         DatabaseObjectType::Function => "FUNCTION",
+        DatabaseObjectType::MaterializedView => "MATERIALIZED VIEW",
+        DatabaseObjectType::Sequence => "SEQUENCE",
     }
 }
 
@@ -220,6 +226,32 @@ pub fn build_drop_table_child_object_sql(
             // MySQL/SQLite/Rqlite/DuckDB/JDBC：DROP TRIGGER [schema.]trg。
             Ok(format!("DROP TRIGGER {};", schema_qualified(db, options.schema.as_deref(), &options.name)))
         }
+        TableChildObjectType::Constraint => {
+            if matches!(db, DatabaseType::Sqlite | DatabaseType::Rqlite) {
+                return Err(format!(
+                    "Dropping constraints is not supported for {}.",
+                    database_label(db)
+                ));
+            }
+            Ok(format!("ALTER TABLE {table} DROP CONSTRAINT {name};"))
+        }
+        TableChildObjectType::Partition => match db {
+            DatabaseType::Postgres => Ok(format!(
+                "DROP TABLE {};",
+                schema_qualified(db, options.schema.as_deref(), &options.name)
+            )),
+            DatabaseType::Mysql | DatabaseType::Jdbc => {
+                Ok(format!("ALTER TABLE {table} DROP PARTITION {name};"))
+            }
+            DatabaseType::Clickhouse => Ok(format!(
+                "ALTER TABLE {table} DROP PARTITION {};",
+                quote_literal(&options.name)
+            )),
+            _ => Err(format!(
+                "Dropping partitions is not supported for {}.",
+                database_label(db)
+            )),
+        },
     }
 }
 
@@ -317,6 +349,541 @@ pub fn build_duplicate_table_structure_sql(
         DatabaseType::Sqlserver => format!("SELECT TOP 0 * INTO {target} FROM {source};"),
         // SQLite/Rqlite/DuckDB/ClickHouse/JDBC：CREATE TABLE ... AS SELECT ... WHERE 0。
         _ => format!("CREATE TABLE {target} AS SELECT * FROM {source} WHERE 0;"),
+    })
+}
+
+// ── WU-09: 11 new management operations (completing the 13-op parity set) ───
+
+fn ensure_non_empty(label: &str, value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} cannot be empty."));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_charset_or_collation(label: &str, value: &str) -> Result<String, String> {
+    let trimmed = ensure_non_empty(label, value)?;
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(format!("Invalid {label}: `{trimmed}`."));
+    }
+    Ok(trimmed)
+}
+
+fn ensure_server_database_admin(db: DatabaseType, op: &str) -> Result<(), String> {
+    ensure_sql_engine(db)?;
+    if matches!(db, DatabaseType::Sqlite | DatabaseType::Rqlite | DatabaseType::Duckdb) {
+        return Err(format!(
+            "{op} is not supported for embedded engine {}. Use Attach Database instead.",
+            database_label(db)
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDatabaseSqlOptions {
+    pub database_type: DatabaseType,
+    pub name: String,
+    #[serde(default)]
+    pub charset: Option<String>,
+    #[serde(default)]
+    pub collation: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+pub fn build_create_database_sql(options: CreateDatabaseSqlOptions) -> Result<String, String> {
+    let db = options.database_type;
+    ensure_server_database_admin(db, "CREATE DATABASE")?;
+    let name = ensure_non_empty("Database name", &options.name)?;
+    let ident = quote_ident(db, &name);
+    let mut sql = format!("CREATE DATABASE {ident}");
+    match db {
+        DatabaseType::Mysql => {
+            if let Some(cs) = options.charset.as_deref().filter(|s| !s.trim().is_empty()) {
+                let cs = validate_charset_or_collation("charset", cs)?;
+                sql.push_str(&format!(" CHARACTER SET {cs}"));
+            }
+            if let Some(col) = options.collation.as_deref().filter(|s| !s.trim().is_empty()) {
+                let col = validate_charset_or_collation("collation", col)?;
+                sql.push_str(&format!(" COLLATE {col}"));
+            }
+        }
+        DatabaseType::Postgres => {
+            if let Some(owner) = options.owner.as_deref().filter(|s| !s.trim().is_empty()) {
+                sql.push_str(&format!(" OWNER {}", quote_ident(db, owner.trim())));
+            }
+            if let Some(cs) = options.charset.as_deref().filter(|s| !s.trim().is_empty()) {
+                sql.push_str(&format!(" ENCODING {}", quote_literal(cs.trim())));
+            }
+        }
+        _ => {}
+    }
+    sql.push(';');
+    Ok(sql)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropDatabaseSqlOptions {
+    pub database_type: DatabaseType,
+    pub name: String,
+    #[serde(default)]
+    pub if_exists: bool,
+}
+
+pub fn build_drop_database_sql(options: DropDatabaseSqlOptions) -> Result<String, String> {
+    let db = options.database_type;
+    ensure_server_database_admin(db, "DROP DATABASE")?;
+    let name = ensure_non_empty("Database name", &options.name)?;
+    let ident = quote_ident(db, &name);
+    if options.if_exists {
+        Ok(format!("DROP DATABASE IF EXISTS {ident};"))
+    } else {
+        Ok(format!("DROP DATABASE {ident};"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlterDatabaseSqlOptions {
+    pub database_type: DatabaseType,
+    pub name: String,
+    #[serde(default)]
+    pub new_name: Option<String>,
+    #[serde(default)]
+    pub charset: Option<String>,
+    #[serde(default)]
+    pub collation: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+pub fn build_alter_database_sql(options: AlterDatabaseSqlOptions) -> Result<String, String> {
+    let db = options.database_type;
+    ensure_server_database_admin(db, "ALTER DATABASE")?;
+    let name = ensure_non_empty("Database name", &options.name)?;
+    let ident = quote_ident(db, &name);
+    let new_name = options.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let charset = options.charset.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let collation = options.collation.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let owner = options.owner.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    match db {
+        DatabaseType::Postgres => {
+            if let Some(nn) = new_name {
+                Ok(format!("ALTER DATABASE {ident} RENAME TO {};", quote_ident(db, nn)))
+            } else if let Some(ow) = owner {
+                Ok(format!("ALTER DATABASE {ident} OWNER TO {};", quote_ident(db, ow)))
+            } else {
+                Err("ALTER DATABASE on PostgreSQL requires newName or owner.".into())
+            }
+        }
+        DatabaseType::Mysql => {
+            let mut clauses = Vec::new();
+            if let Some(cs) = charset {
+                clauses.push(format!("CHARACTER SET {}", validate_charset_or_collation("charset", cs)?));
+            }
+            if let Some(col) = collation {
+                clauses.push(format!("COLLATE {}", validate_charset_or_collation("collation", col)?));
+            }
+            if clauses.is_empty() {
+                return Err(
+                    "MySQL ALTER DATABASE requires charset or collation (renaming databases is unsupported in MySQL)."
+                        .into(),
+                );
+            }
+            Ok(format!("ALTER DATABASE {ident} {};", clauses.join(" ")))
+        }
+        DatabaseType::Sqlserver => {
+            if let Some(nn) = new_name {
+                Ok(format!("ALTER DATABASE {ident} MODIFY NAME = {};", quote_ident(db, nn)))
+            } else {
+                Err("ALTER DATABASE on SQL Server requires newName.".into())
+            }
+        }
+        _ => {
+            if let Some(nn) = new_name {
+                Ok(format!("ALTER DATABASE {ident} RENAME TO {};", quote_ident(db, nn)))
+            } else {
+                Err(format!("ALTER DATABASE for {} requires newName.", database_label(db)))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachDatabaseSqlOptions {
+    pub database_type: DatabaseType,
+    pub path: String,
+    pub alias: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// P0 Web Server security redline: in Web Server mode, `ATTACH DATABASE` may ONLY target
+/// `:memory:` so a web user can never mount `catio.db` or arbitrary host files.
+pub fn validate_attach_path_for_web(path: &str) -> Result<(), String> {
+    if path.trim() == ":memory:" {
+        Ok(())
+    } else {
+        Err("In Web Server mode, db_attach_database only allows `:memory:` (arbitrary host file paths are blocked).".into())
+    }
+}
+
+pub fn build_attach_database_sql(
+    options: AttachDatabaseSqlOptions,
+    web_mode: bool,
+) -> Result<String, String> {
+    let db = options.database_type;
+    if !matches!(db, DatabaseType::Sqlite | DatabaseType::Duckdb) {
+        return Err(format!(
+            "ATTACH DATABASE is only supported for SQLite and DuckDB (got {}).",
+            database_label(db)
+        ));
+    }
+    if web_mode {
+        validate_attach_path_for_web(&options.path)?;
+    }
+    let path = ensure_non_empty("Database path", &options.path)?;
+    let alias = ensure_non_empty("Database alias", &options.alias)?;
+    let q_alias = quote_ident(db, &alias);
+    let q_path = quote_literal(&path);
+    match db {
+        DatabaseType::Sqlite => Ok(format!("ATTACH DATABASE {q_path} AS {q_alias};")),
+        DatabaseType::Duckdb => {
+            if options.read_only {
+                Ok(format!("ATTACH {q_path} AS {q_alias} (READ_ONLY);"))
+            } else {
+                Ok(format!("ATTACH {q_path} AS {q_alias};"))
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSchemaSqlOptions {
+    pub database_type: DatabaseType,
+    pub name: String,
+    #[serde(default)]
+    pub if_not_exists: bool,
+    #[serde(default)]
+    pub authorization: Option<String>,
+}
+
+pub fn build_create_schema_sql(options: CreateSchemaSqlOptions) -> Result<String, String> {
+    let db = options.database_type;
+    if !matches!(
+        db,
+        DatabaseType::Postgres | DatabaseType::Duckdb | DatabaseType::Sqlserver | DatabaseType::Jdbc
+    ) {
+        return Err(format!(
+            "CREATE SCHEMA is not supported for {}.",
+            database_label(db)
+        ));
+    }
+    let name = ensure_non_empty("Schema name", &options.name)?;
+    let ident = quote_ident(db, &name);
+    let ine = if options.if_not_exists && db != DatabaseType::Sqlserver {
+        "IF NOT EXISTS "
+    } else {
+        ""
+    };
+    let mut sql = format!("CREATE SCHEMA {ine}{ident}");
+    if let Some(auth) = options.authorization.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(" AUTHORIZATION {}", quote_ident(db, auth)));
+    }
+    sql.push(';');
+    Ok(sql)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropSchemaSqlOptions {
+    pub database_type: DatabaseType,
+    pub name: String,
+    #[serde(default)]
+    pub if_exists: bool,
+    #[serde(default)]
+    pub cascade: bool,
+}
+
+pub fn build_drop_schema_sql(options: DropSchemaSqlOptions) -> Result<String, String> {
+    let db = options.database_type;
+    if !matches!(
+        db,
+        DatabaseType::Postgres | DatabaseType::Duckdb | DatabaseType::Sqlserver | DatabaseType::Jdbc
+    ) {
+        return Err(format!(
+            "DROP SCHEMA is not supported for {}.",
+            database_label(db)
+        ));
+    }
+    let name = ensure_non_empty("Schema name", &options.name)?;
+    let ident = quote_ident(db, &name);
+    let ie = if options.if_exists { "IF EXISTS " } else { "" };
+    let cascade = if options.cascade && db != DatabaseType::Sqlserver {
+        " CASCADE"
+    } else {
+        ""
+    };
+    Ok(format!("DROP SCHEMA {ie}{ident}{cascade};"))
+}
+
+/// Empty a table via `DELETE FROM` (distinct from `TRUNCATE TABLE`, preserves identity/triggers/rollback semantics).
+pub fn build_empty_table_sql(options: TableAdminSqlOptions) -> Result<String, String> {
+    let db = options.database_type;
+    ensure_sql_engine(db)?;
+    let table_name = ensure_non_empty("Table name", &options.table_name)?;
+    let table = qualified(db, options.schema.as_deref(), &table_name);
+    if db == DatabaseType::Clickhouse {
+        Ok(format!("ALTER TABLE {table} DELETE WHERE 1 = 1;"))
+    } else {
+        Ok(format!("DELETE FROM {table};"))
+    }
+}
+
+/// Duplicate both table structure AND existing data into a new table.
+pub fn build_duplicate_table_with_data_sql(
+    options: DuplicateTableStructureSqlOptions,
+) -> Result<String, String> {
+    let db = options.database_type;
+    ensure_sql_engine(db)?;
+    let source_name = ensure_non_empty("Source table", &options.source_name)?;
+    let target_name = ensure_non_empty("Target table", &options.target_name)?;
+    let source = qualified(db, options.schema.as_deref(), &source_name);
+    let target = qualified(db, options.schema.as_deref(), &target_name);
+    Ok(match db {
+        DatabaseType::Sqlserver => format!("SELECT * INTO {target} FROM {source};"),
+        _ => format!("CREATE TABLE {target} AS SELECT * FROM {source};"),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshMaterializedViewSqlOptions {
+    pub database_type: DatabaseType,
+    #[serde(default)]
+    pub schema: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub concurrently: bool,
+}
+
+pub fn build_refresh_materialized_view_sql(
+    options: RefreshMaterializedViewSqlOptions,
+) -> Result<String, String> {
+    let db = options.database_type;
+    if !matches!(
+        db,
+        DatabaseType::Postgres | DatabaseType::Clickhouse | DatabaseType::Jdbc
+    ) {
+        return Err(format!(
+            "Refreshing materialized views is not supported for {}.",
+            database_label(db)
+        ));
+    }
+    let name = ensure_non_empty("Materialized view name", &options.name)?;
+    let target = qualified(db, options.schema.as_deref(), &name);
+    let conc = if options.concurrently && db == DatabaseType::Postgres {
+        "CONCURRENTLY "
+    } else {
+        ""
+    };
+    Ok(format!("REFRESH MATERIALIZED VIEW {conc}{target};"))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VacuumTableSqlOptions {
+    pub database_type: DatabaseType,
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub table_name: Option<String>,
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub analyze: bool,
+}
+
+pub fn build_vacuum_table_sql(options: VacuumTableSqlOptions) -> Result<String, String> {
+    let db = options.database_type;
+    ensure_sql_engine(db)?;
+    let table_opt = options
+        .table_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match db {
+        DatabaseType::Postgres => {
+            let mut flags = Vec::new();
+            if options.full {
+                flags.push("FULL");
+            }
+            if options.analyze {
+                flags.push("ANALYZE");
+            }
+            let flag_str = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", flags.join(", "))
+            };
+            if let Some(t) = table_opt {
+                let qt = qualified(db, options.schema.as_deref(), t);
+                Ok(format!("VACUUM{flag_str} {qt};"))
+            } else {
+                Ok(format!("VACUUM{flag_str};"))
+            }
+        }
+        DatabaseType::Sqlite | DatabaseType::Rqlite => {
+            if options.analyze && !options.full {
+                if let Some(t) = table_opt {
+                    let qt = qualified(db, options.schema.as_deref(), t);
+                    return Ok(format!("ANALYZE {qt};"));
+                }
+            }
+            Ok("VACUUM;".into())
+        }
+        DatabaseType::Duckdb => {
+            if let Some(t) = table_opt {
+                let qt = qualified(db, options.schema.as_deref(), t);
+                Ok(format!("VACUUM {qt};"))
+            } else {
+                Ok("VACUUM;".into())
+            }
+        }
+        DatabaseType::Mysql => {
+            let t = table_opt.ok_or_else(|| "OPTIMIZE/ANALYZE TABLE on MySQL requires a table name.".to_string())?;
+            let qt = qualified(db, options.schema.as_deref(), t);
+            if options.analyze && !options.full {
+                Ok(format!("ANALYZE TABLE {qt};"))
+            } else {
+                Ok(format!("OPTIMIZE TABLE {qt};"))
+            }
+        }
+        DatabaseType::Clickhouse => {
+            let t = table_opt.ok_or_else(|| "OPTIMIZE TABLE on ClickHouse requires a table name.".to_string())?;
+            let qt = qualified(db, options.schema.as_deref(), t);
+            Ok(format!("OPTIMIZE TABLE {qt} FINAL;"))
+        }
+        DatabaseType::Sqlserver => {
+            let t = table_opt.ok_or_else(|| "UPDATE STATISTICS on SQL Server requires a table name.".to_string())?;
+            let qt = qualified(db, options.schema.as_deref(), t);
+            Ok(format!("UPDATE STATISTICS {qt};"))
+        }
+        DatabaseType::Jdbc => {
+            if let Some(t) = table_opt {
+                let qt = qualified(db, options.schema.as_deref(), t);
+                Ok(format!("ANALYZE TABLE {qt};"))
+            } else {
+                Ok("ANALYZE;".into())
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// One typed parameter supplied when invoking a stored procedure or function.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcedureParamValue {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub value: serde_json::Value,
+    #[serde(default)]
+    pub sql_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteProcedureSqlOptions {
+    pub database_type: DatabaseType,
+    #[serde(default)]
+    pub schema: Option<String>,
+    pub name: String,
+    /// "procedure" | "function"
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub params: Vec<ProcedureParamValue>,
+}
+
+pub fn build_execute_procedure_sql(options: ExecuteProcedureSqlOptions) -> Result<String, String> {
+    let db = options.database_type;
+    ensure_sql_engine(db)?;
+    if matches!(db, DatabaseType::Sqlite | DatabaseType::Rqlite | DatabaseType::Clickhouse) {
+        return Err(format!(
+            "Executing stored procedures/functions is not supported for {}.",
+            database_label(db)
+        ));
+    }
+    let name = ensure_non_empty("Routine name", &options.name)?;
+    let target = qualified(db, options.schema.as_deref(), &name);
+    let is_function = options
+        .kind
+        .as_deref()
+        .is_some_and(|k| k.eq_ignore_ascii_case("function"));
+
+    let rendered_args: Vec<String> = options
+        .params
+        .iter()
+        .map(|p| {
+            let lit = value_to_sql_for(db, &p.value);
+            if db == DatabaseType::Sqlserver && !is_function {
+                if let Some(pname) = p.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let at_name = if pname.starts_with('@') {
+                        pname.to_string()
+                    } else {
+                        format!("@{pname}")
+                    };
+                    if at_name[1..]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && at_name.len() > 1
+                    {
+                        return format!("{at_name} = {lit}");
+                    }
+                }
+            }
+            lit
+        })
+        .collect();
+    let args_csv = rendered_args.join(", ");
+
+    Ok(match db {
+        DatabaseType::Postgres => {
+            if is_function {
+                format!("SELECT * FROM {target}({args_csv});")
+            } else {
+                format!("CALL {target}({args_csv});")
+            }
+        }
+        DatabaseType::Sqlserver => {
+            if is_function {
+                format!("SELECT {target}({args_csv});")
+            } else if args_csv.is_empty() {
+                format!("EXEC {target};")
+            } else {
+                format!("EXEC {target} {args_csv};")
+            }
+        }
+        DatabaseType::Mysql | DatabaseType::Duckdb | DatabaseType::Jdbc => {
+            if is_function {
+                format!("SELECT {target}({args_csv});")
+            } else {
+                format!("CALL {target}({args_csv});")
+            }
+        }
+        _ => unreachable!(),
     })
 }
 
@@ -895,5 +1462,367 @@ mod tests {
             target_name: "b".into(),
         })
         .is_err());
+    }
+
+    // ── WU-09: Constraint/Partition child drops & 11 new management builders ──
+
+    #[test]
+    fn drops_constraint_and_partition_across_dialects() {
+        assert_eq!(
+            child(DatabaseType::Postgres, TableChildObjectType::Constraint, Some("public"), "orders", "chk_total").unwrap(),
+            r#"ALTER TABLE "public"."orders" DROP CONSTRAINT "chk_total";"#
+        );
+        assert!(child(DatabaseType::Sqlite, TableChildObjectType::Constraint, None, "orders", "chk_total").is_err());
+        assert_eq!(
+            child(DatabaseType::Postgres, TableChildObjectType::Partition, Some("public"), "events", "events_2026_01").unwrap(),
+            r#"DROP TABLE "public"."events_2026_01";"#
+        );
+        assert_eq!(
+            child(DatabaseType::Mysql, TableChildObjectType::Partition, Some("app"), "events", "p2026").unwrap(),
+            "ALTER TABLE `app`.`events` DROP PARTITION `p2026`;"
+        );
+        assert_eq!(
+            child(DatabaseType::Clickhouse, TableChildObjectType::Partition, Some("analytics"), "events", "202601").unwrap(),
+            r#"ALTER TABLE "analytics"."events" DROP PARTITION '202601';"#
+        );
+        assert!(child(DatabaseType::Sqlite, TableChildObjectType::Partition, None, "events", "p1").is_err());
+    }
+
+    #[test]
+    fn drops_materialized_view_and_sequence() {
+        assert_eq!(
+            build_drop_object_sql(DropObjectSqlOptions {
+                database_type: DatabaseType::Postgres,
+                object_type: DatabaseObjectType::MaterializedView,
+                schema: Some("public".into()),
+                name: "mv_sales".into(),
+            })
+            .unwrap(),
+            r#"DROP MATERIALIZED VIEW "public"."mv_sales";"#
+        );
+        assert_eq!(
+            build_drop_object_sql(DropObjectSqlOptions {
+                database_type: DatabaseType::Postgres,
+                object_type: DatabaseObjectType::Sequence,
+                schema: Some("public".into()),
+                name: "order_seq".into(),
+            })
+            .unwrap(),
+            r#"DROP SEQUENCE "public"."order_seq";"#
+        );
+    }
+
+    #[test]
+    fn create_drop_alter_database_sql() {
+        assert_eq!(
+            build_create_database_sql(CreateDatabaseSqlOptions {
+                database_type: DatabaseType::Mysql,
+                name: "billing".into(),
+                charset: Some("utf8mb4".into()),
+                collation: Some("utf8mb4_unicode_ci".into()),
+                owner: None,
+            })
+            .unwrap(),
+            "CREATE DATABASE `billing` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+        );
+        assert_eq!(
+            build_create_database_sql(CreateDatabaseSqlOptions {
+                database_type: DatabaseType::Postgres,
+                name: "analytics".into(),
+                charset: Some("UTF8".into()),
+                collation: None,
+                owner: Some("app_user".into()),
+            })
+            .unwrap(),
+            r#"CREATE DATABASE "analytics" OWNER "app_user" ENCODING 'UTF8';"#
+        );
+        assert!(build_create_database_sql(CreateDatabaseSqlOptions {
+            database_type: DatabaseType::Sqlite,
+            name: "foo".into(),
+            charset: None,
+            collation: None,
+            owner: None,
+        })
+        .is_err());
+        assert_eq!(
+            build_drop_database_sql(DropDatabaseSqlOptions {
+                database_type: DatabaseType::Postgres,
+                name: "old_db".into(),
+                if_exists: true,
+            })
+            .unwrap(),
+            r#"DROP DATABASE IF EXISTS "old_db";"#
+        );
+        assert_eq!(
+            build_alter_database_sql(AlterDatabaseSqlOptions {
+                database_type: DatabaseType::Postgres,
+                name: "db1".into(),
+                new_name: Some("db2".into()),
+                charset: None,
+                collation: None,
+                owner: None,
+            })
+            .unwrap(),
+            r#"ALTER DATABASE "db1" RENAME TO "db2";"#
+        );
+        assert_eq!(
+            build_alter_database_sql(AlterDatabaseSqlOptions {
+                database_type: DatabaseType::Sqlserver,
+                name: "db1".into(),
+                new_name: Some("db2".into()),
+                charset: None,
+                collation: None,
+                owner: None,
+            })
+            .unwrap(),
+            "ALTER DATABASE [db1] MODIFY NAME = [db2];"
+        );
+        assert_eq!(
+            build_alter_database_sql(AlterDatabaseSqlOptions {
+                database_type: DatabaseType::Mysql,
+                name: "db1".into(),
+                new_name: None,
+                charset: Some("utf8mb4".into()),
+                collation: None,
+                owner: None,
+            })
+            .unwrap(),
+            "ALTER DATABASE `db1` CHARACTER SET utf8mb4;"
+        );
+    }
+
+    #[test]
+    fn attach_database_enforces_web_memory_only_redline() {
+        assert_eq!(
+            build_attach_database_sql(
+                AttachDatabaseSqlOptions {
+                    database_type: DatabaseType::Sqlite,
+                    path: "/tmp/archive.db".into(),
+                    alias: "archive".into(),
+                    read_only: false,
+                },
+                false,
+            )
+            .unwrap(),
+            r#"ATTACH DATABASE '/tmp/archive.db' AS "archive";"#
+        );
+        assert_eq!(
+            build_attach_database_sql(
+                AttachDatabaseSqlOptions {
+                    database_type: DatabaseType::Duckdb,
+                    path: "/tmp/analytics.duckdb".into(),
+                    alias: "an".into(),
+                    read_only: true,
+                },
+                false,
+            )
+            .unwrap(),
+            r#"ATTACH '/tmp/analytics.duckdb' AS "an" (READ_ONLY);"#
+        );
+        // Web mode MUST reject catio.db or any host path, and allow :memory:
+        for bad in ["catio.db", "./catio.db", "../catio.db", "/etc/passwd", "file:catio.db"] {
+            assert!(
+                build_attach_database_sql(
+                    AttachDatabaseSqlOptions {
+                        database_type: DatabaseType::Sqlite,
+                        path: bad.into(),
+                        alias: "pwn".into(),
+                        read_only: false,
+                    },
+                    true,
+                )
+                .is_err(),
+                "web mode must reject {bad}"
+            );
+        }
+        assert_eq!(
+            build_attach_database_sql(
+                AttachDatabaseSqlOptions {
+                    database_type: DatabaseType::Sqlite,
+                    path: ":memory:".into(),
+                    alias: "scratch".into(),
+                    read_only: false,
+                },
+                true,
+            )
+            .unwrap(),
+            r#"ATTACH DATABASE ':memory:' AS "scratch";"#
+        );
+        // Non-embedded engines cannot ATTACH
+        assert!(build_attach_database_sql(
+            AttachDatabaseSqlOptions {
+                database_type: DatabaseType::Postgres,
+                path: ":memory:".into(),
+                alias: "x".into(),
+                read_only: false,
+            },
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn create_and_drop_schema_sql() {
+        assert_eq!(
+            build_create_schema_sql(CreateSchemaSqlOptions {
+                database_type: DatabaseType::Postgres,
+                name: "reporting".into(),
+                if_not_exists: true,
+                authorization: Some("analyst".into()),
+            })
+            .unwrap(),
+            r#"CREATE SCHEMA IF NOT EXISTS "reporting" AUTHORIZATION "analyst";"#
+        );
+        assert_eq!(
+            build_drop_schema_sql(DropSchemaSqlOptions {
+                database_type: DatabaseType::Postgres,
+                name: "reporting".into(),
+                if_exists: true,
+                cascade: true,
+            })
+            .unwrap(),
+            r#"DROP SCHEMA IF EXISTS "reporting" CASCADE;"#
+        );
+        assert!(build_create_schema_sql(CreateSchemaSqlOptions {
+            database_type: DatabaseType::Sqlite,
+            name: "s".into(),
+            if_not_exists: false,
+            authorization: None,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn empty_table_is_distinct_from_truncate_and_duplicate_with_data_works() {
+        assert_eq!(
+            build_empty_table_sql(TableAdminSqlOptions {
+                database_type: DatabaseType::Postgres,
+                schema: Some("public".into()),
+                table_name: "orders".into(),
+            })
+            .unwrap(),
+            r#"DELETE FROM "public"."orders";"#
+        );
+        assert_eq!(
+            build_empty_table_sql(TableAdminSqlOptions {
+                database_type: DatabaseType::Clickhouse,
+                schema: Some("analytics".into()),
+                table_name: "events".into(),
+            })
+            .unwrap(),
+            r#"ALTER TABLE "analytics"."events" DELETE WHERE 1 = 1;"#
+        );
+        assert_eq!(
+            build_duplicate_table_with_data_sql(DuplicateTableStructureSqlOptions {
+                database_type: DatabaseType::Postgres,
+                schema: Some("public".into()),
+                source_name: "orders".into(),
+                target_name: "orders_bak".into(),
+            })
+            .unwrap(),
+            r#"CREATE TABLE "public"."orders_bak" AS SELECT * FROM "public"."orders";"#
+        );
+        assert_eq!(
+            build_duplicate_table_with_data_sql(DuplicateTableStructureSqlOptions {
+                database_type: DatabaseType::Sqlserver,
+                schema: Some("dbo".into()),
+                source_name: "orders".into(),
+                target_name: "orders_bak".into(),
+            })
+            .unwrap(),
+            "SELECT * INTO [dbo].[orders_bak] FROM [dbo].[orders];"
+        );
+    }
+
+    #[test]
+    fn refresh_mview_vacuum_and_execute_procedure_sql() {
+        assert_eq!(
+            build_refresh_materialized_view_sql(RefreshMaterializedViewSqlOptions {
+                database_type: DatabaseType::Postgres,
+                schema: Some("public".into()),
+                name: "mv_daily".into(),
+                concurrently: true,
+            })
+            .unwrap(),
+            r#"REFRESH MATERIALIZED VIEW CONCURRENTLY "public"."mv_daily";"#
+        );
+        assert!(build_refresh_materialized_view_sql(RefreshMaterializedViewSqlOptions {
+            database_type: DatabaseType::Sqlite,
+            schema: None,
+            name: "mv_daily".into(),
+            concurrently: false,
+        })
+        .is_err());
+
+        assert_eq!(
+            build_vacuum_table_sql(VacuumTableSqlOptions {
+                database_type: DatabaseType::Postgres,
+                schema: Some("public".into()),
+                table_name: Some("orders".into()),
+                full: true,
+                analyze: true,
+            })
+            .unwrap(),
+            r#"VACUUM (FULL, ANALYZE) "public"."orders";"#
+        );
+        assert_eq!(
+            build_vacuum_table_sql(VacuumTableSqlOptions {
+                database_type: DatabaseType::Mysql,
+                schema: Some("shop".into()),
+                table_name: Some("orders".into()),
+                full: false,
+                analyze: false,
+            })
+            .unwrap(),
+            "OPTIMIZE TABLE `shop`.`orders`;"
+        );
+        assert_eq!(
+            build_vacuum_table_sql(VacuumTableSqlOptions {
+                database_type: DatabaseType::Sqlite,
+                schema: None,
+                table_name: Some("orders".into()),
+                full: false,
+                analyze: false,
+            })
+            .unwrap(),
+            "VACUUM;"
+        );
+
+        assert_eq!(
+            build_execute_procedure_sql(ExecuteProcedureSqlOptions {
+                database_type: DatabaseType::Postgres,
+                schema: Some("public".into()),
+                name: "recalc_totals".into(),
+                kind: Some("procedure".into()),
+                params: vec![
+                    ProcedureParamValue { name: Some("org_id".into()), value: serde_json::json!(42), sql_type: None },
+                    ProcedureParamValue { name: Some("tag".into()), value: serde_json::json!("vip's"), sql_type: None },
+                ],
+            })
+            .unwrap(),
+            r#"CALL "public"."recalc_totals"(42, 'vip''s');"#
+        );
+        assert_eq!(
+            build_execute_procedure_sql(ExecuteProcedureSqlOptions {
+                database_type: DatabaseType::Postgres,
+                schema: Some("public".into()),
+                name: "calc_tax".into(),
+                kind: Some("function".into()),
+                params: vec![ProcedureParamValue { name: None, value: serde_json::json!(100), sql_type: None }],
+            })
+            .unwrap(),
+            r#"SELECT * FROM "public"."calc_tax"(100);"#
+        );
+        assert_eq!(
+            build_execute_procedure_sql(ExecuteProcedureSqlOptions {
+                database_type: DatabaseType::Sqlserver,
+                schema: Some("dbo".into()),
+                name: "sp_archive".into(),
+                kind: Some("procedure".into()),
+                params: vec![ProcedureParamValue { name: Some("days".into()), value: serde_json::json!(30), sql_type: None }],
+            })
+            .unwrap(),
+            "EXEC [dbo].[sp_archive] @days = 30;"
+        );
     }
 }

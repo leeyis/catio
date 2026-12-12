@@ -9,9 +9,11 @@ import type { TableStructure } from '../../services/types'
 // Backend structure fetch is mocked so the live path renders a known structure
 // (including column comments) without Tauri.
 const tableStructure = vi.fn()
+const tableDdl = vi.fn()
 const dropTableChildObject = vi.fn()
 vi.mock('../../services/db', () => ({
   tableStructure: (...a: unknown[]) => tableStructure(...a),
+  tableDdl: (...a: unknown[]) => tableDdl(...a),
   runQuery: vi.fn(),
   dropTableChildObject: (...a: unknown[]) => dropTableChildObject(...a),
   dbErrMsg: (e: unknown) => (e instanceof Error ? e.message : String(e)),
@@ -219,5 +221,79 @@ describe('StructureView DDL 复制', () => {
     // Copy feedback: tooltip switches to the translated 'Copied' (not a raw i18n key).
     expect(await screen.findByTitle('Copied')).toBeInTheDocument()
     expect(screen.queryByTitle('common.copied')).toBeNull()
+  })
+})
+
+describe('StructureView WU-09 约束/分区 6 页签搜索+计数+刷新+删除 与 原生 DDL 来源条', () => {
+  beforeAll(async () => { await i18n.changeLanguage('en') })
+
+  const richStruct: TableStructure = {
+    ...struct,
+    indexes: [{ name: 'idx_orders_status', cols: 'status', unique: false, method: 'btree' }],
+    fks: [{ name: 'fk_orders_user', col: 'user_id', ref: 'public.users.id', onDelete: 'CASCADE', onUpdate: 'NO ACTION' }],
+    constraints: [
+      { name: 'chk_total_pos', kind: 'CHECK', expression: 'total >= 0', enforced: true },
+      { name: 'uq_order_code', kind: 'UNIQUE', expression: '(code)', enforced: true },
+    ],
+    triggers: [{ name: 'trg_orders_audit', timing: 'AFTER', event: 'INSERT' }],
+    partitions: [
+      { name: 'orders_2026_q1', strategy: 'RANGE', expression: "FOR VALUES FROM ('2026-01-01') TO ('2026-04-01')", rowsEstimate: 1200, sizeBytes: 65536 },
+      { name: 'orders_2026_q2', strategy: 'RANGE', expression: "FOR VALUES FROM ('2026-04-01') TO ('2026-07-01')", rowsEstimate: 800, sizeBytes: 32768 },
+    ],
+  }
+
+  it('preserves search, x/y match count, refresh and row-level delete on Constraints and Partitions tabs (§0.2B #6)', async () => {
+    tableStructure.mockResolvedValue(richStruct)
+    dropTableChildObject.mockResolvedValue(0)
+    wrap(<StructureView table="orders" connId="c1" schema="public" engine="postgres" />)
+    await screen.findByText('主键编号')
+
+    // Constraints tab: search + x/y + refresh + drop constraint
+    fireEvent.click(screen.getByText(/^Constraints/))
+    expect(await screen.findByText('chk_total_pos')).toBeInTheDocument()
+    expect(screen.getByText('2 / 2')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Refresh structure' })).toBeInTheDocument()
+    const search = screen.getByLabelText('Filter metadata…')
+    fireEvent.change(search, { target: { value: 'chk_total' } })
+    expect(screen.getByText('1 / 2')).toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('Drop constraint'))
+    fireEvent.change(screen.getByTestId('child-drop-input'), { target: { value: 'chk_total_pos' } })
+    fireEvent.click(screen.getByTestId('child-drop-confirm'))
+    await waitFor(() => expect(dropTableChildObject).toHaveBeenCalledWith('c1', 'CONSTRAINT', 'public', 'orders', 'chk_total_pos'))
+
+    // Partitions tab: search + x/y + refresh + drop partition
+    fireEvent.click(screen.getByText(/^Partitions/))
+    expect(await screen.findByText('orders_2026_q1')).toBeInTheDocument()
+    expect(screen.getByText('2 / 2')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Filter metadata…'), { target: { value: 'q2' } })
+    expect(screen.getByText('1 / 2')).toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('Drop partition'))
+    fireEvent.change(screen.getByTestId('child-drop-input'), { target: { value: 'orders_2026_q2' } })
+    fireEvent.click(screen.getByTestId('child-drop-confirm'))
+    await waitFor(() => expect(dropTableChildObject).toHaveBeenCalledWith('c1', 'PARTITION', 'public', 'orders', 'orders_2026_q2'))
+  })
+
+  it('shows native DDL source bar and re-fetches when toggling includeStorage', async () => {
+    tableStructure.mockResolvedValue(richStruct)
+    tableDdl.mockImplementation((_cid: string, _s: string, _t: string, includeStorage: boolean) =>
+      Promise.resolve({
+        source: 'native',
+        engineDetail: 'pg_catalog',
+        warnings: [],
+        ddl: includeStorage
+          ? 'CREATE TABLE "public"."orders" (id bigint)\nWITH (fillfactor=80)\nTABLESPACE pg_default;'
+          : 'CREATE TABLE "public"."orders" (id bigint);',
+      }),
+    )
+    wrap(<StructureView section="ddl" table="orders" connId="c1" schema="public" engine="postgres" />)
+    await waitFor(() => expect(tableDdl).toHaveBeenCalledWith('c1', 'public', 'orders', true))
+    const bar = await screen.findByTestId('ddl-source-bar')
+    expect(bar).toHaveAttribute('data-source', 'native')
+    expect(bar).toHaveTextContent('Native DDL')
+    expect(screen.getByTestId('ddl-code-view')).toHaveTextContent('TABLESPACE')
+
+    fireEvent.click(screen.getByTestId('ddl-include-storage'))
+    await waitFor(() => expect(tableDdl).toHaveBeenCalledWith('c1', 'public', 'orders', false))
+    await waitFor(() => expect(screen.getByTestId('ddl-code-view')).not.toHaveTextContent('TABLESPACE'))
   })
 })

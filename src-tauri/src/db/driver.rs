@@ -252,13 +252,157 @@ pub struct ColumnDef {
     pub comment: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Structured column item inside an index (used by WU-09 metadata and WU-12 unique-key checks).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexColumnDef {
+    pub name: String,
+    #[serde(default)]
+    pub order: Option<String>, // "ASC" | "DESC"
+    #[serde(default)]
+    pub nullable: Option<bool>,
+    #[serde(default)]
+    pub expression: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexDef {
     pub name: String,
     pub columns: String,
     pub unique: bool,
     pub method: String,
+    #[serde(default)]
+    pub column_defs: Vec<IndexColumnDef>,
+    /// Optional partial-index filter predicate (`WHERE ...`). Present => partial index (unsafe as full unique row key).
+    #[serde(default)]
+    pub predicate: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConstraintDef {
+    pub name: String,
+    /// "CHECK" | "UNIQUE" | "PRIMARY KEY" | "EXCLUDE" | "DEFAULT" | ...
+    pub kind: String,
+    pub expression: String,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub enforced: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionDef {
+    pub name: String,
+    #[serde(default)]
+    pub strategy: Option<String>,
+    pub expression: String,
+    #[serde(default)]
+    pub rows_estimate: Option<i64>,
+    #[serde(default)]
+    pub size_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TableOptions {
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub charset: Option<String>,
+    #[serde(default)]
+    pub collation: Option<String>,
+    #[serde(default)]
+    pub tablespace: Option<String>,
+    #[serde(default)]
+    pub auto_increment: Option<String>,
+    #[serde(default)]
+    pub partition_by: Option<String>,
+    #[serde(default)]
+    pub storage_parameters: Vec<String>,
+}
+
+/// Native vs reconstructed table DDL introspection result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeDdlResult {
+    /// "native" | "reconstructed"
+    pub source: String,
+    pub ddl: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub engine_detail: Option<String>,
+}
+
+/// One extended schema object (materialized view, sequence, custom type, extension, rule, event, synonym).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtendedObjectItem {
+    pub name: String,
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+/// Extended schema objects beyond base tables/views/functions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtendedObjects {
+    #[serde(default)]
+    pub materialized_views: Vec<ExtendedObjectItem>,
+    #[serde(default)]
+    pub sequences: Vec<ExtendedObjectItem>,
+    #[serde(default)]
+    pub custom_types: Vec<ExtendedObjectItem>,
+    #[serde(default)]
+    pub extensions: Vec<ExtendedObjectItem>,
+    #[serde(default)]
+    pub rules: Vec<ExtendedObjectItem>,
+    #[serde(default)]
+    pub events: Vec<ExtendedObjectItem>,
+    #[serde(default)]
+    pub synonyms: Vec<ExtendedObjectItem>,
+}
+
+/// Directional dependency entry between database objects.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectDependency {
+    /// "depends_on" | "referenced_by"
+    pub direction: String,
+    pub schema: String,
+    pub name: String,
+    pub object_type: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Table storage & row statistics summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TableStats {
+    pub schema: String,
+    pub table: String,
+    #[serde(default)]
+    pub row_count_estimate: Option<i64>,
+    #[serde(default)]
+    pub table_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub index_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub total_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub extra: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -282,7 +426,7 @@ pub struct TriggerDef {
     pub event: Option<String>,  // INSERT | UPDATE | DELETE（可为组合串）
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TableStructure {
     pub comment: String,
@@ -291,6 +435,12 @@ pub struct TableStructure {
     pub fks: Vec<ForeignKeyDef>,
     /// 该表的触发器列表。不支持触发器的引擎留空。
     pub triggers: Vec<TriggerDef>,
+    #[serde(default)]
+    pub constraints: Vec<ConstraintDef>,
+    #[serde(default)]
+    pub partitions: Vec<PartitionDef>,
+    #[serde(default)]
+    pub options: Option<TableOptions>,
 }
 
 /// ER 关系（表布局坐标由前端算，后端只给关系）。
@@ -672,6 +822,36 @@ pub trait Driver: Send + Sync {
     async fn keyspace_info(&self, _schema: &str) -> Result<KeyspaceInfo, DbError> {
         Err(DbError::Unsupported("engine has no keyspace info".into()))
     }
+
+    /// Native (or clearly-labelled reconstructed fallback) DDL for a table, respecting `include_storage`.
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<NativeDdlResult, DbError> {
+        match self.table_structure(schema, table).await {
+            Ok(st) => Ok(crate::db::native_ddl::reconstruct_table_ddl(
+                self.db_type(),
+                if schema.is_empty() { None } else { Some(schema) },
+                table,
+                &st,
+                include_storage,
+            )),
+            Err(DbError::Unsupported(reason)) => Ok(NativeDdlResult {
+                source: "reconstructed".into(),
+                ddl: format!("-- DDL unavailable: {reason}"),
+                warnings: vec![reason],
+                engine_detail: None,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// List extended schema objects (materialized views, sequences, custom types, extensions, rules, events, synonyms).
+    async fn list_extended_objects(&self, _schema: &str) -> Result<ExtendedObjects, DbError> {
+        Ok(ExtendedObjects::default())
+    }
 }
 
 #[cfg(test)]
@@ -734,6 +914,7 @@ mod tests {
                 indexes: vec![],
                 fks: vec![],
                 triggers: vec![],
+                ..Default::default()
             })
         }
         async fn er_relations(&self, _schema: &str) -> Result<Vec<ErRelation>, DbError> { unimplemented!() }

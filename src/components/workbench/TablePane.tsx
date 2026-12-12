@@ -118,7 +118,9 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
   const hasDdl = caps.nativeDdl ?? !['mongodb', 'elasticsearch', 'redis'].includes((conn.engine ?? '').toLowerCase())
   const sqlDml = hasDdl
   const hasFks = hasDdl && (caps.er || caps.constraints !== false)
+  const hasConstraints = hasDdl && (caps.constraints ?? true)
   const hasTriggers = hasDdl && (caps.triggers ?? true)
+  const hasPartitions = hasDdl && (caps.partitions ?? true)
   // Redis 无表结构:第二个 segment 改为展示 key 元信息(keyspace 概览)而非列/DDL。
   const isRedis = (conn.engine ?? '').toLowerCase() === 'redis'
 
@@ -128,7 +130,9 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
       { value: 'columns' as const, label: t('dbviews.tabColumns'), icon: 'columns' },
       { value: 'indexes' as const, label: t('dbviews.tabIndexes'), icon: 'gauge' },
       ...(hasFks ? [{ value: 'fks' as const, label: t('dbviews.tabFks'), icon: 'link' }] : []),
+      ...(hasConstraints ? [{ value: 'constraints' as const, label: t('dbviews.tabConstraints'), icon: 'shield' }] : []),
       ...(hasTriggers ? [{ value: 'triggers' as const, label: t('dbviews.tabTriggers'), icon: 'zap' }] : []),
+      ...(hasPartitions ? [{ value: 'partitions' as const, label: t('dbviews.tabPartitions'), icon: 'layout-grid' }] : []),
       ...(hasDdl ? [{ value: 'ddl' as const, label: 'DDL', icon: 'code' }] : []),
     ]),
   ]

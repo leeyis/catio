@@ -403,10 +403,114 @@ function createRpcHandler() {
             { name: 'channel', typeName: 'text', nullable: false, default: "'web'", key: '', comment: 'Channel' },
             { name: 'created_at', typeName: 'timestamptz', nullable: false, default: 'now()', key: '', comment: 'Created at' },
           ],
-          indexes: [{ name: 'orders_pkey', columns: 'id', unique: true, method: 'btree' }],
+          indexes: [
+            {
+              name: 'orders_pkey',
+              columns: 'id',
+              unique: true,
+              method: 'btree',
+              columnDefs: [{ name: 'id', order: 'ASC', nullable: false, expression: null }],
+              predicate: null,
+            },
+            {
+              name: 'idx_orders_active_customer',
+              columns: 'customer_id, created_at',
+              unique: false,
+              method: 'btree',
+              columnDefs: [
+                { name: 'customer_id', order: 'ASC', nullable: false, expression: null },
+                { name: 'created_at', order: 'DESC', nullable: false, expression: null },
+              ],
+              predicate: "status <> 'refunded'",
+            },
+          ],
           fks: [{ column: 'customer_id', references: 'public.customers.id', onDelete: 'RESTRICT', onUpdate: 'NO ACTION', constraintName: 'fk_orders_customer' }],
           triggers: [{ name: 'trg_orders_audit', timing: 'AFTER', event: 'INSERT' }],
+          constraints: [
+            { name: 'chk_orders_amount', kind: 'CHECK', expression: 'amount >= 0', columns: ['amount'], enforced: true },
+            { name: 'uq_orders_customer_ts', kind: 'UNIQUE', expression: '(customer_id, created_at)', columns: ['customer_id', 'created_at'], enforced: true },
+          ],
+          partitions: [
+            { name: 'orders_2026_q1', strategy: 'RANGE', expression: "FOR VALUES FROM ('2026-01-01') TO ('2026-04-01')", rowsEstimate: 64200, sizeBytes: 12582912 },
+            { name: 'orders_2026_q2', strategy: 'RANGE', expression: "FOR VALUES FROM ('2026-04-01') TO ('2026-07-01')", rowsEstimate: 64220, sizeBytes: 12582912 },
+          ],
+          options: {
+            engine: 'heap',
+            tablespace: 'pg_default',
+            partitionBy: 'RANGE (created_at)',
+            storageParameters: ['fillfactor=80'],
+          },
         }
+      case 'db_table_ddl': {
+        const inc = args.includeStorage !== false
+        const storagePart = inc ? '\nWITH (fillfactor=80)\nTABLESPACE "pg_default"' : ''
+        return {
+          source: 'native',
+          engineDetail: 'pg_catalog',
+          warnings: [],
+          ddl:
+            `CREATE TABLE "public"."${args.table || 'orders'}" (\n` +
+            `  "id" bigint NOT NULL,\n` +
+            `  "customer_id" bigint NOT NULL,\n` +
+            `  "status" text NOT NULL DEFAULT 'paid',\n` +
+            `  "amount" numeric(12,2) NOT NULL DEFAULT 0,\n` +
+            `  "created_at" timestamptz NOT NULL DEFAULT now(),\n` +
+            `  CONSTRAINT "orders_pkey" PRIMARY KEY ("id"),\n` +
+            `  CONSTRAINT "chk_orders_amount" CHECK (amount >= 0)\n` +
+            `) PARTITION BY RANGE (created_at)${storagePart};\n` +
+            `CREATE INDEX "idx_orders_active_customer" ON "public"."orders" ("customer_id", "created_at" DESC) WHERE (status <> 'refunded');\n` +
+            `COMMENT ON TABLE "public"."orders" IS 'Primary order ledger';`,
+        }
+      }
+      case 'db_list_extended_objects':
+        return {
+          materializedViews: [{ name: 'mv_daily_sales', schema: args.schema || 'public', detail: 'populated' }],
+          sequences: [{ name: 'orders_id_seq', schema: args.schema || 'public', detail: 'bigint' }],
+          customTypes: [{ name: 'order_status_enum', schema: args.schema || 'public', detail: 'ENUM' }],
+          extensions: [{ name: 'pgcrypto', schema: args.schema || 'public', detail: '1.3' }],
+          rules: [{ name: 'orders_audit_rule', schema: args.schema || 'public', detail: 'orders' }],
+          events: [],
+          synonyms: [],
+        }
+      case 'db_object_dependencies':
+        return [
+          { direction: 'depends_on', schema: 'public', name: 'customers', objectType: 'TABLE', detail: 'fk_orders_customer (customer_id -> id)' },
+          { direction: 'referenced_by', schema: 'public', name: 'v_daily_revenue', objectType: 'VIEW', detail: null },
+          { direction: 'referenced_by', schema: 'public', name: 'mv_daily_sales', objectType: 'MATERIALIZED VIEW', detail: null },
+        ]
+      case 'db_table_stats':
+        return {
+          schema: args.schema || 'public',
+          table: args.table || 'orders',
+          rowCountEstimate: 128420,
+          tableSizeBytes: 18874368,
+          indexSizeBytes: 6291456,
+          totalSizeBytes: 25165824,
+          engine: 'heap',
+          comment: 'Primary order ledger',
+          extra: [['dead_tuples', '142']],
+        }
+      case 'db_object_source':
+        return args.kind === 'function' || args.kind === 'procedure'
+          ? 'CREATE OR REPLACE FUNCTION public.calc_total(order_id bigint)\nRETURNS numeric\nLANGUAGE sql AS $$\n  SELECT COALESCE(SUM(amount), 0) FROM public.orders WHERE id = order_id;\n$$;'
+          : 'CREATE OR REPLACE VIEW public.v_daily_revenue AS\nSELECT date_trunc(\'day\', created_at) AS day, SUM(amount) AS revenue\nFROM public.orders\nGROUP BY 1;'
+      case 'db_execute_procedure':
+        return {
+          columns: [{ name: 'calc_total', type: 'numeric' }],
+          rows: [[1248.5]],
+          truncated: false,
+        }
+      case 'db_create_database':
+      case 'db_drop_database':
+      case 'db_alter_database':
+      case 'db_attach_database':
+      case 'db_create_schema':
+      case 'db_drop_schema':
+      case 'db_empty_table':
+      case 'db_duplicate_table_with_data':
+      case 'db_refresh_materialized_view':
+      case 'db_vacuum_table':
+        return 0
       case 'db_table_preview':
       case 'db_table_query':
       case 'db_query':
@@ -2495,6 +2599,199 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       agg.wcagFailures += settingsInv.metrics.wcagFailures
       await settingsBtn.click()
       await page.waitForSelector('[data-testid="setting-auto-restore-workspace"]', { state: 'hidden', timeout: 5000 })
+    }
+
+    // Step 3e (wave2-meta · WU-09): Verify single-row 8 tabs at 1280x800 & 1440x900 (no wrap/clip,
+    // no nested Structure tab), Constraints & Partitions with §0.2B #6 search + x/y + refresh,
+    // native DDL source bar + includeStorage toggle, extended object tree nodes, Dependencies/Stats
+    // modal, and ProcedureRunModal across Dawn/Amber/Grove.
+    const runWave2Meta = suite === 'wave2-meta' || suite === 'wave2' || suite === 'all'
+    if (runWave2Meta) {
+      // Ensure `public` schema is expanded and `orders` table tab is open
+      const ordersLeaf = page.locator('[data-testid="schema-tbl:public.orders"]')
+      if (!(await ordersLeaf.isVisible().catch(() => false))) {
+        await page.locator('[data-testid="schema-node:public"]').click()
+        await ordersLeaf.waitFor({ state: 'visible', timeout: 5000 })
+      }
+      await ordersLeaf.click()
+      await page.waitForSelector('.db-object-tabs [role="tab"]', { state: 'visible', timeout: 5000 })
+
+      // ① Single-row 8 tabs: exact count = 8, single line (no wrap), no horizontal clipping, zero nested local tabs
+      const tabLayout = await page.evaluate(() => {
+        const bar = document.querySelector('.db-object-tabs')
+        if (!bar) return { error: 'missing .db-object-tabs' }
+        const tabs = [...bar.querySelectorAll('[role="tab"]')]
+        const rects = tabs.map(t => t.getBoundingClientRect())
+        const baseTop = rects[0]?.top ?? 0
+        const wrapped = rects.some(r => Math.abs(r.top - baseTop) > 2)
+        const clipped = bar.scrollWidth > bar.clientWidth + 2
+        const nestedLocalTabs = document.querySelectorAll('.db-structure-local-tabs').length
+        return {
+          count: tabs.length,
+          labels: tabs.map(t => (t.textContent || '').trim()),
+          wrapped,
+          clipped,
+          scrollWidth: bar.scrollWidth,
+          clientWidth: bar.clientWidth,
+          nestedLocalTabs,
+        }
+      })
+      if (tabLayout.error) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:8tabs] ${tabLayout.error}`)
+      } else {
+        if (tabLayout.count !== 8) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:8tabs] expected 8 single-row tabs, got ${tabLayout.count}: ${tabLayout.labels.join(', ')}`)
+        }
+        if (tabLayout.wrapped) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:8tabs] tabs wrapped onto multiple rows`)
+        }
+        if (tabLayout.clipped) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:8tabs] tabs horizontally clipped (scrollWidth=${tabLayout.scrollWidth} > clientWidth=${tabLayout.clientWidth})`)
+        }
+        if (tabLayout.nestedLocalTabs > 0) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:8tabs] forbidden nested .db-structure-local-tabs found (${tabLayout.nestedLocalTabs})`)
+        }
+      }
+
+      // ② Constraints tab (§0.2B #6: search + x/y + refresh)
+      await page.locator('[data-testid="object-view-constraints"]').click()
+      await page.locator('.db-structure-content td', { hasText: 'chk_orders_amount' }).first().waitFor({ state: 'visible', timeout: 5000 })
+      const conMetaCount = (await page.locator('.db-metadata-count').textContent())?.trim()
+      if (conMetaCount !== '2 / 2') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:constraints] expected count "2 / 2", got "${conMetaCount}"`)
+      }
+      await page.locator('.db-metadata-search input').fill('chk_orders')
+      const conFiltered = (await page.locator('.db-metadata-count').textContent())?.trim()
+      if (conFiltered !== '1 / 2') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:constraints] expected filtered count "1 / 2", got "${conFiltered}"`)
+      }
+      await page.locator('.db-metadata-search input').fill('')
+
+      // ③ Partitions tab (§0.2B #6: search + x/y + refresh)
+      await page.locator('[data-testid="object-view-partitions"]').click()
+      await page.locator('.db-structure-content td', { hasText: 'orders_2026_q1' }).first().waitFor({ state: 'visible', timeout: 5000 })
+      const partMetaCount = (await page.locator('.db-metadata-count').textContent())?.trim()
+      if (partMetaCount !== '2 / 2') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:partitions] expected count "2 / 2", got "${partMetaCount}"`)
+      }
+
+      // ④ DDL tab: native DDL source bar + includeStorage checkbox toggle
+      await page.locator('[data-testid="object-view-ddl"]').click()
+      await page.waitForSelector('[data-testid="ddl-source-bar"][data-source="native"]', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('[data-testid="ddl-code-view"]', { state: 'visible', timeout: 5000 })
+      const ddlSource = await page.locator('[data-testid="ddl-source-bar"]').getAttribute('data-source')
+      if (ddlSource !== 'native') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:ddl] expected data-source="native", got "${ddlSource}"`)
+      }
+      const ddlWithStorage = (await page.locator('[data-testid="ddl-code-view"]').textContent()) || ''
+      if (!ddlWithStorage.includes('TABLESPACE')) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-meta:ddl] expected TABLESPACE when includeStorage=true`)
+      }
+      // Toggle storage off and verify TABLESPACE disappears
+      await page.locator('.db-check-toggle').first().click()
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-testid="ddl-code-view"]')
+        return el && !el.textContent?.includes('TABLESPACE')
+      }, { timeout: 5000 })
+      // Toggle storage back on for screenshot & invariant check
+      await page.locator('.db-check-toggle').first().click()
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-testid="ddl-code-view"]')
+        return el && el.textContent?.includes('TABLESPACE')
+      }, { timeout: 5000 })
+
+      // ⑤ Extended objects in Explorer tree
+      await page.locator('[data-testid="ext-folder:matviews:public"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="ext-folder:sequences:public"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="ext-folder:matviews:public"]').click()
+      await page.locator('.db-explorer', { hasText: 'mv_daily_sales' }).first().waitFor({ state: 'visible', timeout: 5000 })
+
+      const ddlInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...ddlInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-meta:ddl] ${f}`))
+      agg.selectArrowsMissing += ddlInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += ddlInv.metrics.fallbackIcons
+      agg.leftStripes += ddlInv.metrics.leftStripes
+      agg.wcagFailures += ddlInv.metrics.wcagFailures
+
+      if (screenshotsDir) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        if (viewport.width === 1440) {
+          await page.screenshot({ path: path.join(screenshotsDir, `wu09-${mode}-${theme}-ddl-8tabs.png`), animations: 'disabled' })
+        } else if (theme === 'dawn') {
+          await page.screenshot({ path: path.join(screenshotsDir, `wu09-${mode}-${theme}-1280-8tabs.png`), animations: 'disabled' })
+        }
+      }
+
+      // ⑥ Table context menu -> Dependencies & Table Statistics modal (§0.2B #3 preserved + WU-09 items)
+      await ordersLeaf.click({ button: 'right' })
+      await page.waitForSelector('[data-testid="leaf-deps:TABLE:orders"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="leaf-admin-item:empty:TABLE:orders"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="leaf-admin-item:truncate:TABLE:orders"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="leaf-deps:TABLE:orders"]').click()
+      await page.waitForSelector('[data-testid="object-dependencies-modal"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="object-dependencies-modal"]', { hasText: 'public.customers' }).waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="insights-tab-stats"]').click()
+      await page.locator('[data-testid="object-dependencies-modal"]', { hasText: '128,420' }).waitFor({ state: 'visible', timeout: 5000 })
+
+      const insightsInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...insightsInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-meta:insights] ${f}`))
+      agg.selectArrowsMissing += insightsInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += insightsInv.metrics.fallbackIcons
+      agg.leftStripes += insightsInv.metrics.leftStripes
+      agg.wcagFailures += insightsInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu09-${mode}-${theme}-insights.png`), animations: 'disabled' })
+      }
+      await page.locator('[data-testid="object-dependencies-modal"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="object-dependencies-modal"]', { state: 'hidden', timeout: 5000 })
+
+      // ⑦ Function ObjectPane -> ProcedureRunModal (parameterized execution + dark <select> arrow check)
+      const fnFolderBtn = page.locator('.db-explorer button.treeleaf:has(svg[data-icon="function-square"])').first()
+      await fnFolderBtn.click()
+      await page.locator('.db-explorer button', { hasText: 'calc_total()' }).first().click()
+      await page.waitForSelector('[data-testid="obj-execute-btn"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="obj-execute-btn"]').click()
+      await page.waitForSelector('[data-testid="procedure-run-modal"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="proc-add-param"]').click()
+      await page.locator('[data-testid="proc-param-type-0"]').selectOption('number')
+      await page.locator('[data-testid="proc-param-val-0"]').fill('1001')
+
+      const procInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...procInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-meta:proc] ${f}`))
+      agg.selectArrowsMissing += procInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += procInv.metrics.fallbackIcons
+      agg.leftStripes += procInv.metrics.leftStripes
+      agg.wcagFailures += procInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'amber') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu09-${mode}-${theme}-proc-run.png`), animations: 'disabled' })
+      }
+      await page.locator('[data-testid="procedure-run-modal"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="procedure-run-modal"]', { state: 'hidden', timeout: 5000 })
     }
 
     // Assertion #9 base hook: TitleBar never contains a search input

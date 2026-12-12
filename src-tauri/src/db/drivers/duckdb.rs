@@ -498,8 +498,169 @@ impl Driver for DuckDbDriver {
             })
             .collect();
 
+        let mut indexes = indexes;
+        for ix in &mut indexes {
+            ix.column_defs = crate::db::native_ddl::build_index_column_defs(&ix.columns, &columns);
+        }
+
+        let constraints = query_duckdb_constraints(&conn, &catalog, schema_name, table).unwrap_or_default();
+
         // DuckDB 暂无表级触发器概念(本驱动不内省触发器)。
-        Ok(TableStructure { comment: table_comment, columns, indexes, fks, triggers: Vec::new() })
+        Ok(TableStructure {
+            comment: table_comment,
+            columns,
+            indexes,
+            fks,
+            triggers: Vec::new(),
+            constraints,
+            partitions: Vec::new(),
+            options: None,
+        })
+    }
+
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<crate::db::driver::NativeDdlResult, DbError> {
+        let conn = self.conn.lock().await;
+        let catalog = resolve_catalog(&conn, "main")?;
+        let eff_schema = if schema.is_empty() { "main" } else { schema };
+        let table_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM duckdb_tables() \
+                 WHERE database_name = ? AND schema_name = ? AND table_name = ?",
+                [catalog.as_str(), eff_schema, table],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+
+        let Some(raw_sql) = table_sql.filter(|s| !s.trim().is_empty()) else {
+            drop(conn);
+            let st = self.table_structure(schema, table).await?;
+            return Ok(crate::db::native_ddl::reconstruct_table_ddl(
+                DatabaseType::Duckdb,
+                Some(eff_schema),
+                table,
+                &st,
+                include_storage,
+            ));
+        };
+
+        let mut parts: Vec<String> = Vec::new();
+        let trimmed = raw_sql.trim();
+        parts.push(if trimmed.ends_with(';') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed};")
+        });
+
+        // Indexes
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT sql FROM duckdb_indexes() WHERE schema_name = ? AND table_name = ? ORDER BY index_name",
+        ) {
+            if let Ok(rows) = stmt.query_map([eff_schema, table], |r| r.get::<_, Option<String>>(0)) {
+                for sql in rows.flatten().flatten() {
+                    let s = sql.trim();
+                    if !s.is_empty() {
+                        parts.push(if s.ends_with(';') { s.to_string() } else { format!("{s};") });
+                    }
+                }
+            }
+        }
+
+        // Table & column comments
+        let qtable = crate::db::dialect::qualified_table(DatabaseType::Duckdb, true, Some(eff_schema), table);
+        if let Ok(tcomment) = query_table_comment(&conn, &catalog, eff_schema, table) {
+            if !tcomment.trim().is_empty() {
+                parts.push(format!(
+                    "COMMENT ON TABLE {qtable} IS {};",
+                    crate::db::dialect::quote_literal(tcomment.trim())
+                ));
+            }
+        }
+        if let Ok(ccomments) = query_column_comments(&conn, &catalog, eff_schema, table) {
+            let mut sorted: Vec<_> = ccomments.into_iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            for (cname, ctext) in sorted {
+                if !ctext.trim().is_empty() {
+                    parts.push(format!(
+                        "COMMENT ON COLUMN {qtable}.{} IS {};",
+                        crate::db::dialect::quote_ident(DatabaseType::Duckdb, &cname),
+                        crate::db::dialect::quote_literal(ctext.trim())
+                    ));
+                }
+            }
+        }
+
+        Ok(crate::db::driver::NativeDdlResult {
+            source: "native".into(),
+            ddl: parts.join("\n"),
+            warnings: Vec::new(),
+            engine_detail: Some("duckdb_tables()".into()),
+        })
+    }
+
+    async fn list_extended_objects(
+        &self,
+        schema: &str,
+    ) -> Result<crate::db::driver::ExtendedObjects, DbError> {
+        let conn = self.conn.lock().await;
+        let eff_schema = if schema.is_empty() { "main" } else { schema };
+        let mut ext = crate::db::driver::ExtendedObjects::default();
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT sequence_name, start_value, increment_by, comment \
+             FROM duckdb_sequences() WHERE schema_name = ? ORDER BY sequence_name",
+        ) {
+            if let Ok(rows) = stmt.query_map([eff_schema], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1).ok().flatten(),
+                    r.get::<_, Option<i64>>(2).ok().flatten(),
+                    r.get::<_, Option<String>>(3).ok().flatten(),
+                ))
+            }) {
+                for (name, start, inc, comment) in rows.flatten() {
+                    let detail = match (start, inc) {
+                        (Some(s), Some(i)) => Some(format!("START {s} INCREMENT {i}")),
+                        _ => None,
+                    };
+                    ext.sequences.push(crate::db::driver::ExtendedObjectItem {
+                        name,
+                        schema: Some(eff_schema.to_string()),
+                        detail,
+                        comment,
+                    });
+                }
+            }
+        }
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT type_name, logical_type, comment \
+             FROM duckdb_types() WHERE schema_name = ? AND NOT internal ORDER BY type_name",
+        ) {
+            if let Ok(rows) = stmt.query_map([eff_schema], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1).ok().flatten(),
+                    r.get::<_, Option<String>>(2).ok().flatten(),
+                ))
+            }) {
+                for (name, logical_type, comment) in rows.flatten() {
+                    ext.custom_types.push(crate::db::driver::ExtendedObjectItem {
+                        name,
+                        schema: Some(eff_schema.to_string()),
+                        detail: logical_type,
+                        comment,
+                    });
+                }
+            }
+        }
+
+        Ok(ext)
     }
 
     async fn er_relations(&self, schema: &str) -> Result<Vec<ErRelation>, DbError> {
@@ -625,6 +786,7 @@ fn query_indexes(
             columns,
             unique,
             method: "art".into(), // DuckDB uses Adaptive Radix Tree (ART) indexes
+            ..Default::default()
         });
     }
 
@@ -680,6 +842,46 @@ fn query_table_comment(
         |row| row.get::<_, Option<String>>(0),
     ).map_err(|e| DbError::QueryFailed(e.to_string()))?;
     Ok(comment.unwrap_or_default())
+}
+
+fn query_duckdb_constraints(
+    conn: &Connection,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<crate::db::driver::ConstraintDef>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT constraint_index, constraint_type, constraint_text \
+             FROM duckdb_constraints() \
+             WHERE database_name = ? AND schema_name = ? AND table_name = ? \
+             ORDER BY constraint_index",
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+    let rows = stmt
+        .query_map([catalog, schema, table], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (idx, kind, text) = row;
+        if kind.eq_ignore_ascii_case("NOT NULL") || kind.eq_ignore_ascii_case("FOREIGN KEY") {
+            continue;
+        }
+        out.push(crate::db::driver::ConstraintDef {
+            name: format!("{}_{}", kind.to_ascii_lowercase().replace(' ', "_"), idx),
+            kind,
+            expression: text,
+            columns: Vec::new(),
+            enforced: Some(true),
+        });
+    }
+    Ok(out)
 }
 
 /// Extract column names from a DuckDB CREATE INDEX SQL string.

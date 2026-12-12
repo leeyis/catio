@@ -699,7 +699,7 @@ impl Driver for SqlServerDriver {
                WHERE ic2.object_id = i.object_id AND ic2.index_id = i.index_id AND ic2.is_included_column = 0 \
                ORDER BY ic2.key_ordinal \
                FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, '') AS idx_cols, \
-             i.is_unique, i.is_primary_key, i.type_desc \
+             i.is_unique, i.is_primary_key, i.type_desc, i.filter_definition \
              FROM sys.indexes i \
              WHERE i.object_id = OBJECT_ID('{s}.{t}') AND i.name IS NOT NULL \
              ORDER BY i.name"
@@ -716,11 +716,20 @@ impl Driver for SqlServerDriver {
             .iter()
             .map(|r| {
                 let cols_str = r.try_get::<&str, _>(1).ok().flatten().unwrap_or("");
+                let column_defs = crate::db::native_ddl::build_index_column_defs(cols_str, &columns);
+                let predicate = r
+                    .try_get::<&str, _>(5)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty());
                 IndexDef {
                     name: r.try_get::<&str, _>(0).ok().flatten().unwrap_or("").to_string(),
                     columns: cols_str.to_string(),
                     unique: r.try_get::<bool, _>(2).ok().flatten().unwrap_or(false),
                     method: r.try_get::<&str, _>(4).ok().flatten().unwrap_or("").to_string(),
+                    column_defs,
+                    predicate,
                 }
             })
             .collect();
@@ -806,13 +815,188 @@ impl Driver for SqlServerDriver {
             Err(_) => String::new(),
         };
 
+        // ---- constraints (CHECK / PRIMARY KEY / UNIQUE) ----
+        let con_sql = format!(
+            "SELECT name, 'CHECK', definition, CASE WHEN is_disabled = 0 THEN 1 ELSE 0 END \
+             FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('{s}.{t}') \
+             UNION ALL \
+             SELECT name, CASE type WHEN 'PK' THEN 'PRIMARY KEY' ELSE 'UNIQUE' END, '', 1 \
+             FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('{s}.{t}') \
+             ORDER BY 1"
+        );
+        let constraints: Vec<crate::db::driver::ConstraintDef> = match client.query(&*con_sql, &[]).await {
+            Ok(stream) => stream
+                .into_first_result()
+                .await
+                .map(|rows| {
+                    rows.iter()
+                        .map(|r| crate::db::driver::ConstraintDef {
+                            name: r.try_get::<&str, _>(0).ok().flatten().unwrap_or("").to_string(),
+                            kind: r.try_get::<&str, _>(1).ok().flatten().unwrap_or("CHECK").to_string(),
+                            expression: r.try_get::<&str, _>(2).ok().flatten().unwrap_or("").to_string(),
+                            columns: Vec::new(),
+                            enforced: r.try_get::<i32, _>(3).ok().flatten().map(|v| v != 0),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        // ---- partitions (sys.partitions when partitioned > 1) ----
+        let part_sql = format!(
+            "SELECT CAST(p.partition_number AS NVARCHAR(32)), p.rows, \
+             SUM(a.total_pages) * 8192 AS size_bytes \
+             FROM sys.partitions p \
+             JOIN sys.allocation_units a ON p.partition_id = a.container_id \
+             WHERE p.object_id = OBJECT_ID('{s}.{t}') AND p.index_id IN (0, 1) \
+             GROUP BY p.partition_number, p.rows \
+             ORDER BY p.partition_number"
+        );
+        let partitions: Vec<crate::db::driver::PartitionDef> = match client.query(&*part_sql, &[]).await {
+            Ok(stream) => stream
+                .into_first_result()
+                .await
+                .map(|rows| {
+                    if rows.len() <= 1 {
+                        return Vec::new();
+                    }
+                    rows.iter()
+                        .map(|r| {
+                            let num = r.try_get::<&str, _>(0).ok().flatten().unwrap_or("1");
+                            crate::db::driver::PartitionDef {
+                                name: format!("partition_{num}"),
+                                strategy: Some("RANGE".into()),
+                                expression: format!("PARTITION #{num}"),
+                                rows_estimate: r.try_get::<i64, _>(1).ok().flatten(),
+                                size_bytes: r.try_get::<i64, _>(2).ok().flatten(),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        // ---- filegroup option ----
+        let fg_sql = format!(
+            "SELECT TOP 1 ds.name FROM sys.indexes i \
+             JOIN sys.data_spaces ds ON ds.data_space_id = i.data_space_id \
+             WHERE i.object_id = OBJECT_ID('{s}.{t}') AND i.index_id IN (0, 1)"
+        );
+        let options = match client.query(&*fg_sql, &[]).await {
+            Ok(stream) => stream
+                .into_first_result()
+                .await
+                .ok()
+                .and_then(|rows| {
+                    rows.first()
+                        .and_then(|r| r.try_get::<&str, _>(0).ok().flatten())
+                        .map(|fg| crate::db::driver::TableOptions {
+                            tablespace: Some(fg.to_string()),
+                            ..Default::default()
+                        })
+                }),
+            Err(_) => None,
+        };
+
         Ok(TableStructure {
             comment,
             columns,
             indexes,
             fks,
             triggers,
+            constraints,
+            partitions,
+            options,
         })
+    }
+
+    async fn table_ddl(
+        &self,
+        schema: &str,
+        table: &str,
+        include_storage: bool,
+    ) -> Result<crate::db::driver::NativeDdlResult, DbError> {
+        let st = self.table_structure(schema, table).await?;
+        let mut res = crate::db::native_ddl::reconstruct_table_ddl(
+            DatabaseType::Sqlserver,
+            Some(schema),
+            table,
+            &st,
+            include_storage,
+        );
+        res.source = "native".into();
+        res.warnings.clear();
+        res.engine_detail = Some("sys.catalog".into());
+        Ok(res)
+    }
+
+    async fn list_extended_objects(
+        &self,
+        schema: &str,
+    ) -> Result<crate::db::driver::ExtendedObjects, DbError> {
+        let mut client = self.client.lock().await;
+        let mut ext = crate::db::driver::ExtendedObjects::default();
+
+        if let Ok(stream) = client
+            .query(
+                "SELECT name, CAST(start_value AS NVARCHAR(64)) FROM sys.sequences WHERE SCHEMA_NAME(schema_id) = @P1 ORDER BY name",
+                &[&schema],
+            )
+            .await
+        {
+            if let Ok(rows) = stream.into_first_result().await {
+                for r in rows {
+                    ext.sequences.push(crate::db::driver::ExtendedObjectItem {
+                        name: r.try_get::<&str, _>(0).ok().flatten().unwrap_or("").to_string(),
+                        schema: Some(schema.to_string()),
+                        detail: r.try_get::<&str, _>(1).ok().flatten().map(|v| format!("START {v}")),
+                        comment: None,
+                    });
+                }
+            }
+        }
+
+        if let Ok(stream) = client
+            .query(
+                "SELECT name, CASE WHEN is_table_type = 1 THEN 'TABLE TYPE' ELSE 'USER TYPE' END FROM sys.types WHERE is_user_defined = 1 AND SCHEMA_NAME(schema_id) = @P1 ORDER BY name",
+                &[&schema],
+            )
+            .await
+        {
+            if let Ok(rows) = stream.into_first_result().await {
+                for r in rows {
+                    ext.custom_types.push(crate::db::driver::ExtendedObjectItem {
+                        name: r.try_get::<&str, _>(0).ok().flatten().unwrap_or("").to_string(),
+                        schema: Some(schema.to_string()),
+                        detail: r.try_get::<&str, _>(1).ok().flatten().map(str::to_string),
+                        comment: None,
+                    });
+                }
+            }
+        }
+
+        if let Ok(stream) = client
+            .query(
+                "SELECT name, base_object_name FROM sys.synonyms WHERE SCHEMA_NAME(schema_id) = @P1 ORDER BY name",
+                &[&schema],
+            )
+            .await
+        {
+            if let Ok(rows) = stream.into_first_result().await {
+                for r in rows {
+                    ext.synonyms.push(crate::db::driver::ExtendedObjectItem {
+                        name: r.try_get::<&str, _>(0).ok().flatten().unwrap_or("").to_string(),
+                        schema: Some(schema.to_string()),
+                        detail: r.try_get::<&str, _>(1).ok().flatten().map(str::to_string),
+                        comment: None,
+                    });
+                }
+            }
+        }
+
+        Ok(ext)
     }
 
     async fn er_relations(&self, schema: &str) -> Result<Vec<ErRelation>, DbError> {

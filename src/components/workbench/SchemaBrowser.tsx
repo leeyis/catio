@@ -12,7 +12,9 @@ import { useData } from '../../state/DataContext'
 import { readHiddenSchemas, resolveVisibleSchemas, writeHiddenSchemas } from '../../state/schemaFilter'
 import { subscribeDbLiveness, type DbConnectionLivenessEvent } from '../../services/dbEvents'
 import { formatUnlockCountdown, useWriteGuard } from '../dbviews/WriteUnlockModal'
-import type { Connection, SchemaNamespace, SchemaTable } from '../../services/types'
+import type { Connection, ExtendedObjectItem, SchemaNamespace, SchemaTable } from '../../services/types'
+import type { ObjectAdminOp } from '../dbviews/ObjectAdminModal'
+import type { DbObjectType } from '../../services/db'
 
 export interface SchemaBrowserProps {
   /** Hidden workbenches must not retain an actionable portaled menu. */
@@ -45,11 +47,19 @@ export interface SchemaBrowserProps {
    */
   onExportDatabase?: (schema: string) => void
   /**
-   * Object administration entry — invoked from a table/view leaf's "..." menu. The
+   * Object administration entry — invoked from a table/view/extended leaf's "..." menu. The
    * parent (DbWorkbench) opens the confirmation modal and runs the operation
    * against the live connection. Omitted on the mock/demo path (menu hidden).
    */
-  onObjectAdmin?: (op: 'drop' | 'rename' | 'truncate' | 'duplicate', objectType: 'TABLE' | 'VIEW', schema: string, name: string) => void
+  onObjectAdmin?: (op: ObjectAdminOp, objectType: DbObjectType, schema: string, name: string) => void
+  /** WU-09: Direct refresh of a materialized view (still guarded by useWriteGuard). */
+  onRefreshMaterializedView?: (schema: string, name: string) => void
+  /** WU-09: Schema / database level admin operations (create/drop/alter DB, attach DB, create/drop schema). */
+  onSchemaAdmin?: (op: 'createDatabase' | 'dropDatabase' | 'alterDatabase' | 'attachDatabase' | 'createSchema' | 'dropSchema', schema: string) => void
+  /** WU-09: Inspect object dependencies and/or table statistics. */
+  onInspectObject?: (schema: string, name: string, objectType: string, initialTab?: 'deps' | 'stats') => void
+  /** WU-09: Open ProcedureRunModal directly from function/procedure menu. */
+  onExecuteProcedure?: (schema: string, name: string, kind: 'function' | 'procedure') => void
   /**
    * 跨库/跨表数据迁移入口 — 由表叶节点的"..."菜单触发。父级(DbWorkbench)以该
    * schema.table 为迁移源打开 DataTransferDialog。仅 live 连接提供(mock/演示路径隐藏)。
@@ -69,6 +79,14 @@ export interface SchemaBrowserProps {
   canFunctions?: boolean
   /** Engine supports Data Compare — defaults true to preserve mock/test callers. */
   canDataCompare?: boolean
+  /** WU-09: Engine supports schema namespace DDL (CREATE/DROP SCHEMA). */
+  canSchemas?: boolean
+  /** WU-09: Engine supports materialized views. */
+  canMaterializedViews?: boolean
+  /** WU-09: Engine supports sequences. */
+  canSequences?: boolean
+  /** WU-09: True for embedded file DBs (SQLite / DuckDB) -> shows Attach DB instead of Create/Drop DB. */
+  isFileDb?: boolean
   /**
    * When connected to a live backend, ALL real schema namespaces to render the
    * tree from (each becomes its own collapsible top-level DB node). Omitted on
@@ -101,7 +119,7 @@ export interface SchemaBrowserProps {
   onOpenDbSearch?: (schema: string) => void
 }
 
-export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespace, onPick, onPickObject, onPin, onPinObject, active, onNewQuery, onOpenER, onOpenCompare, onOpenCommands, onNewObjectTemplate, onRefresh, onObjectAdmin, onTransferData, onExportDatabase, schemas, conn, live, refreshing, loading, collapsed, onToggleCollapse, onEditConnection, explorerMode: controlledMode, onExplorerModeChange, onOpenSqlFile, onSqlFilesLoaded, onOpenDbSearch, sqlActive, canSqlConsole = true, canEr = true, canStructureEdit = true, canViews = true, canFunctions = true, canDataCompare = true }: SchemaBrowserProps) {
+export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespace, onPick, onPickObject, onPin, onPinObject, active, onNewQuery, onOpenER, onOpenCompare, onOpenCommands, onNewObjectTemplate, onRefresh, onObjectAdmin, onRefreshMaterializedView, onSchemaAdmin, onInspectObject, onExecuteProcedure, onTransferData, onExportDatabase, schemas, conn, live, refreshing, loading, collapsed, onToggleCollapse, onEditConnection, explorerMode: controlledMode, onExplorerModeChange, onOpenSqlFile, onSqlFilesLoaded, onOpenDbSearch, sqlActive, canSqlConsole = true, canEr = true, canStructureEdit = true, canViews = true, canFunctions = true, canDataCompare = true, canSchemas = false, canMaterializedViews = false, canSequences = false, isFileDb = false }: SchemaBrowserProps) {
   const { t } = useTranslation()
   const D = useData()
   const guard = useWriteGuard()
@@ -363,9 +381,11 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
           </div>
         ) : visibleNamespaces.map(ns => (
           <SchemaNode key={ns.name} connId={connId} engine={conn?.engineId??conn?.engine} ownerKey={JSON.stringify([connId ?? connKey,visible,!globalSearch])} ns={ns} query={query} active={active} onPick={onPick} onPickObject={onPickObject} onPin={onPin} onPinObject={onPinObject} live={!!live}
-            onNewQuery={onNewQuery} onOpenER={onOpenER} onOpenCompare={onOpenCompare} onOpenDbSearch={onOpenDbSearch} onNewObjectTemplate={onNewObjectTemplate} onRefresh={onRefresh} onObjectAdmin={onObjectAdmin} onTransferData={onTransferData} onExportDatabase={onExportDatabase}
+            onNewQuery={onNewQuery} onOpenER={onOpenER} onOpenCompare={onOpenCompare} onOpenDbSearch={onOpenDbSearch} onNewObjectTemplate={onNewObjectTemplate} onRefresh={onRefresh} onObjectAdmin={onObjectAdmin} onRefreshMaterializedView={onRefreshMaterializedView} onSchemaAdmin={onSchemaAdmin} onInspectObject={onInspectObject} onExecuteProcedure={onExecuteProcedure} onTransferData={onTransferData} onExportDatabase={onExportDatabase}
             sqlActive={sqlActive} canSqlConsole={canSqlConsole} canEr={canEr} canStructureEdit={canStructureEdit}
-            canViews={canViews} canFunctions={canFunctions} canDataCompare={canDataCompare} onLoadNamespace={onLoadNamespace} />
+            canViews={canViews} canFunctions={canFunctions} canDataCompare={canDataCompare}
+            canSchemas={canSchemas} canMaterializedViews={canMaterializedViews} canSequences={canSequences} isFileDb={isFileDb}
+            onLoadNamespace={onLoadNamespace} />
         ))}
         </div>
       </div>
@@ -410,7 +430,11 @@ interface SchemaNodeProps {
   onOpenDbSearch?: (schema: string) => void
   onNewObjectTemplate?: (schema: string, kind: 'table' | 'view') => void
   onRefresh?: () => void
-  onObjectAdmin?: (op: 'drop' | 'rename' | 'truncate' | 'duplicate', objectType: 'TABLE' | 'VIEW', schema: string, name: string) => void
+  onObjectAdmin?: SchemaBrowserProps['onObjectAdmin']
+  onRefreshMaterializedView?: SchemaBrowserProps['onRefreshMaterializedView']
+  onSchemaAdmin?: SchemaBrowserProps['onSchemaAdmin']
+  onInspectObject?: SchemaBrowserProps['onInspectObject']
+  onExecuteProcedure?: SchemaBrowserProps['onExecuteProcedure']
   onTransferData?: (schema: string, table: string) => void
   onExportDatabase?: (schema: string) => void
   sqlActive: boolean
@@ -420,16 +444,32 @@ interface SchemaNodeProps {
   canViews: boolean
   canFunctions: boolean
   canDataCompare: boolean
+  canSchemas: boolean
+  canMaterializedViews: boolean
+  canSequences: boolean
+  isFileDb: boolean
 }
 
-/** One schema namespace rendered as a collapsible DB tree node (Tables / Views / Functions). */
-function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active, onPick, onPickObject, onPin, onPinObject, live, onNewQuery, onOpenER, onOpenCompare, onOpenDbSearch, onNewObjectTemplate, onRefresh, onObjectAdmin, onTransferData, onExportDatabase, sqlActive, canSqlConsole, canEr, canStructureEdit, canViews, canFunctions, canDataCompare }: SchemaNodeProps) {
+/** One schema namespace rendered as a collapsible DB tree node (Tables / Views / Functions / Extended objects). */
+function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active, onPick, onPickObject, onPin, onPinObject, live, onNewQuery, onOpenER, onOpenCompare, onOpenDbSearch, onNewObjectTemplate, onRefresh, onObjectAdmin, onRefreshMaterializedView, onSchemaAdmin, onInspectObject, onExecuteProcedure, onTransferData, onExportDatabase, sqlActive, canSqlConsole, canEr, canStructureEdit, canViews, canFunctions, canDataCompare, canSchemas, canMaterializedViews, canSequences, isFileDb }: SchemaNodeProps) {
   const { t } = useTranslation()
   const D = useData()
   // Schemas start COLLAPSED — a freshly-connected DB shows nothing expanded until the
   // user picks a schema (esp. important for connections with dozens of databases).
   // `tables` is pre-opened so that expanding a schema reveals its tables in one click.
-  const [open, setOpen] = useState({ schema: false, tables: true, views: false, fns: false })
+  const [open, setOpen] = useState({
+    schema: false,
+    tables: true,
+    views: false,
+    fns: false,
+    matviews: false,
+    sequences: false,
+    types: false,
+    events: false,
+    extensions: false,
+    rules: false,
+    synonyms: false,
+  })
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   useEffect(()=>{if(open.schema && ns.status==='unloaded')onLoadNamespace?.(ns.name)},[open.schema,ns.status,ns.name,onLoadNamespace])
   const countLabel=ns.status==='unloaded'?t('workbench.metadataNotLoaded'):ns.status==='loading'?t('workbench.metadataLoading'):ns.status==='error'?t('workbench.metadataUnavailable'):t('dbviews.workspace.tableCount',{count:ns.tables.length})
@@ -444,10 +484,18 @@ function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active
     copyTimer.current = setTimeout(() => setCopiedName(null), 1200)
   }
   const tables: SchemaTable[] = ns.tables.filter(tbl => tbl.name.toLowerCase().includes(query))
+  const filterExt = (list?: ExtendedObjectItem[]) => (list ?? []).filter(it => it.name.toLowerCase().includes(query))
+  const matviews = filterExt(ns.extended?.materializedViews)
+  const sequences = filterExt(ns.extended?.sequences)
+  const customTypes = filterExt(ns.extended?.customTypes)
+  const events = filterExt(ns.extended?.events)
+  const extensions = filterExt(ns.extended?.extensions)
+  const rules = filterExt(ns.extended?.rules)
+  const synonyms = filterExt(ns.extended?.synonyms)
   const keyTone: Record<string, string> = { PK: 'var(--signal-amber)', FK: 'var(--signal-blue)', UNI: 'var(--signal-violet)' }
 
-  // 按引擎能力动态构建:不支持的项直接隐藏(而非禁用)。
-  const schemaItems: { icon: string; label: string; action: () => void; testId?: string }[] = [
+  // 按引擎能力动态构建:不支持的项直接隐藏(而非禁用)。严守 §0.2B #3 必留项！
+  const schemaItems: { icon: string; label: string; action: () => void; testId?: string; danger?: boolean }[] = [
     ...(canSqlConsole ? [{ icon: 'terminal', label: t('workbench.newQuery'), action: () => onNewQuery(ns.name) }] : []),
     ...(canEr ? [{ icon: 'network', label: t('workbench.erDiagram'), action: () => onOpenER(ns.name) }] : []),
     ...(live&&canSqlConsole&&canDataCompare&&onOpenCompare ? [{ icon:'git-compare', label:t('compare.title'), testId:'wb-compare', action:onOpenCompare }] : []),
@@ -456,24 +504,72 @@ function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active
       { icon: 'table-2', label: t('workbench.newTable'), action: () => onNewObjectTemplate(ns.name, 'table') },
       ...(canViews ? [{ icon: 'eye', label: t('workbench.newView'), action: () => onNewObjectTemplate(ns.name, 'view') }] : []),
     ] : []),
+    ...(live && canStructureEdit && onSchemaAdmin ? [
+      ...(isFileDb
+        ? [{ icon: 'plug', label: t('workbench.objAdmin.attachDatabase'), testId: 'schema-admin-attach:' + ns.name, action: () => onSchemaAdmin('attachDatabase', ns.name) }]
+        : [
+            { icon: 'database', label: t('workbench.objAdmin.createDatabase'), testId: 'schema-admin-create-db:' + ns.name, action: () => onSchemaAdmin('createDatabase', ns.name) },
+            { icon: 'pencil', label: t('workbench.objAdmin.alterDatabase'), testId: 'schema-admin-alter-db:' + ns.name, action: () => onSchemaAdmin('alterDatabase', ns.name) },
+            { icon: 'trash-2', label: t('workbench.objAdmin.dropDatabase'), danger: true, testId: 'schema-admin-drop-db:' + ns.name, action: () => onSchemaAdmin('dropDatabase', ns.name) },
+          ]),
+      ...(canSchemas ? [
+        { icon: 'folder-plus', label: t('workbench.objAdmin.createSchema'), testId: 'schema-admin-create-schema:' + ns.name, action: () => onSchemaAdmin('createSchema', ns.name) },
+        { icon: 'trash-2', label: t('workbench.objAdmin.dropSchema'), danger: true, testId: 'schema-admin-drop-schema:' + ns.name, action: () => onSchemaAdmin('dropSchema', ns.name) },
+      ] : []),
+    ] : []),
     ...(onExportDatabase ? [{ icon: 'download', label: t('dbexport.title'), action: () => onExportDatabase(ns.name) }] : []),
     ...((onRefresh||onLoadNamespace) ? [{ icon: 'refresh-cw', label: t('workbench.refresh'), action: () => onLoadNamespace ? onLoadNamespace(ns.name,true) : onRefresh?.() }] : []),
   ]
 
-  const menuItems: MetadataAction[] = schemaItems.map(item=>({...item,id:item.label}))
+  const menuItems: MetadataAction[] = schemaItems.map(item=>({...item,id:item.testId ?? item.label}))
   const folderItems=(kind:'tables'|'views'|'functions')=>menuItems.filter(item=>['terminal','refresh-cw',...(kind==='tables'?['table-2']:kind==='views'?['eye']:[])].includes(item.icon))
-  const leafMenuItems = (objectType:'TABLE'|'VIEW'|'FUNCTION',name:string):MetadataAction[] => {
+  const leafMenuItems = (objectType:'TABLE'|'VIEW'|'FUNCTION'|'MATERIALIZED_VIEW'|'SEQUENCE',name:string):MetadataAction[] => {
     const key=objectType+':'+name
-    const actions:MetadataAction[] = [
-      {id:'open',icon:'eye',label:t('workbench.previewObject'),disabled:objectType!=='TABLE'&&!onPickObject,action:()=>objectType==='TABLE'?onPick(ns.name,name):onPickObject?.(ns.name,name,objectType==='VIEW'?'view':'function')},
-      {id:'copy',icon:'copy',label:t('workbench.copyName'),action:()=>copyName(name)},
-      ...((objectType==='TABLE'?onPin:onPinObject)?[{id:'pin',icon:'pin',label:t('dbviews.pinTab'),action:()=>objectType==='TABLE'?onPin?.(ns.name,name):onPinObject?.(ns.name,name,objectType==='VIEW'?'view':'function')}] : []),
-      ...(sqlActive ? [{id:'insert',icon:'arrow-right-to-line',label:t('workbench.insertName'),action:()=>window.dispatchEvent(new CustomEvent('catio-insert',{detail:{kind:'sql',text:name}}))}] : []),
-    ]
+    const actions:MetadataAction[] = []
+    if (objectType === 'TABLE' || objectType === 'VIEW' || objectType === 'FUNCTION' || objectType === 'MATERIALIZED_VIEW') {
+      actions.push({
+        id:'open',
+        icon:'eye',
+        label:t('workbench.previewObject'),
+        disabled:(objectType==='VIEW'||objectType==='FUNCTION')&&!onPickObject,
+        action:()=>(objectType==='TABLE'||objectType==='MATERIALIZED_VIEW')?onPick(ns.name,name):onPickObject?.(ns.name,name,objectType==='VIEW'?'view':'function'),
+      })
+    }
+    actions.push({id:'copy',icon:'copy',label:t('workbench.copyName'),action:()=>copyName(name)})
+    if (objectType==='TABLE'||objectType==='MATERIALIZED_VIEW') {
+      if (onPin) actions.push({id:'pin',icon:'pin',label:t('dbviews.pinTab'),action:()=>onPin(ns.name,name)})
+    } else if ((objectType==='VIEW'||objectType==='FUNCTION') && onPinObject) {
+      actions.push({id:'pin',icon:'pin',label:t('dbviews.pinTab'),action:()=>onPinObject(ns.name,name,objectType==='VIEW'?'view':'function')})
+    }
+    if (sqlActive) {
+      actions.push({id:'insert',icon:'arrow-right-to-line',label:t('workbench.insertName'),action:()=>window.dispatchEvent(new CustomEvent('catio-insert',{detail:{kind:'sql',text:name}}))})
+    }
+    if (live && objectType === 'FUNCTION' && onExecuteProcedure) {
+      actions.push({id:'execute',icon:'play',label:t('dbviews.objExecute'),testId:'leaf-exec:'+key,action:()=>onExecuteProcedure(ns.name,name,'function')})
+    }
+    if (live && onInspectObject && (objectType === 'TABLE' || objectType === 'VIEW' || objectType === 'FUNCTION' || objectType === 'MATERIALIZED_VIEW')) {
+      actions.push({id:'deps',icon:'git-branch',label:t('workbench.objAdmin.dependencies'),testId:'leaf-deps:'+key,action:()=>onInspectObject(ns.name,name,objectType,'deps')})
+      if (objectType === 'TABLE') {
+        actions.push({id:'stats',icon:'bar-chart-2',label:t('workbench.objAdmin.tableStats'),testId:'leaf-stats:'+key,action:()=>onInspectObject(ns.name,name,'TABLE','stats')})
+      }
+    }
+    if (live && canStructureEdit && objectType === 'MATERIALIZED_VIEW' && onRefreshMaterializedView) {
+      actions.push({id:'refreshMview',icon:'refresh-cw',label:t('workbench.objAdmin.refreshMview'),testId:'leaf-refresh-mview:'+key,action:()=>onRefreshMaterializedView(ns.name,name)})
+    }
     if(live&&canStructureEdit&&onObjectAdmin&&objectType!=='FUNCTION') {
-      const admin:[('drop'|'rename'|'truncate'|'duplicate'),string,boolean?][] = [
-        ['rename','pencil'],...(objectType==='TABLE'?[['duplicate','copy'],['truncate','eraser',true]] as [('duplicate'|'truncate'),string,boolean?][]:[]),['drop','trash-2',true],
-      ]
+      const admin:[ObjectAdminOp,string,boolean?][] = objectType === 'TABLE'
+        ? [
+            ['rename','pencil'],
+            ['duplicate','copy'],
+            ['duplicateWithData','layers'],
+            ['empty','broom',true],
+            ['truncate','eraser',true],
+            ['vacuum','wrench'],
+            ['drop','trash-2',true],
+          ]
+        : objectType === 'VIEW'
+          ? [['rename','pencil'], ['drop','trash-2',true]]
+          : [['drop','trash-2',true]]
       actions.push(...admin.map(([op,icon,danger])=>({id:op,icon,label:t('workbench.objAdmin.'+op),danger,testId:'leaf-admin-item:'+op+':'+key,action:()=>onObjectAdmin(op,objectType,ns.name,name)})))
     }
     if(live&&objectType==='TABLE'&&onTransferData)actions.push({id:'transfer',icon:'arrow-up-down',label:t('workbench.objAdmin.transferData'),testId:'leaf-transfer:'+key,action:()=>onTransferData(ns.name,name)})
@@ -577,6 +673,51 @@ function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active
           </MetadataNodeActions>
         ))}
         </>}
+        {/* WU-09: Dynamic extended object folders gated by Capabilities / loaded objects */}
+        {(canMaterializedViews || matviews.length > 0) && <>
+          <TreeNode icon="layers" label={t('workbench.materializedViews')} count={matviews.length} open={open.matviews} onToggle={() => setOpen(o => ({ ...o, matviews: !o.matviews }))} depth={1} testId={'ext-folder:matviews:'+ns.name} />
+          {open.matviews && matviews.map(mv => (
+            <MetadataNodeActions key={mv.name} ownerKey={ownerKey+JSON.stringify([ns.name,'MATERIALIZED_VIEW',mv.name])} items={leafMenuItems('MATERIALIZED_VIEW',mv.name)} title={t('workbench.schemaMenu')} triggerTestId={'leaf-admin-btn:MATERIALIZED_VIEW:'+mv.name} className="row treeleaf treerow" style={{ position: 'relative', alignItems: 'center', gap: 2, paddingRight: 6, borderRadius: 8 }}>
+              <button onDoubleClick={()=>onPin?.(ns.name,mv.name)} onClick={() => onPick(ns.name, mv.name)} style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 7, padding: '5px 8px 5px 40px', minWidth: 0, color: 'var(--text-tertiary)' }}>
+                <Icon name="layers" size={12} style={{ color: 'var(--signal-violet)', flex: 'none' }} />
+                <span className="ell mono" style={{ fontSize: 12 }}>{mv.name}</span>
+              </button>
+              {leafActions(mv.name)}
+            </MetadataNodeActions>
+          ))}
+        </>}
+        {(canSequences || sequences.length > 0) && <>
+          <TreeNode icon="hash" label={t('workbench.sequences')} count={sequences.length} open={open.sequences} onToggle={() => setOpen(o => ({ ...o, sequences: !o.sequences }))} depth={1} testId={'ext-folder:sequences:'+ns.name} />
+          {open.sequences && sequences.map(seq => (
+            <MetadataNodeActions key={seq.name} ownerKey={ownerKey+JSON.stringify([ns.name,'SEQUENCE',seq.name])} items={leafMenuItems('SEQUENCE',seq.name)} title={t('workbench.schemaMenu')} triggerTestId={'leaf-admin-btn:SEQUENCE:'+seq.name} className="row treeleaf treerow" style={{ position: 'relative', alignItems: 'center', gap: 2, paddingRight: 6, borderRadius: 8 }}>
+              <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 7, padding: '5px 8px 5px 40px', minWidth: 0, color: 'var(--text-tertiary)' }} title={seq.detail ?? seq.name}>
+                <Icon name="hash" size={12} style={{ color: 'var(--signal-amber)', flex: 'none' }} />
+                <span className="ell mono" style={{ fontSize: 12 }}>{seq.name}</span>
+              </div>
+              {leafActions(seq.name)}
+            </MetadataNodeActions>
+          ))}
+        </>}
+        {([
+          ['types', 'sliders', t('workbench.customTypes'), customTypes, 'var(--signal-blue)'],
+          ['events', 'activity', t('workbench.events'), events, 'var(--signal-amber)'],
+          ['extensions', 'box', t('workbench.extensions'), extensions, 'var(--signal-green)'],
+          ['rules', 'shield', t('workbench.rules'), rules, 'var(--signal-violet)'],
+          ['synonyms', 'link', t('workbench.synonyms'), synonyms, 'var(--text-tertiary)'],
+        ] as const).map(([key, icon, label, items, tone]) => items.length > 0 ? (
+          <div key={key}>
+            <TreeNode icon={icon} label={label} count={items.length} open={open[key]} onToggle={() => setOpen(o => ({ ...o, [key]: !o[key] }))} depth={1} testId={`ext-folder:${key}:${ns.name}`} />
+            {open[key] && items.map(it => (
+              <div key={it.name} className="row treeleaf treerow" style={{ position: 'relative', alignItems: 'center', gap: 2, paddingRight: 6, borderRadius: 8 }}>
+                <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 7, padding: '5px 8px 5px 40px', minWidth: 0, color: 'var(--text-tertiary)' }} title={it.detail ?? it.comment ?? it.name}>
+                  <Icon name={icon} size={12} style={{ color: tone, flex: 'none' }} />
+                  <span className="ell mono" style={{ fontSize: 12 }}>{it.name}</span>
+                </div>
+                {leafActions(it.name)}
+              </div>
+            ))}
+          </div>
+        ) : null)}
       </>}
     </>
   )
