@@ -144,6 +144,8 @@ pub struct AppState {
     pub jobs: Arc<crate::ssh::jobs::McpJobManager>,
     /// Streamable HTTP SSE upgrade/heartbeat timings (defaults to 2s/15s; overridable in tests).
     pub mcp_stream_cfg: crate::mcp::http::StreamConfig,
+    /// Per-user sandboxed SQL library directory watchers (released on stop / WS disconnect / user_delete).
+    pub sql_lib_watchers: Arc<crate::db::sql_library::SqlLibraryWatcherRegistry>,
 }
 
 /// True if `actor` may use the live resource `id`: admins may use any; others only their own.
@@ -222,6 +224,7 @@ impl AppState {
             mcp_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             jobs,
             mcp_stream_cfg: crate::mcp::http::StreamConfig::default(),
+            sql_lib_watchers: Arc::new(crate::db::sql_library::SqlLibraryWatcherRegistry::default()),
         })
     }
 }
@@ -572,6 +575,7 @@ fn user_delete(st: &AppState, args: &Value, actor: &User) -> Response {
             // teardown), and asynchronously disconnect all live SSH sessions & DB connections.
             purge_user_sessions(st, id);
             st.conns.remove_large_values_for_owner(id);
+            st.sql_lib_watchers.stop(&id.to_string());
             revoke_user_mcp(st, id);
             let detached_to_cancel = st
                 .jobs
@@ -898,7 +902,19 @@ fn user_data_dir(st: &AppState, actor: &User) -> PathBuf {
     st.data_dir.join("users").join(actor.id.to_string())
 }
 
-fn record_history(st: &AppState, actor: &User, conn_id: &str, sql: &str, dur: String, args: &Value) {
+fn record_history(
+    st: &AppState,
+    actor: &User,
+    conn_id: &str,
+    sql: &str,
+    dur: String,
+    args: &Value,
+    success: bool,
+    affected_rows: Option<u64>,
+    error: Option<String>,
+    activity_kind: Option<&str>,
+    rollback_sql: Option<String>,
+) {
     let dir = user_data_dir(st, actor);
     let dir: &Path = dir.as_ref();
     if std::fs::create_dir_all(dir).is_err() { return; }
@@ -913,6 +929,13 @@ fn record_history(st: &AppState, actor: &User, conn_id: &str, sql: &str, dur: St
         name: opt_str(args, "connName").map(str::to_string),
         engine: opt_str(args, "engine").map(str::to_string),
         profile_id: opt_str(args, "profileId").map(str::to_string),
+        success,
+        affected_rows,
+        error,
+        activity_kind: activity_kind
+            .map(str::to_string)
+            .unwrap_or_else(|| history::classify_activity_kind(sql).to_string()),
+        rollback_sql,
     };
     let list = history::append_capped(history::load_history(dir), entry, history::MAX_HISTORY);
     let _ = history::save_history(dir, &list);
@@ -1278,11 +1301,57 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let max_rows = u32_or(&args, "maxRows", 1000);
             let ns = opt_str(&args, "defaultNamespace");
             let started = Instant::now();
-            let mut result = conns.query_in_session(conn_id, sql, max_rows, ns, opt_str(&args, "executionId"),
-                args.get("timeoutMs").and_then(Value::as_u64), opt_str(&args,"querySessionId")).await?;
-            conns.externalize_large_values(conn_id, Some(actor.id), &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
-            record_history(st, actor, conn_id, sql, format!("{}ms", started.elapsed().as_millis()), &args);
-            to_json_val(result)
+            match conns
+                .query_in_session(
+                    conn_id,
+                    sql,
+                    max_rows,
+                    ns,
+                    opt_str(&args, "executionId"),
+                    args.get("timeoutMs").and_then(Value::as_u64),
+                    opt_str(&args, "querySessionId"),
+                )
+                .await
+            {
+                Ok(mut result) => {
+                    conns.externalize_large_values(
+                        conn_id,
+                        Some(actor.id),
+                        &mut result,
+                        crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD,
+                    );
+                    record_history(
+                        st,
+                        actor,
+                        conn_id,
+                        sql,
+                        format!("{}ms", started.elapsed().as_millis()),
+                        &args,
+                        true,
+                        result.rows_affected,
+                        None,
+                        None,
+                        None,
+                    );
+                    to_json_val(result)
+                }
+                Err(err) => {
+                    record_history(
+                        st,
+                        actor,
+                        conn_id,
+                        sql,
+                        format!("{}ms", started.elapsed().as_millis()),
+                        &args,
+                        false,
+                        None,
+                        Some(err.to_string()),
+                        None,
+                        None,
+                    );
+                    Err(err.into())
+                }
+            }
         }
         "db_split_query" => {
             let driver = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
@@ -1464,7 +1533,30 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let target_schema = reqs.first().and_then(|r| r.schema.as_deref());
             conns.assert_write_allowed(conn_id, "apply grid edits", target_schema).await?;
             let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
-            Ok(json!(crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await?))
+            let started = Instant::now();
+            let affected = crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await?;
+            let rollback_sql = history::build_edits_rollback_sql(drv.db_type(), &reqs);
+            let summary_sql = reqs
+                .iter()
+                .filter_map(|r| commands::build_sql(drv.db_type(), r).ok())
+                .collect::<Vec<_>>()
+                .join(";\n");
+            if !summary_sql.is_empty() {
+                record_history(
+                    st,
+                    actor,
+                    conn_id,
+                    &summary_sql,
+                    format!("{}ms", started.elapsed().as_millis()),
+                    &args,
+                    true,
+                    Some(affected),
+                    None,
+                    Some("data_change"),
+                    rollback_sql,
+                );
+            }
+            Ok(json!(affected))
         }
         "db_exec_batch" => {
             let conn_id = require(&args, "connId")?;
@@ -1657,7 +1749,17 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
 
         // ── History / snippets (per-user under the data volume: users/{id}/) ──────
         "db_history" => {
-            to_json_val(history::load_history(&user_data_dir(st, actor)))
+            let list = history::load_history(&user_data_dir(st, actor));
+            let filter: Option<history::HistoryFilter> = args
+                .get("filter")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()).map_err(estr))
+                .transpose()?;
+            let out = match filter {
+                Some(f) => history::filter_history(&list, &f),
+                None => list,
+            };
+            to_json_val(out)
         }
         "db_clear_history" => {
             let dir = user_data_dir(st, actor);
@@ -1975,6 +2077,147 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             )
         }
 
+        // ── WU-08: Sandboxed SQL file library & dual-mode full-DB search ────────
+        // Web Server security red line: SQL library root is strictly locked to
+        // `<data_dir>/users/<actor.id>/sql_library`; arbitrary host `dir` paths are rejected.
+        "db_sql_lib_list" => {
+            if opt_str(&args, "dir").is_some() {
+                return Err(DbError::Unsupported(
+                    "Custom SQL library directory paths are disabled in web server mode".into(),
+                )
+                .into());
+            }
+            let root = user_data_dir(st, actor).join("sql_library");
+            to_json_val(crate::db::sql_library::list_library(&root)?)
+        }
+        "db_sql_lib_save_file" => {
+            if opt_str(&args, "dir").is_some() {
+                return Err(DbError::Unsupported(
+                    "Custom SQL library directory paths are disabled in web server mode".into(),
+                )
+                .into());
+            }
+            let root = user_data_dir(st, actor).join("sql_library");
+            let req = crate::db::sql_library::SqlLibrarySaveFileRequest {
+                dir: None,
+                path: require(&args, "path")?.to_string(),
+                content: require(&args, "content")?.to_string(),
+                connection_id: opt_str(&args, "connectionId").map(str::to_string),
+                connection_name: opt_str(&args, "connectionName").map(str::to_string),
+                schema: opt_str(&args, "schema").map(str::to_string),
+                expected_updated_at: args.get("expectedUpdatedAt").and_then(Value::as_u64),
+            };
+            let saved = crate::db::sql_library::save_file(&root, &req)?;
+            st.sql_lib_watchers.notify_if_watching(
+                &actor.id.to_string(),
+                &root,
+                &saved.path,
+                "modified",
+            );
+            to_json_val(saved)
+        }
+        "db_sql_lib_delete_file" => {
+            if opt_str(&args, "dir").is_some() {
+                return Err(DbError::Unsupported(
+                    "Custom SQL library directory paths are disabled in web server mode".into(),
+                )
+                .into());
+            }
+            let root = user_data_dir(st, actor).join("sql_library");
+            let path = require(&args, "path")?;
+            let deleted = crate::db::sql_library::delete_file(&root, path)?;
+            if deleted {
+                st.sql_lib_watchers
+                    .notify_if_watching(&actor.id.to_string(), &root, path, "deleted");
+            }
+            Ok(json!(deleted))
+        }
+        "db_sql_lib_save_folder" => {
+            if opt_str(&args, "dir").is_some() {
+                return Err(DbError::Unsupported(
+                    "Custom SQL library directory paths are disabled in web server mode".into(),
+                )
+                .into());
+            }
+            let root = user_data_dir(st, actor).join("sql_library");
+            let path = require(&args, "path")?;
+            to_json_val(crate::db::sql_library::save_folder(&root, path)?)
+        }
+        "db_sql_lib_search_content" => {
+            if opt_str(&args, "dir").is_some() {
+                return Err(DbError::Unsupported(
+                    "Custom SQL library directory paths are disabled in web server mode".into(),
+                )
+                .into());
+            }
+            let root = user_data_dir(st, actor).join("sql_library");
+            let keyword = require(&args, "keyword")?;
+            let max_results = u32_or(&args, "maxResults", 100) as usize;
+            to_json_val(crate::db::sql_library::search_content(&root, keyword, max_results)?)
+        }
+        "db_sql_lib_watch_dir" => {
+            if opt_str(&args, "dir").is_some() {
+                return Err(DbError::Unsupported(
+                    "Watching arbitrary host directories is disabled in web server mode".into(),
+                )
+                .into());
+            }
+            let scope = actor.id.to_string();
+            if args.get("stop").and_then(Value::as_bool).unwrap_or(false) {
+                st.sql_lib_watchers.stop(&scope);
+                return to_json_val(crate::db::sql_library::SqlLibraryWatchStatus {
+                    watching: false,
+                    dir: String::new(),
+                });
+            }
+            let root = user_data_dir(st, actor).join("sql_library");
+            let sink: Arc<dyn EventSink> = Arc::new(
+                crate::server_ws::OwnedWsEventSink::new(st.ws.clone(), scope.clone()),
+            );
+            let status = st.sql_lib_watchers.watch(
+                scope,
+                root,
+                sink,
+                Duration::from_millis(250),
+            )?;
+            to_json_val(status)
+        }
+        "db_search_data" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema");
+            let keyword = require(&args, "keyword")?;
+            let tables: Option<Vec<String>> = args
+                .get("tables")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()).map_err(estr))
+                .transpose()?;
+            let limit_per_table = u32_or(&args, "limitPerTable", 50);
+            let execution_id = opt_str(&args, "executionId");
+            to_json_val(
+                conns
+                    .search_data(
+                        conn_id,
+                        schema,
+                        keyword,
+                        tables.as_deref(),
+                        limit_per_table,
+                        execution_id,
+                    )
+                    .await?,
+            )
+        }
+        "db_search_structure" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema");
+            let keyword = require(&args, "keyword")?;
+            let execution_id = opt_str(&args, "executionId");
+            to_json_val(
+                conns
+                    .search_structure(conn_id, schema, keyword, execution_id)
+                    .await?,
+            )
+        }
+
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }
@@ -2037,7 +2280,7 @@ fn origin_ok(headers: &HeaderMap) -> bool {
 async fn handle_ws(socket: WebSocket, st: AppState, token: String, owner_id: String) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(2048);
-    let conn_id = st.ws.register(tx.clone(), Some(owner_id));
+    let conn_id = st.ws.register(tx.clone(), Some(owner_id.clone()));
     // Terminals (session_id, chan_id) and VNC sessions opened on THIS connection — closed on
     // disconnect so a dropped browser tab doesn't leak remote shells / VNC streams.
     let opened: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2123,6 +2366,9 @@ async fn handle_ws(socket: WebSocket, st: AppState, token: String, owner_id: Str
 
     writer.abort();
     st.ws.unregister(conn_id);
+    if !st.ws.has_owner_connections(&owner_id) {
+        st.sql_lib_watchers.stop(&owner_id);
+    }
     let terms = opened.lock().unwrap().clone();
     for (sid, cid) in terms {
         let _ = term_close_core(&st.ssh, &sid, &cid).await;

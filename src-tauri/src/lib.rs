@@ -151,6 +151,7 @@ pub fn run() {
         .manage(mcp::McpState::default())
         .manage(scan::ScanState::default())
         .manage(db::SqlFileState::default())
+        .manage(std::sync::Arc::new(db::sql_library::SqlLibraryWatcherRegistry::default()))
         .manage(localterm::LocalTermManager::default())
         .manage(vncconn::VncManager::default())
         .invoke_handler(tauri::generate_handler![
@@ -321,7 +322,16 @@ pub fn run() {
             db::commands::db_execute_conditional_update,
             // ── WU-07: DML change preview & SELECT * wildcard expansion ──────
             db::commands::db_preview_dml_changes,
-            db::commands::db_expand_wildcard
+            db::commands::db_expand_wildcard,
+            // ── WU-08: SQL file library & dual-mode full-DB search ───────────
+            db::commands::db_sql_lib_list,
+            db::commands::db_sql_lib_save_file,
+            db::commands::db_sql_lib_delete_file,
+            db::commands::db_sql_lib_save_folder,
+            db::commands::db_sql_lib_search_content,
+            db::commands::db_sql_lib_watch_dir,
+            db::commands::db_search_data,
+            db::commands::db_search_structure
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

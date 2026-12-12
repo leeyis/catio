@@ -568,6 +568,16 @@ export interface HistoryItem {
   name?: string
   /** Stable saved-profile id — lets history be deleted alongside its connection. */
   profileId?: string
+  /** Whether execution succeeded (defaults to true for legacy rows). */
+  success?: boolean
+  /** Affected rows for DML / import / transfer operations. */
+  affectedRows?: number
+  /** Sanitized error message when success === false. */
+  error?: string
+  /** Activity category: query | data_change | schema_change | import | transfer. */
+  activityKind?: 'query' | 'data_change' | 'schema_change' | 'import' | 'transfer'
+  /** Optional compensating rollback SQL (executed strictly via useWriteGuard). */
+  rollbackSql?: string
 }
 
 // ---- Automation ----

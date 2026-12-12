@@ -796,13 +796,26 @@ export async function onSqlFileProgress(cb: (p: SqlFileProgress) => void): Promi
 
 // ---- History & saved snippets ----
 
+export interface HistoryFilter {
+  status?: 'all' | 'success' | 'failed'
+  activityKind?: 'all' | 'query' | 'data_change' | 'schema_change' | 'import' | 'transfer'
+  sinceTs?: number
+  untilTs?: number
+  keyword?: string
+  profileId?: string
+  engine?: string
+}
+
 /** Execution history for a connection (most-recent first). Falls back to mock outside Tauri. */
-export async function getHistory(connId: string): Promise<HistoryItem[]> {
+export async function getHistory(connId: string, filter?: HistoryFilter): Promise<HistoryItem[]> {
   if (!isTauri() && !isServer()) return DATA.history
   // The backend stores `when` as unix-epoch seconds (a string). Convert it to a
   // sortable `ts` and a readable time-of-day so DB rows interleave with the SSH
   // command history in the unified panel.
-  const raw = await rpc<HistoryItem[]>('db_history', { connId })
+  const raw = await rpc<HistoryItem[]>('db_history', {
+    connId,
+    ...(filter ? { filter } : {}),
+  })
   return raw.map(h => {
     const secs = Number(h.when)
     return Number.isFinite(secs) && secs > 0
@@ -1256,5 +1269,203 @@ export async function expandWildcard(
     ...(schema ? { schema } : {}),
     table,
     ...(tableAlias ? { tableAlias } : {}),
+  })
+}
+
+// ---- WU-08: Sandboxed SQL file library & dual-mode full-DB search ----
+
+export interface SqlLibraryFile {
+  path: string
+  name: string
+  folder: string
+  snippet: string
+  content?: string
+  sizeBytes: number
+  updatedAt: number
+  connectionId?: string
+  connectionName?: string
+  schema?: string
+}
+
+export interface SqlLibraryFolder {
+  path: string
+  name: string
+  fileCount: number
+}
+
+export interface SqlLibraryListing {
+  root: string
+  files: SqlLibraryFile[]
+  folders: SqlLibraryFolder[]
+}
+
+export interface SqlLibrarySearchHit {
+  path: string
+  name: string
+  folder: string
+  line: number
+  snippet: string
+  connectionName?: string
+  schema?: string
+}
+
+export interface SqlLibraryWatchStatus {
+  watching: boolean
+  dir: string
+}
+
+export interface DbSearchError {
+  schema: string
+  message: string
+}
+
+export interface DbDataSearchHit {
+  schema: string
+  table: string
+  matchedColumns: string[]
+  matchedRows: number
+  columns: string[]
+  sampleRows: unknown[][]
+}
+
+export interface DbDataSearchResult {
+  keyword: string
+  schema?: string | null
+  hits: DbDataSearchHit[]
+  scannedTables: number
+  totalMatchedRows: number
+  truncated: boolean
+  cancelled: boolean
+  errors: DbSearchError[]
+}
+
+export interface DbStructureSearchHit {
+  schema: string
+  objectName: string
+  objectKind: 'table' | 'view' | 'function' | 'column' | string
+  columnName?: string | null
+  dataType?: string | null
+  detail?: string | null
+}
+
+export interface DbStructureSearchResult {
+  keyword: string
+  items: DbStructureSearchHit[]
+  truncated: boolean
+  cancelled: boolean
+  errors: DbSearchError[]
+}
+
+export async function sqlLibList(dir?: string): Promise<SqlLibraryListing> {
+  if (!isTauri() && !isServer()) {
+    return { root: '', files: [], folders: [] }
+  }
+  return rpc<SqlLibraryListing>('db_sql_lib_list', dir ? { dir } : {})
+}
+
+export async function sqlLibSaveFile(req: {
+  dir?: string
+  path: string
+  content: string
+  connectionId?: string
+  connectionName?: string
+  schema?: string
+  expectedUpdatedAt?: number
+}): Promise<SqlLibraryFile> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('SQL library persistence requires an active backend')
+  }
+  return rpc<SqlLibraryFile>('db_sql_lib_save_file', {
+    ...(req.dir ? { dir: req.dir } : {}),
+    path: req.path,
+    content: req.content,
+    ...(req.connectionId ? { connectionId: req.connectionId } : {}),
+    ...(req.connectionName ? { connectionName: req.connectionName } : {}),
+    ...(req.schema ? { schema: req.schema } : {}),
+    ...(req.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: req.expectedUpdatedAt } : {}),
+  })
+}
+
+export async function sqlLibDeleteFile(path: string, dir?: string): Promise<boolean> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('SQL library persistence requires an active backend')
+  }
+  return rpc<boolean>('db_sql_lib_delete_file', {
+    path,
+    ...(dir ? { dir } : {}),
+  })
+}
+
+export async function sqlLibSaveFolder(path: string, dir?: string): Promise<SqlLibraryFolder> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('SQL library persistence requires an active backend')
+  }
+  return rpc<SqlLibraryFolder>('db_sql_lib_save_folder', {
+    path,
+    ...(dir ? { dir } : {}),
+  })
+}
+
+export async function sqlLibSearchContent(
+  keyword: string,
+  maxResults = 100,
+  dir?: string,
+): Promise<SqlLibrarySearchHit[]> {
+  if (!isTauri() && !isServer()) return []
+  return rpc<SqlLibrarySearchHit[]>('db_sql_lib_search_content', {
+    keyword,
+    maxResults,
+    ...(dir ? { dir } : {}),
+  })
+}
+
+export async function sqlLibWatchDir(opts?: {
+  dir?: string
+  stop?: boolean
+}): Promise<SqlLibraryWatchStatus> {
+  if (!isTauri() && !isServer()) {
+    return { watching: false, dir: '' }
+  }
+  return rpc<SqlLibraryWatchStatus>('db_sql_lib_watch_dir', {
+    ...(opts?.dir ? { dir: opts.dir } : {}),
+    ...(opts?.stop !== undefined ? { stop: opts.stop } : {}),
+  })
+}
+
+export async function searchDatabaseData(req: {
+  connId: string
+  schema?: string
+  keyword: string
+  tables?: string[]
+  limitPerTable?: number
+  executionId?: string
+}): Promise<DbDataSearchResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Database data search requires an active backend')
+  }
+  return rpc<DbDataSearchResult>('db_search_data', {
+    connId: req.connId,
+    ...(req.schema ? { schema: req.schema } : {}),
+    keyword: req.keyword,
+    ...(req.tables && req.tables.length > 0 ? { tables: req.tables } : {}),
+    limitPerTable: req.limitPerTable ?? 50,
+    ...(req.executionId ? { executionId: req.executionId } : {}),
+  })
+}
+
+export async function searchDatabaseStructure(req: {
+  connId: string
+  schema?: string
+  keyword: string
+  executionId?: string
+}): Promise<DbStructureSearchResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Database structure search requires an active backend')
+  }
+  return rpc<DbStructureSearchResult>('db_search_structure', {
+    connId: req.connId,
+    ...(req.schema ? { schema: req.schema } : {}),
+    keyword: req.keyword,
+    ...(req.executionId ? { executionId: req.executionId } : {}),
   })
 }

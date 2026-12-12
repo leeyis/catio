@@ -20,10 +20,19 @@ import { ComparePane } from './ComparePane'
 import { TablePane } from './TablePane'
 import { ObjectPane } from './ObjectPane'
 import './databaseWorkspace.css'
-import { DatabaseCommandPalette,type DatabaseCommand } from './DatabaseCommandPalette'
+import { DatabaseCommandPalette, type DatabaseCommand } from './DatabaseCommandPalette'
+import { DatabaseSearchModal } from '../dbviews/DatabaseSearchModal'
 import { useData } from '../../state/DataContext'
+import { getPrefs } from '../../state/preferences'
+import {
+  loadDbWorkspaceState,
+  saveDbWorkspaceState,
+  pushClosedWorkbenchTab,
+  popClosedWorkbenchTab,
+  type PersistedWorkbenchTab,
+} from '../../state/dbWorkspacePersistence'
 import { listActiveDbConnections, useActiveDbConnections } from '../../state/dbConnections'
-import { runQuery, dropObject, renameObject, truncateTable, duplicateTableStructure, tableStructure, exportDatabaseSql, exportFile, dbErrMsg, preferredNamespace, type DbCapabilities } from '../../services/db'
+import { runQuery, dropObject, renameObject, truncateTable, duplicateTableStructure, tableStructure, exportDatabaseSql, exportFile, sqlLibSaveFile, dbErrMsg, preferredNamespace, type DbCapabilities, type SqlLibraryFile } from '../../services/db'
 import type { Connection, SchemaNamespace } from '../../services/types'
 
 export interface DbWorkbenchProps {
@@ -39,6 +48,8 @@ export interface DbWorkbenchProps {
   active?: boolean
   /** Open current DB connection edit modal (e.g. from Explorer footer → `'transport'`). */
   onEditConnection?: (tab?: 'basic' | 'transport' | 'ssl' | 'safety') => void
+  /** WU-08: Open New Connection modal from Command Palette first item. */
+  onNewConnection?: () => void
 }
 
 /** All-enabled capabilities — used when no active backend connection is found (mock/demo). */
@@ -75,7 +86,7 @@ const ALL_ENABLED: DbCapabilities = {
 export type WorkbenchTab = (
   | { id: string; kind: 'table'; schema: string; table: string }
   | { id: string; kind: 'object'; schema: string; name: string; objKind: 'view' | 'function' | 'procedure' }
-  | { id: string; kind: 'sql'; qid: number; defaultSchema?: string }
+  | { id: string; kind: 'sql'; qid: number; defaultSchema?: string; title?: string; filePath?: string }
   | { id: string; kind: 'er'; schema: string }
   | { id: string; kind: 'compare' }) & { preview?:boolean }
 
@@ -88,7 +99,7 @@ export const tabIdOf = {
   compare: () => 'compare',
 }
 
-export function DbWorkbench({ conn, density, active: shown = true, workspaceTabId, onEditConnection }: DbWorkbenchProps) {
+export function DbWorkbench({ conn, density, active: shown = true, workspaceTabId, onEditConnection, onNewConnection }: DbWorkbenchProps) {
   const { t } = useTranslation()
   const D = useData()
   const workbenchId=workspaceTabId??conn.id
@@ -136,30 +147,85 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     [activeConns],
   )
 
-  // ---- Unified tab state ----
-  // No live connection → seed the pixel-identical mock demo tab (public.orders).
-  // A LIVE connection starts with NO table tab: the real first table is opened once
-  // introspection returns (reconciliation effect below). Seeding the mock tab for a
-  // real connection would auto-run `SELECT * FROM "public"."orders"` against a DB
-  // that lacks it (达梦 reports 无效的模式名[public]).
-  const [tabs, setTabs] = useState<WorkbenchTab[]>(
-    connId ? [] : [{ id: tabIdOf.table('public', 'orders'), kind: 'table', schema: 'public', table: 'orders' }],
-  )
-  const [activeId, setActiveId] = useState<string | null>(connId ? null : tabIdOf.table('public', 'orders'))
-  const [queryN, setQueryN] = useState(0)
-  const [queryInitialCode, setQueryInitialCode] = useState<Record<number, string>>({})
+  // ---- Unified tab state + per-connection workspace restore (WU-08) ----
+  const initialWorkspace = useMemo(() => {
+    if (getPrefs().autoRestoreWorkspace === false) return null
+    return loadDbWorkspaceState(conn.id)
+  }, [conn.id])
+
+  const [tabs, setTabs] = useState<WorkbenchTab[]>(() => {
+    if (initialWorkspace && initialWorkspace.tabs.length > 0) {
+      return initialWorkspace.tabs.map(tb =>
+        tb.kind === 'sql'
+          ? {
+              id: tb.id,
+              kind: 'sql' as const,
+              qid: tb.qid,
+              defaultSchema: tb.defaultSchema,
+              title: tb.title,
+              filePath: tb.filePath,
+              preview: tb.preview,
+            }
+          : ({ ...tb } as WorkbenchTab),
+      )
+    }
+    return connId ? [] : [{ id: tabIdOf.table('public', 'orders'), kind: 'table', schema: 'public', table: 'orders' }]
+  })
+  const [activeId, setActiveId] = useState<string | null>(() => {
+    if (initialWorkspace && initialWorkspace.tabs.length > 0) {
+      return initialWorkspace.activeTabId ?? initialWorkspace.tabs[0].id
+    }
+    return connId ? null : tabIdOf.table('public', 'orders')
+  })
+  const [queryN, setQueryN] = useState(() => {
+    const maxRestored = (initialWorkspace?.tabs ?? []).reduce(
+      (max, tb) => (tb.kind === 'sql' ? Math.max(max, tb.qid) : max),
+      0,
+    )
+    return maxRestored
+  })
+  const [queryInitialCode, setQueryInitialCode] = useState<Record<number, string>>(() => {
+    const map: Record<number, string> = {}
+    for (const tb of initialWorkspace?.tabs ?? []) {
+      if (tb.kind === 'sql' && typeof tb.draftSql === 'string') {
+        map[tb.qid] = tb.draftSql
+      }
+    }
+    return map
+  })
+  const [queryInitialCursor, setQueryInitialCursor] = useState<Record<number, number>>(() => {
+    const map: Record<number, number> = {}
+    for (const tb of initialWorkspace?.tabs ?? []) {
+      if (tb.kind === 'sql' && typeof tb.cursorOffset === 'number') {
+        map[tb.qid] = tb.cursorOffset
+      }
+    }
+    return map
+  })
+  const sqlDraftsRef = useRef<Record<string, string>>({})
+  const sqlCursorsRef = useRef<Record<string, number>>({})
+  const [draftRev, setDraftRev] = useState(0)
   // 功能#3:每个 SQL tab 的一次性"seed + 自动执行"信号(历史「执行」兜底)。
   // seq 单调递增,SqlConsole 据此去重,避免重渲染重复执行。
   const [autoRunByTab, setAutoRunByTab] = useState<Record<string, { text: string; seq: number }>>({})
   const autoRunSeq = useRef(0)
   const activeTab = tabs.find(tb => tb.id === activeId) ?? null
 
-  // ---- 侧栏整栏收起 (功能#2) — 仅本次会话内存 ----
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
-  const [sidebarWidth,setSidebarWidth]=useState(216)
+  // ---- 侧栏整栏收起、宽度、Explorer 模式 — 持久化至 dbWorkspacePersistence ----
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => Boolean(initialWorkspace?.sidebarCollapsed))
+  const [sidebarWidth, setSidebarWidth] = useState(() => initialWorkspace?.sidebarWidth ?? 216)
+  const [explorerMode, setExplorerMode] = useState<'objects' | 'library'>(() => initialWorkspace?.explorerMode ?? 'objects')
+  const [sqlLibraryFiles, setSqlLibraryFiles] = useState<SqlLibraryFile[]>([])
+  const [searchModalSchema, setSearchModalSchema] = useState<string | null>(null)
   const sidebarDrag=useRef<{x:number;width:number}|null>(null)
   // 每个 SQL 控制台上报的"是否最大化"(功能#6 父侧联动);活动 tab 最大化时联动收起侧栏。
-  const [fsByTab, setFsByTab] = useState<Record<string, boolean>>({})
+  const [fsByTab, setFsByTab] = useState<Record<string, boolean>>(() => {
+    const map: Record<string, boolean> = {}
+    for (const tb of initialWorkspace?.tabs ?? []) {
+      if (tb.kind === 'sql' && tb.fullscreen) map[tb.id] = true
+    }
+    return map
+  })
   // 有效收起 = 手动收起 || 当前活动 SQL 控制台处于最大化(activeId 可能为 null,安全取值)。
   const effectiveCollapsed = sidebarCollapsed || (activeId != null && !!fsByTab[activeId])
 
@@ -223,8 +289,15 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
   useEffect(()=>{setTabs(prev=>{let changed=false;const next=prev.map(tab=>{if(tab.preview&&drafts.some(item=>item.ownerId===workbenchId+':'+tab.id&&(item.dirty||item.busy))){changed=true;return {...tab,preview:false}}return tab});return changed?next:prev})},[drafts,workbenchId])
 
   /** autoRun=true → 新控制台在挂载后自动插入并执行该 SQL 一次(历史「执行」无窗口兜底,功能#3)。 */
-  function newQuery(seed?: string, defaultSchema?: string, autoRun = false) {
+  function newQuery(seed?: string, defaultSchema?: string, autoRun = false, opts?: { title?: string; filePath?: string; cursorOffset?: number }) {
     if (!caps.sqlConsole) return
+    if (opts?.filePath) {
+      const existing = tabs.find(tb => tb.kind === 'sql' && tb.filePath === opts.filePath)
+      if (existing) {
+        setActiveId(existing.id)
+        return
+      }
+    }
     const id = queryN + 1
     setQueryN(id)
     // autoRun 由 autoRun 信号统一负责"插入+执行";若同时 seed initialCode 会让 SQL 重复一遍。
@@ -233,7 +306,30 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     } else if (seed != null) {
       setQueryInitialCode(m => ({ ...m, [id]: seed }))
     }
-    openTab({ id: tabIdOf.sql(id), kind: 'sql', qid: id, defaultSchema })
+    if (opts?.cursorOffset !== undefined) {
+      setQueryInitialCursor(m => ({ ...m, [id]: opts.cursorOffset! }))
+    }
+    openTab({ id: tabIdOf.sql(id), kind: 'sql', qid: id, defaultSchema, title: opts?.title, filePath: opts?.filePath })
+  }
+  function openSqlLibraryFile(file: SqlLibraryFile) {
+    newQuery(file.content ?? file.snippet, file.schema ?? namespace?.name, false, {
+      title: file.name,
+      filePath: file.path,
+    })
+  }
+  async function saveSqlLibraryFile(path: string, sql: string) {
+    try {
+      await sqlLibSaveFile({
+        path,
+        content: sql,
+        connectionId: connId ?? undefined,
+        connectionName: conn.name,
+        schema: namespace?.name,
+      })
+      setAdminMsg({ kind: 'ok', text: t('sqlLib.saved', { path }) })
+    } catch (e) {
+      setAdminMsg({ kind: 'err', text: dbErrMsg(e) })
+    }
   }
   /** Open the Data Compare tab (source/target tables picked inside the pane). */
   function openCompare() {
@@ -305,11 +401,55 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     const s = schema ?? namespace.name
     openTab({ id: tabIdOf.er(s), kind: 'er', schema: s })
   }
+  function serializeTabForPersist(tb: WorkbenchTab): PersistedWorkbenchTab {
+    if (tb.kind !== 'sql') return { ...tb }
+    return {
+      id: tb.id,
+      kind: 'sql',
+      qid: tb.qid,
+      ...(tb.defaultSchema ? { defaultSchema: tb.defaultSchema } : {}),
+      ...(tb.title ? { title: tb.title } : {}),
+      ...(tb.filePath ? { filePath: tb.filePath } : {}),
+      draftSql: sqlDraftsRef.current[tb.id] ?? queryInitialCode[tb.qid],
+      cursorOffset: sqlCursorsRef.current[tb.id] ?? queryInitialCursor[tb.qid],
+      ...(fsByTab[tb.id] ? { fullscreen: true } : {}),
+      ...(tb.preview ? { preview: true } : {}),
+    }
+  }
+  function restoreClosedTab() {
+    const popped = popClosedWorkbenchTab(conn.id)
+    if (!popped) return
+    if (popped.kind === 'sql') {
+      const nextQid = Math.max(queryN + 1, popped.qid)
+      setQueryN(nextQid)
+      if (typeof popped.draftSql === 'string') {
+        setQueryInitialCode(m => ({ ...m, [popped.qid]: popped.draftSql! }))
+      }
+      if (typeof popped.cursorOffset === 'number') {
+        setQueryInitialCursor(m => ({ ...m, [popped.qid]: popped.cursorOffset! }))
+      }
+      openTab({
+        id: popped.id,
+        kind: 'sql',
+        qid: popped.qid,
+        defaultSchema: popped.defaultSchema,
+        title: popped.title,
+        filePath: popped.filePath,
+        preview: false,
+      })
+      return
+    }
+    openTab({ ...(popped as WorkbenchTab), preview: false })
+  }
   /** 关闭 tab;若关的是当前 tab,激活右侧相邻(无则左侧),全关后为空状态。
    *  全函数式更新:批量/程序化连续关闭也不会用陈旧 tabs 覆盖。 */
   function closeTab(id: string, confirmed = false) {
     if(hasBusyDatabaseDraftWork({ownerId:workbenchId+':'+id})){setQueryCloseAction(()=>()=>closeTab(id));return}
     if(confirmed!==true&&pendingQueryTab(id)){setQueryCloseAction(()=>()=>closeTab(id,true));return}
+    const closing = tabs.find(x => x.id === id)
+    if (closing) {
+      pushClosedWorkbenchTab(conn.id, serializeTabForPersist(closing))
+    }
     setTabs(prev => {
       const idx = prev.findIndex(x => x.id === id)
       if (idx < 0) return prev
@@ -416,29 +556,120 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     }
   }, [tabMenu])
 
+  // Persist per-connection workspace snapshot (debounced, size-capped, secret-free).
+  const hasInteractedRef = useRef(false)
+  useEffect(() => {
+    if (!hasInteractedRef.current) {
+      hasInteractedRef.current = true
+      return
+    }
+    const timer = setTimeout(() => {
+      const existing = loadDbWorkspaceState(conn.id)
+      saveDbWorkspaceState({
+        profileId: conn.id,
+        activeTabId: activeId,
+        sidebarCollapsed,
+        sidebarWidth,
+        explorerMode,
+        tabs: tabs.map(serializeTabForPersist),
+        closedTabs: existing?.closedTabs ?? [],
+        updatedAt: Date.now(),
+      })
+    }, 150)
+    return () => clearTimeout(timer)
+  }, [conn.id, tabs, activeId, sidebarCollapsed, sidebarWidth, explorerMode, fsByTab, draftRev])
+
+  // Global keyboard shortcuts when this workbench is active:
+  // - Ctrl/⌘ + K & Ctrl/⌘ + Shift + P -> Unified Command Palette
+  // - Ctrl/⌘ + Shift + T -> Restore last closed workbench tab
+  const shortcutRef = useRef<{ openPalette: () => void; restoreTab: () => void }>({
+    openPalette: () => setCommandsOpen(true),
+    restoreTab: restoreClosedTab,
+  })
+  shortcutRef.current = {
+    openPalette: () => setCommandsOpen(true),
+    restoreTab: restoreClosedTab,
+  }
+  useEffect(() => {
+    if (!shown) return
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      const mod = event.ctrlKey || event.metaKey
+      if (!mod) return
+      const key = event.key.toLowerCase()
+      if ((!event.shiftKey && !event.altKey && key === 'k') || (event.shiftKey && !event.altKey && key === 'p')) {
+        event.preventDefault()
+        event.stopPropagation()
+        shortcutRef.current.openPalette()
+      } else if (event.shiftKey && !event.altKey && key === 't') {
+        event.preventDefault()
+        event.stopPropagation()
+        shortcutRef.current.restoreTab()
+      }
+    }
+    window.addEventListener('keydown', onGlobalKeyDown)
+    return () => window.removeEventListener('keydown', onGlobalKeyDown)
+  }, [shown])
+
   const canDataCompare = caps.dataCompare ?? caps.sqlConsole
   const canExportDatabase = caps.streamingExport ?? caps.nativeDdl ?? supportsDdlExport(conn.engine)
   const hasRelationalDdl = caps.nativeDdl ?? !['mongodb', 'redis', 'elasticsearch'].includes((conn.engine ?? '').toLowerCase())
 
+  const catConnections = t('cmdk.catConnections')
+  const catObjects = t('cmdk.catObjects')
+  const catSqlFiles = t('cmdk.catSqlFiles')
+  const catTools = t('cmdk.catTools')
+
   const commands:DatabaseCommand[]=[
-    ...(caps.sqlConsole?[{id:'query',label:t('workbench.newQuery'),icon:'file-code',run:()=>newQuery(undefined,namespace?.name)}]:[]),
-    ...(caps.er?[{id:'er',label:t('workbench.erDiagram'),icon:'network',run:()=>openER()}]:[]),
-    ...(connId&&canDataCompare?[{id:'compare',label:t('compare.title'),icon:'git-compare',run:openCompare}]:[]),
-    {id:'refresh',label:t('workbench.refresh'),icon:'refresh-cw',run:refreshSchema},
+    ...(onNewConnection ? [{
+      id: 'new-connection',
+      category: catConnections,
+      label: t('cmdk.newConnection'),
+      detail: 'New',
+      icon: 'plus',
+      run: onNewConnection,
+    }] : []),
+    ...(onEditConnection ? [{
+      id: 'edit-connection',
+      category: catConnections,
+      label: t('cmdk.editConnection', { name: conn.name }),
+      detail: conn.prod ? 'PROD' : (conn.engineId ?? conn.engine),
+      icon: 'link',
+      run: () => onEditConnection('transport'),
+    }] : []),
+    ...(caps.sqlConsole?[{id:'query',category:catTools,label:t('workbench.newQuery'),icon:'file-code',run:()=>newQuery(undefined,namespace?.name)}]:[]),
+    ...(connId?[{id:'db-search',category:catTools,label:t('dbSearch.menuEntry'),detail:namespace?.name,icon:'search',run:()=>setSearchModalSchema(namespace?.name ?? '')}]:[]),
+    ...(caps.er?[{id:'er',category:catTools,label:t('workbench.erDiagram'),icon:'network',run:()=>openER()}]:[]),
+    ...(connId&&canDataCompare?[{id:'compare',category:catTools,label:t('compare.title'),icon:'git-compare',run:openCompare}]:[]),
+    {id:'restore-tab',category:catTools,label:t('cmdk.restoreClosedTab'),detail:'⌘⇧T',icon:'rotate-ccw',run:restoreClosedTab},
+    {id:'refresh',category:catTools,label:t('workbench.refresh'),icon:'refresh-cw',run:refreshSchema},
+    ...sqlLibraryFiles.map(file => ({
+      id: `sqlfile:${file.path}`,
+      category: catSqlFiles,
+      label: file.name,
+      detail: [file.connectionName, file.schema].filter(Boolean).join(' · ') || file.folder || undefined,
+      icon: 'file-text',
+      run: () => openSqlLibraryFile(file),
+    })),
     ...namespaces.flatMap(ns=>[
-      ...ns.tables.map(table=>({id:tabIdOf.table(ns.name,table.name),label:table.name,detail:ns.name,icon:'table-2',run:()=>pickTable(ns.name,table.name,true)})),
-      ...(caps.views?ns.views.map(view=>({id:tabIdOf.object('view',ns.name,view.name),label:view.name,detail:ns.name,icon:'eye',run:()=>pickObject(ns.name,view.name,'view',true)})):[]),
-      ...(caps.functions?ns.functions.map(fn=>({id:tabIdOf.object('function',ns.name,fn.name),label:fn.name,detail:ns.name,icon:'function-square',run:()=>pickObject(ns.name,fn.name,'function',true)})):[]),
+      ...ns.tables.map(table=>({id:tabIdOf.table(ns.name,table.name),category:catObjects,label:table.name,detail:ns.name,icon:'table-2',run:()=>pickTable(ns.name,table.name,true)})),
+      ...(caps.views?ns.views.map(view=>({id:tabIdOf.object('view',ns.name,view.name),category:catObjects,label:view.name,detail:ns.name,icon:'eye',run:()=>pickObject(ns.name,view.name,'view',true)})):[]),
+      ...(caps.functions?ns.functions.map(fn=>({id:tabIdOf.object('function',ns.name,fn.name),category:catObjects,label:fn.name,detail:ns.name,icon:'function-square',run:()=>pickObject(ns.name,fn.name,'function',true)})):[]),
     ]),
   ]
   return (
-    <DatabaseWorkProvider owner={{ownerId:workbenchId+':tasks',workbenchId,profileId:conn.id}}><div className="db-workbench" onKeyDown={event=>{if(shown&&!event.defaultPrevented&&!event.nativeEvent.isComposing&&event.nativeEvent.keyCode!==229&&(event.ctrlKey||event.metaKey)&&event.shiftKey&&event.key.toLowerCase()==='p'){event.preventDefault();event.stopPropagation();setCommandsOpen(true)}}} style={{ display: 'flex', alignItems: 'stretch', height: '100%', width: '100%', flex: 1, minHeight: 0, minWidth: 0, overflow: 'hidden' }}>
+    <DatabaseWorkProvider owner={{ownerId:workbenchId+':tasks',workbenchId,profileId:conn.id}}><div className="db-workbench" onKeyDown={event=>{if(shown&&!event.defaultPrevented&&!event.nativeEvent.isComposing&&event.nativeEvent.keyCode!==229&&(event.ctrlKey||event.metaKey)){const key=event.key.toLowerCase();if((!event.shiftKey&&key==='k')||(event.shiftKey&&key==='p')){event.preventDefault();event.stopPropagation();setCommandsOpen(true)}else if(event.shiftKey&&key==='t'){event.preventDefault();event.stopPropagation();restoreClosedTab()}}}} style={{ display: 'flex', alignItems: 'stretch', height: '100%', width: '100%', flex: 1, minHeight: 0, minWidth: 0, overflow: 'hidden' }}>
       <SchemaBrowser width={sidebarWidth} visible={shown} onPick={pickTable} onPickObject={pickObject} onPin={(schema,name)=>pickTable(schema,name,true)} onPinObject={(schema,name,kind)=>pickObject(schema,name,kind,true)}
         active={activeTab?.kind === 'table' ? { schema: activeTab.schema, table: activeTab.table } : null}
         onNewQuery={(schema) => newQuery(undefined, schema ?? namespace?.name)} onOpenER={openER} onOpenCompare={connId && canDataCompare ? openCompare : undefined} onOpenCommands={()=>setCommandsOpen(true)} onNewObjectTemplate={onNewObjectTemplate} onRefresh={refreshSchema}
         onObjectAdmin={connId ? (op, objectType, schema, name) => setAdminObj({ op, objectType, schema, name }) : undefined}
         onTransferData={connId ? (schema, table) => setTransferSource({ schema, table }) : undefined}
         onExportDatabase={connId && canExportDatabase ? (schema) => setExportSchema(schema) : undefined}
+        onOpenDbSearch={connId ? (schema) => setSearchModalSchema(schema) : undefined}
+        explorerMode={explorerMode}
+        onExplorerModeChange={setExplorerMode}
+        onOpenSqlFile={openSqlLibraryFile}
+        onSqlFilesLoaded={setSqlLibraryFiles}
         refreshing={refreshing}
         erActive={activeTab?.kind === 'er'} sqlActive={activeTab?.kind === 'sql'}
         disabledSql={!caps.sqlConsole} disabledEr={!caps.er}
@@ -474,7 +705,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
                   : tb.kind === 'compare' ? 'git-compare'
                   : tb.objKind === 'view' ? 'eye' : 'function-square'
                 const label = tb.kind === 'table' ? tb.table
-                  : tb.kind === 'sql' ? `query-${tb.qid}.sql`
+                  : tb.kind === 'sql' ? (tb.title ?? `query-${tb.qid}.sql`)
                   : tb.kind === 'er' ? `ER · ${tb.schema}`
                   : tb.kind === 'compare' ? t('compare.title')
                   : tb.name
@@ -538,7 +769,17 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
               {tb.kind === 'sql' && (
                 <SqlConsole density={density} fresh queryN={tb.qid} writable={caps.writable} connId={connId ?? undefined}
                   querySessions={!!caps.querySessions} workbenchId={workbenchId} sessionOwnerId={workbenchId+':'+tb.id}
-                  initialCode={queryInitialCode[tb.qid]} initialDefaultSchema={tb.defaultSchema} autoRun={autoRunByTab[tb.id]}
+                  initialCode={queryInitialCode[tb.qid]} initialCursorOffset={queryInitialCursor[tb.qid]}
+                  sqlFilePath={tb.filePath}
+                  onDraftChange={(sql, cursor) => {
+                    if (sqlDraftsRef.current[tb.id] !== sql || sqlCursorsRef.current[tb.id] !== cursor) {
+                      sqlDraftsRef.current[tb.id] = sql
+                      sqlCursorsRef.current[tb.id] = cursor
+                      setDraftRev(r => r + 1)
+                    }
+                  }}
+                  onSaveSqlFile={tb.filePath ? saveSqlLibraryFile : undefined}
+                  initialDefaultSchema={tb.defaultSchema} autoRun={autoRunByTab[tb.id]}
                   onFullscreenChange={(fs) => setFsByTab(m => (m[tb.id] === fs ? m : { ...m, [tb.id]: fs }))}
                   active={shown && tb.id === activeId} engine={conn.engine} engineId={conn.engineId} connName={conn.name} profileId={conn.id}
                   readOnly={conn.readOnly} isProduction={conn.prod} savePassword={conn.savePassword}
@@ -559,10 +800,20 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
               <span className="mono" style={{fontSize:11}}>{conn.name} · {conn.engineId??conn.engine}</span>
               <h2>{t('dbviews.workspace.welcome')}</h2>
               <p>{t(hasRelationalDdl ? 'dbviews.workspace.welcomeHint' : 'workbench.noTabsHint')}</p>
-              <span className="db-welcome-shortcut"><kbd>Ctrl / ⌘ Shift P</kbd>{t('dbviews.commands')}</span>
+              <span className="db-welcome-shortcut"><kbd>Ctrl / ⌘ K</kbd>{t('dbviews.commands')}</span>
             </div>
           )}
         </div>
+        {searchModalSchema !== null && connId && (
+          <DatabaseSearchModal
+            connId={connId}
+            connName={conn.name}
+            defaultSchema={searchModalSchema || namespace?.name}
+            onClose={() => setSearchModalSchema(null)}
+            onOpenTable={(schemaName, tableName) => pickTable(schemaName || namespace?.name || '', tableName, true)}
+            onOpenObject={(schemaName, objName, kind) => pickObject(schemaName || namespace?.name || '', objName, kind, true)}
+          />
+        )}
         {queryCloseAction && <ConfirmModal title={t('dbviews.draftCloseTitle')} message={<>{t('dbviews.databaseCloseWarning')}{hasBusyDatabaseDraftWork({workbenchId})&&<div role="status">{t('dbviews.pendingWorkHint')}</div>}</>}
           confirmLabel={t('dbviews.discardAndClose')} cancelLabel={t('dbviews.keepWork')} confirmDisabled={hasBusyDatabaseDraftWork({workbenchId})} danger confirmIcon="x"
           onCancel={()=>setQueryCloseAction(null)} onConfirm={()=>{const action=queryCloseAction;setQueryCloseAction(null);action()}}/>}

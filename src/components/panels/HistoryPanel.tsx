@@ -1,4 +1,6 @@
-/* ported from ref-ui/_extract/blob9.txt — verbatim per plan T1-T7 */
+/* ported from ref-ui/_extract/blob9.txt — verbatim per plan T1-T7;
+ * upgraded in WU-08 (keeping right PanelShell drawer per §0.2B #2) with status/activity/time
+ * filters and read-only-guarded rollback SQL preview & execution via `useWriteGuard()`. */
 import React, { useState, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
@@ -6,6 +8,8 @@ import { IconBtn, ConnGlyph, Btn, Segmented } from '../atoms'
 import { useData } from '../../state/DataContext'
 import type { Snippet, HistoryItem, Connection } from '../../services/types'
 import type { PromptHistoryEntry } from '../../services/automation'
+import { runQuery, dbErrMsg } from '../../services/db'
+import { useWriteGuard } from '../dbviews/WriteUnlockModal'
 import { PanelShell } from './PanelShell'
 import { ConfirmModal } from '../modals/ConfirmModal'
 import { useCopyFeedback } from '../useCopyFeedback'
@@ -39,6 +43,14 @@ export interface HistoryPanelProps {
   /** Prompt execution history (scheduled tasks + in-app Agent chats), shown as
    *  a distinct section above the shell/SQL rows. */
   promptItems?: PromptHistoryEntry[]
+  /** Active live DB connection metadata for read-only-guarded rollback SQL execution (WU-08). */
+  activeConnId?: string | null
+  activeConnName?: string
+  activeReadOnly?: boolean
+  activeIsProduction?: boolean
+  activeSavePassword?: boolean
+  /** Optional custom rollback executor (tested or wired by parent); always runs inside `useWriteGuard()`. */
+  onExecuteRollback?: (sql: string, item: HistoryItem) => Promise<void>
 }
 
 interface MenuItemProps {
@@ -71,14 +83,15 @@ interface HistoryRowProps {
   canInsert?: boolean
   canInsertEditor?: boolean
   onDelete?: (h: HistoryItem) => void
+  onRollback?: (h: HistoryItem) => void
 }
 
-function HistoryRow({ h, onSave, onInsert, canInsert, canInsertEditor, onDelete }: HistoryRowProps) {
+function HistoryRow({ h, onSave, onInsert, canInsert, canInsertEditor, onDelete, onRollback }: HistoryRowProps) {
   const { t } = useTranslation()
   const [hover, setHover] = useState(false)
-  const {copy:copyText,copied,copyError,copying}=useCopyFeedback(h.text)
+  const { copy: copyText, copied, copyError, copying } = useCopyFeedback(h.text)
   const isSql = h.kind === 'sql'
-  const hasFailed = h.exitCode != null && h.exitCode !== 0
+  const hasFailed = (h.exitCode != null && h.exitCode !== 0) || h.success === false
   function copy(e: React.MouseEvent) {
     e.stopPropagation()
     void copyText()
@@ -87,10 +100,6 @@ function HistoryRow({ h, onSave, onInsert, canInsert, canInsertEditor, onDelete 
     e.stopPropagation()
     window.dispatchEvent(new CustomEvent('catio-run', { detail: { kind: h.kind, text: h.text } }))
   }
-  // Insert routes by kind via the event bus: SQL → active SQL editor, shell →
-  // active terminal. Only shown when the FOCUSED tab matches the row's kind
-  // (canInsertEditor for SQL, canInsert for shell), so it never appears when
-  // there's no valid target.
   const showInsert = isSql ? !!canInsertEditor : !!canInsert
   function insert(e: React.MouseEvent) {
     e.stopPropagation()
@@ -103,16 +112,47 @@ function HistoryRow({ h, onSave, onInsert, canInsert, canInsertEditor, onDelete 
       <div className="row gap6" style={{ minWidth: 0 }}>
         <Icon name={h.kind === 'sql' ? 'database' : 'terminal'} size={12} style={{ color: h.kind === 'sql' ? 'var(--signal-blue)' : 'var(--signal-amber)', flex: 'none' }} />
         <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{h.target}</span>
+        {isSql && h.activityKind && h.activityKind !== 'query' && (
+          <span className="mono" style={{ fontSize: 9.5, color: 'var(--text-tertiary)', background: 'var(--surface-sunken)', borderRadius: 4, padding: '1px 5px', flex: 'none' }}>
+            {t(`historyExt.kind.${h.activityKind}`)}
+          </span>
+        )}
+        {isSql && h.affectedRows !== undefined && (
+          <span className="mono" style={{ fontSize: 9.5, color: 'var(--text-faint)', flex: 'none' }}>
+            {t('historyExt.rowsAffected', { count: h.affectedRows })}
+          </span>
+        )}
         <span className="grow" />
         <span className="mono" style={{ fontSize: 10, color: h.dur === 'live' ? 'var(--signal-green)' : 'var(--text-faint)' }}>{h.dur}</span>
         <span style={{ fontSize: 10.5, color: 'var(--text-disabled)' }}>{h.when}</span>
       </div>
       <div className="row gap6" style={{ minWidth: 0 }}>
         <span className="ell mono" style={{ fontSize: 11.5, color: hasFailed ? 'var(--danger-fg)' : 'var(--text-secondary)', flex: 1 }}>{h.text}</span>
-        {hasFailed && (
+        {h.exitCode != null && h.exitCode !== 0 && (
           <span className="mono" style={{ fontSize: 9.5, color: 'var(--danger-fg)', background: 'color-mix(in srgb, var(--danger-fg) 12%, transparent)', borderRadius: 4, padding: '1px 5px', flex: 'none' }}>
             exit {h.exitCode}
           </span>
+        )}
+        {isSql && h.success === false && (
+          <span className="mono" style={{ fontSize: 9.5, color: 'var(--danger-fg)', background: 'var(--danger-soft)', borderRadius: 4, padding: '1px 5px', flex: 'none' }}>
+            {t('historyExt.statusFailed')}
+          </span>
+        )}
+        {isSql && h.rollbackSql && onRollback && (
+          <button
+            type="button"
+            data-testid={`history-rollback-${h.id}`}
+            className="btn btn-ghost sm"
+            style={{ height: 22, padding: '0 6px', fontSize: 10.5, flex: 'none' }}
+            title={t('historyExt.rollbackPreview')}
+            onClick={e => {
+              e.stopPropagation()
+              onRollback(h)
+            }}
+          >
+            <Icon name="rotate-ccw" size={11} />
+            {t('historyExt.rollbackBtn')}
+          </button>
         )}
         {/* action order (per spec): 复制 / 插入 / 执行(运行) / 保存 / 删除 */}
         <div className="row gap2" style={{ flex: 'none', opacity: hover || copied || copyError || copying ? 1 : 0, transition: 'opacity .12s' }}>
@@ -137,7 +177,12 @@ function HistoryRow({ h, onSave, onInsert, canInsert, canInsertEditor, onDelete 
           )}
         </div>
       </div>
-      {copyError && <span role="alert" style={{fontSize:11,color:'var(--danger-fg)'}}>{t('panels.copyReceiptFailed')}</span>}
+      {h.error && (
+        <span className="ell mono" title={h.error} style={{ fontSize: 10.5, color: 'var(--danger-fg)' }}>
+          {h.error}
+        </span>
+      )}
+      {copyError && <span role="alert" style={{ fontSize: 11, color: 'var(--danger-fg)' }}>{t('panels.copyReceiptFailed')}</span>}
     </div>
   )
 }
@@ -187,57 +232,148 @@ function SaveSnippetModal({ row, onClose, onSave }: SaveSnippetModalProps) {
   )
 }
 
-export function HistoryPanel({ onClose, onAddSnippet, items, onClear, onInsert, canInsert, canInsertEditor, onDelete, activeKind, activeEngine, noActiveConnection, onPruneOrphans, promptItems }: HistoryPanelProps) {
+export function HistoryPanel({
+  onClose,
+  onAddSnippet,
+  items,
+  onClear,
+  onInsert,
+  canInsert,
+  canInsertEditor,
+  onDelete,
+  activeKind,
+  activeEngine,
+  noActiveConnection,
+  onPruneOrphans,
+  promptItems,
+  activeConnId,
+  activeConnName,
+  activeReadOnly,
+  activeIsProduction,
+  activeSavePassword,
+  onExecuteRollback,
+}: HistoryPanelProps) {
   const { t } = useTranslation()
   const D = useData()
+  const guard = useWriteGuard()
   const [kindTab, setKindTab] = useState<'shell' | 'prompt' | 'sql'>(activeKind ?? 'shell')
   const effectiveKind: 'shell' | 'prompt' | 'sql' = activeKind ?? kindTab
   const [q, setQ] = useState('')
   const [target, setTarget] = useState('all')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'failed'>('all')
+  const [activityFilter, setActivityFilter] = useState<'all' | 'query' | 'data_change' | 'schema_change' | 'import' | 'transfer'>('all')
+  const [timeFilter, setTimeFilter] = useState<'all' | '1h' | '24h' | '7d'>('all')
   const [menuOpen, setMenuOpen] = useState(false)
   const [saveRow, setSaveRow] = useState<HistoryItem | null>(null)
+  const [rollbackRow, setRollbackRow] = useState<HistoryItem | null>(null)
+  const [rollbackBusy, setRollbackBusy] = useState(false)
+  const [rollbackMsg, setRollbackMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
   const [confirmPrune, setConfirmPrune] = useState(false)
+
   const byName = useMemo(() => Object.fromEntries(D.connections.map(c => [c.name, c])), [D.connections])
-  // Prefer real store items passed in; fall back to mock D.history (demo / H4 not yet wired).
   const historyItems = items ?? D.history
-  // Orphan rows: DB history whose connection no longer exists, so it still shows a
-  // raw `conn-N` id (the parent resolves a friendly name for live/named entries;
-  // anything left as a raw connId is unresolvable). Computed over ALL items, not
-  // the scoped view, so cleanup removes orphans of every database type at once.
   const orphanIds = useMemo(
     () => historyItems.filter(h => h.kind === 'sql' && /^conn-\d+$/.test(h.target)).map(h => h.id),
     [historyItems],
   )
-  // Scope to the active tab's kind/engine: a host terminal only shows shell
-  // history, a DB tab only its own database type's SQL history. Legacy DB rows
-  // that predate the engine field (engine undefined) are kept rather than hidden,
-  // so existing history doesn't silently vanish after the upgrade.
   const scopedItems = useMemo(() => historyItems.filter(h => {
     if (activeKind && h.kind !== activeKind) return false
     if (activeKind === 'sql' && activeEngine && h.engine && h.engine !== activeEngine) return false
     return true
   }), [historyItems, activeKind, activeEngine])
-  // distinct targets present in the scoped history (feeds the connection dropdown)
+
   const targets = useMemo(() => {
     const seen: Array<{ name: string; kind: string }> = []
     scopedItems.forEach(h => { if (!seen.find(t2 => t2.name === h.target)) seen.push({ name: h.target, kind: h.kind }) })
     return seen
   }, [scopedItems])
+
+  const hasSqlRows = effectiveKind === 'sql' || scopedItems.some(h => h.kind === 'sql')
   const rows = scopedItems.filter(h => {
     if (target !== 'all' && h.target !== target) return false
-    if (q && !(h.text.toLowerCase().includes(q.toLowerCase()) || h.target.toLowerCase().includes(q.toLowerCase()))) return false
+    if (statusFilter !== 'all') {
+      const failed = (h.exitCode != null && h.exitCode !== 0) || h.success === false
+      if (statusFilter === 'failed' && !failed) return false
+      if (statusFilter === 'success' && failed) return false
+    }
+    if (activityFilter !== 'all' && h.kind === 'sql') {
+      const ak = h.activityKind ?? 'query'
+      if (ak !== activityFilter) return false
+    }
+    if (timeFilter !== 'all') {
+      const nowSecs = Date.now() / 1000
+      const windowSecs = timeFilter === '1h' ? 3600 : timeFilter === '24h' ? 86400 : 86400 * 7
+      if (h.ts == null || nowSecs - h.ts > windowSecs) return false
+    }
+    if (q) {
+      const needle = q.toLowerCase()
+      const hit =
+        h.text.toLowerCase().includes(needle) ||
+        h.target.toLowerCase().includes(needle) ||
+        (h.error?.toLowerCase().includes(needle) ?? false)
+      if (!hit) return false
+    }
     return true
   })
+
   const promptRows = (promptItems ?? []).filter(p =>
     !q || p.text.toLowerCase().includes(q.toLowerCase()) || p.target.toLowerCase().includes(q.toLowerCase()),
   )
+
+  async function executeRollback() {
+    if (!rollbackRow?.rollbackSql || rollbackBusy) return
+    const sql = rollbackRow.rollbackSql
+    const targetConnId = activeConnId ?? rollbackRow.target
+    setRollbackBusy(true)
+    setRollbackMsg(null)
+    try {
+      const outcome = await guard.runGuarded(
+        {
+          connId: targetConnId,
+          connName: activeConnName ?? rollbackRow.target,
+          actionLabel: t('historyExt.rollbackGuardAction'),
+          risk: 'high',
+          readOnly: activeReadOnly,
+          isProduction: activeIsProduction,
+          savePassword: activeSavePassword,
+        },
+        async () => {
+          if (onExecuteRollback) {
+            await onExecuteRollback(sql, rollbackRow)
+          } else {
+            await runQuery(targetConnId, sql)
+          }
+        },
+      )
+      if (!outcome.executed) return
+      setRollbackRow(null)
+      setRollbackMsg({ kind: 'ok', text: t('historyExt.rollbackDone') })
+    } catch (e) {
+      setRollbackMsg({ kind: 'err', text: dbErrMsg(e) })
+    } finally {
+      setRollbackBusy(false)
+    }
+  }
+
+  const selectStyle: React.CSSProperties = {
+    height: 26,
+    padding: '0 26px 0 8px',
+    borderRadius: 7,
+    border: '1px solid var(--border-hairline)',
+    backgroundColor: 'var(--surface-sunken)',
+    color: 'var(--text-secondary)',
+    fontSize: 11,
+    flex: 1,
+    minWidth: 0,
+  }
+
   const emptyList = (
     <div className="col" style={{ alignItems: 'center', justifyContent: 'center', padding: '30px 0', gap: 8, color: 'var(--text-faint)' }}>
       <Icon name="search" size={22} /><span style={{ fontSize: 12.5 }}>{t('panels.noHistory')}</span>
     </div>
   )
-  // No active connection → empty panel with a "connect first" hint (req 2).
+
   if (noActiveConnection) {
     return (
       <PanelShell icon="history" title={t('panels.historyTitle')} sub={t('panels.historySub')} onClose={onClose}
@@ -249,6 +385,7 @@ export function HistoryPanel({ onClose, onAddSnippet, items, onClear, onInsert, 
       </PanelShell>
     )
   }
+
   return (
     <PanelShell icon="history" title={t('panels.historyTitle')} sub={t('panels.historySub')} onClose={onClose}
       actions={<IconBtn name="download" size={15} variant="bare" title={t('panels.export')} />}>
@@ -264,34 +401,100 @@ export function HistoryPanel({ onClose, onAddSnippet, items, onClear, onInsert, 
           {q && <button className="icon-btn bare" style={{ width: 20, height: 20 }} onClick={() => setQ('')}><Icon name="x" size={12} /></button>}
         </div>
         {effectiveKind !== 'prompt' && (
-        <div className="row gap8">
-          {/* connection dropdown — scoped to the active kind/engine (req 3/4) */}
-          <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
-            <button onClick={() => setMenuOpen(o => !o)} className="row gap6"
-              style={{ width: '100%', height: 30, padding: '0 8px 0 10px', background: 'var(--surface-sunken)', border: `1px solid ${menuOpen ? 'var(--accent-border)' : 'var(--border-hairline)'}`, borderRadius: 9, color: 'var(--text-secondary)' }}>
-              {target === 'all'
-                ? <><Icon name="filter" size={12} style={{ color: 'var(--text-faint)' }} /><span style={{ fontSize: 12, fontWeight: 500 }}>{t('panels.allConnections')}</span></>
-                : <>{byName[target] ? <ConnGlyph conn={byName[target]} size={16} radius={5} /> : null}<span className="ell" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>{target}</span></>}
-              <span className="grow" />
-              <Icon name="chevron-down" size={13} style={{ color: 'var(--text-faint)', transition: 'transform .15s', transform: menuOpen ? 'rotate(180deg)' : 'none' }} />
-            </button>
-            {menuOpen && (
-              <>
-                <div style={{ position: 'fixed', inset: 0, zIndex: 40 }} onClick={() => setMenuOpen(false)} />
-                <div className="pop-in" style={{ position: 'absolute', top: 34, left: 0, right: 0, zIndex: 50, background: 'var(--surface-elevated)', border: '1px solid var(--border-hairline-alt)', borderRadius: 10, boxShadow: 'var(--shadow-dropdown)', padding: 5, maxHeight: 260, overflowY: 'auto' }}>
-                  <MenuItem active={target === 'all'} onClick={() => { setTarget('all'); setMenuOpen(false) }} icon="filter" label={t('panels.allConnections')} count={scopedItems.length} />
-                  {targets.map(t2 => {
-                    const conn = byName[t2.name]
-                    const n = scopedItems.filter(h => h.target === t2.name).length
-                    return <MenuItem key={t2.name} active={target === t2.name} onClick={() => { setTarget(t2.name); setMenuOpen(false) }} conn={conn} kind={t2.kind} label={t2.name} count={n} />
-                  })}
-                </div>
-              </>
+          <div className="col gap6">
+            <div className="row gap8">
+              <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
+                <button onClick={() => setMenuOpen(o => !o)} className="row gap6"
+                  style={{ width: '100%', height: 30, padding: '0 8px 0 10px', background: 'var(--surface-sunken)', border: `1px solid ${menuOpen ? 'var(--accent-border)' : 'var(--border-hairline)'}`, borderRadius: 9, color: 'var(--text-secondary)' }}>
+                  {target === 'all'
+                    ? <><Icon name="filter" size={12} style={{ color: 'var(--text-faint)' }} /><span style={{ fontSize: 12, fontWeight: 500 }}>{t('panels.allConnections')}</span></>
+                    : <>{byName[target] ? <ConnGlyph conn={byName[target]} size={16} radius={5} /> : null}<span className="ell" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>{target}</span></>}
+                  <span className="grow" />
+                  <Icon name="chevron-down" size={13} style={{ color: 'var(--text-faint)', transition: 'transform .15s', transform: menuOpen ? 'rotate(180deg)' : 'none' }} />
+                </button>
+                {menuOpen && (
+                  <>
+                    <div style={{ position: 'fixed', inset: 0, zIndex: 40 }} onClick={() => setMenuOpen(false)} />
+                    <div className="pop-in" style={{ position: 'absolute', top: 34, left: 0, right: 0, zIndex: 50, background: 'var(--surface-elevated)', border: '1px solid var(--border-hairline-alt)', borderRadius: 10, boxShadow: 'var(--shadow-dropdown)', padding: 5, maxHeight: 260, overflowY: 'auto' }}>
+                      <MenuItem active={target === 'all'} onClick={() => { setTarget('all'); setMenuOpen(false) }} icon="filter" label={t('panels.allConnections')} count={scopedItems.length} />
+                      {targets.map(t2 => {
+                        const conn = byName[t2.name]
+                        const n = scopedItems.filter(h => h.target === t2.name).length
+                        return <MenuItem key={t2.name} active={target === t2.name} onClick={() => { setTarget(t2.name); setMenuOpen(false) }} conn={conn} kind={t2.kind} label={t2.name} count={n} />
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+            {/* WU-08 enhanced filters: status / activity kind / time window */}
+            {hasSqlRows && (
+              <div className="row gap6" data-testid="history-ext-filters">
+                <select
+                  aria-label={t('historyExt.filterStatus')}
+                  data-testid="history-filter-status"
+                  value={statusFilter}
+                  onChange={e => setStatusFilter(e.target.value as typeof statusFilter)}
+                  style={selectStyle}
+                >
+                  <option value="all">{t('historyExt.statusAll')}</option>
+                  <option value="success">{t('historyExt.statusSuccess')}</option>
+                  <option value="failed">{t('historyExt.statusFailed')}</option>
+                </select>
+                <select
+                  aria-label={t('historyExt.filterKind')}
+                  data-testid="history-filter-kind"
+                  value={activityFilter}
+                  onChange={e => setActivityFilter(e.target.value as typeof activityFilter)}
+                  style={selectStyle}
+                >
+                  <option value="all">{t('historyExt.kindAll')}</option>
+                  <option value="query">{t('historyExt.kind.query')}</option>
+                  <option value="data_change">{t('historyExt.kind.data_change')}</option>
+                  <option value="schema_change">{t('historyExt.kind.schema_change')}</option>
+                  <option value="import">{t('historyExt.kind.import')}</option>
+                  <option value="transfer">{t('historyExt.kind.transfer')}</option>
+                </select>
+                <select
+                  aria-label={t('historyExt.filterTime')}
+                  data-testid="history-filter-time"
+                  value={timeFilter}
+                  onChange={e => setTimeFilter(e.target.value as typeof timeFilter)}
+                  style={selectStyle}
+                >
+                  <option value="all">{t('historyExt.timeAll')}</option>
+                  <option value="1h">{t('historyExt.time1h')}</option>
+                  <option value="24h">{t('historyExt.time24h')}</option>
+                  <option value="7d">{t('historyExt.time7d')}</option>
+                </select>
+              </div>
             )}
           </div>
-        </div>
         )}
       </div>
+
+      {rollbackMsg && (
+        <div
+          role={rollbackMsg.kind === 'err' ? 'alert' : 'status'}
+          className="row gap6"
+          style={{
+            margin: '8px 10px 0',
+            padding: '7px 10px',
+            borderRadius: 8,
+            fontSize: 11.5,
+            background: rollbackMsg.kind === 'err' ? 'var(--danger-soft)' : 'var(--surface-subtle)',
+            color: rollbackMsg.kind === 'err' ? 'var(--danger-fg)' : 'var(--text-primary)',
+            border: '1px solid var(--border-hairline)',
+          }}
+        >
+          <Icon name={rollbackMsg.kind === 'err' ? 'alert-triangle' : 'check'} size={13} />
+          <span className="grow">{rollbackMsg.text}</span>
+          <button type="button" className="icon-btn bare" style={{ width: 18, height: 18 }} onClick={() => setRollbackMsg(null)}>
+            <Icon name="x" size={11} />
+          </button>
+        </div>
+      )}
+
       {/* list */}
       <div className="grow" style={{ overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
         {effectiveKind === 'prompt' ? (
@@ -304,39 +507,141 @@ export function HistoryPanel({ onClose, onAddSnippet, items, onClear, onInsert, 
                   <span className="chip mono">{p.outcome}</span>
                 </div>
                 <span className="ell" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{p.text}</span>
-                <span className="ell mono" style={{ fontSize: 9.5, color: 'var(--text-faint)' }}>{p.when} · {p.dur}</span>
               </div>
-              <span className="chip">{p.source === 'task' ? '定时' : '对话'}</span>
             </div>
           )) : emptyList
         ) : (
-          rows.length ? rows.map(h => <HistoryRow key={h.id} h={h} onSave={setSaveRow} onInsert={onInsert} canInsert={canInsert} canInsertEditor={canInsertEditor} onDelete={onDelete} />) : emptyList
+          rows.length ? rows.map(h => (
+            <HistoryRow
+              key={h.id}
+              h={h}
+              onSave={setSaveRow}
+              onInsert={onInsert}
+              canInsert={canInsert}
+              canInsertEditor={canInsertEditor}
+              onDelete={onDelete}
+              onRollback={h.rollbackSql ? setRollbackRow : undefined}
+            />
+          )) : emptyList
         )}
       </div>
-      {/* footer count */}
-      <div className="row gap6" style={{ padding: '8px 12px', borderTop: '1px solid var(--border-hairline)', fontSize: 11, color: 'var(--text-faint)' }}>
-        <Icon name="history" size={12} /> {t('panels.showingCount', { shown: effectiveKind === 'prompt' ? promptRows.length : rows.length, total: effectiveKind === 'prompt' ? (promptItems ?? []).length : scopedItems.length })}
-        {(target !== 'all' || q) && <button className="btn btn-ghost sm" style={{ height: 22, padding: '0 8px', fontSize: 11 }} onClick={() => { setTarget('all'); setQ('') }}>{t('panels.clearFilters')}</button>}
-        <span className="grow" />
-        {onPruneOrphans && orphanIds.length > 0 && (
-          <button className="btn btn-ghost sm" style={{ height: 22, padding: '0 8px', fontSize: 11, color: 'var(--text-tertiary)' }} title={t('panels.pruneOrphansHint')} onClick={() => setConfirmPrune(true)}>
-            <Icon name="trash-2" size={12} /> {t('panels.pruneOrphans', { count: orphanIds.length })}
-          </button>
-        )}
-        {onClear && historyItems.length > 0 && (
-          <button className="btn btn-ghost sm" style={{ height: 22, padding: '0 8px', fontSize: 11, color: 'var(--danger-fg)' }} onClick={() => setConfirmClear(true)}>
-            {t('panels.clearHistory')}
-          </button>
-        )}
-      </div>
-      {saveRow && <SaveSnippetModal row={saveRow} onClose={() => setSaveRow(null)} onSave={(s) => { onAddSnippet && onAddSnippet(s as Snippet); setSaveRow(null) }} />}
+
+      {/* footer */}
+      {(onClear && historyItems.length > 0) || (onPruneOrphans && orphanIds.length > 0) ? (
+        <div className="row gap6" style={{ padding: '8px 12px', borderTop: '1px solid var(--border-hairline)', justifyContent: 'space-between', alignItems: 'center' }}>
+          {onPruneOrphans && orphanIds.length > 0 ? (
+            <Btn variant="ghost" size="sm" icon="broom" onClick={() => setConfirmPrune(true)}>
+              {t('panels.pruneOrphans', { count: orphanIds.length })}
+            </Btn>
+          ) : <span />}
+          {onClear && historyItems.length > 0 && (
+            <Btn variant="ghost" size="sm" icon="trash-2" onClick={() => setConfirmClear(true)}>
+              {t('panels.clearHistory')}
+            </Btn>
+          )}
+        </div>
+      ) : null}
+
+      {saveRow && (
+        <SaveSnippetModal
+          row={saveRow}
+          onClose={() => setSaveRow(null)}
+          onSave={s => {
+            onAddSnippet?.({ ...s, id: 'sn-' + Date.now() })
+            setSaveRow(null)
+          }}
+        />
+      )}
+
+      {rollbackRow && rollbackRow.rollbackSql && (
+        <div
+          data-modal-backdrop="true"
+          data-testid="history-rollback-modal"
+          onClick={() => !rollbackBusy && setRollbackRow(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 110,
+            background: 'var(--backdrop-bg)',
+            backdropFilter: 'blur(3px)',
+            display: 'grid',
+            placeItems: 'center',
+            padding: 16,
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('historyExt.rollbackPreviewTitle')}
+            className="pop-in col"
+            onClick={e => e.stopPropagation()}
+            style={{
+              width: 520,
+              maxWidth: '100%',
+              background: 'var(--surface-card)',
+              border: '1px solid var(--border-hairline)',
+              borderRadius: 16,
+              boxShadow: 'var(--shadow-window)',
+              overflow: 'hidden',
+            }}
+          >
+            <div className="row" style={{ justifyContent: 'space-between', padding: '14px 16px', borderBottom: '1px solid var(--border-hairline)' }}>
+              <div className="row gap8">
+                <Icon name="rotate-ccw" size={15} style={{ color: 'var(--danger-fg)' }} />
+                <span style={{ fontSize: 14, fontWeight: 700 }}>{t('historyExt.rollbackPreviewTitle')}</span>
+              </div>
+              <IconBtn name="x" size={15} variant="bare" onClick={() => setRollbackRow(null)} />
+            </div>
+            <div className="col gap8" style={{ padding: '12px 16px' }}>
+              <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>
+                {t('historyExt.rollbackPreviewHint')}
+              </span>
+              <pre
+                className="mono scrollon"
+                data-testid="history-rollback-sql"
+                style={{
+                  margin: 0,
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: '1px solid var(--border-hairline)',
+                  background: 'var(--surface-sunken)',
+                  color: 'var(--text-primary)',
+                  fontSize: 12,
+                  lineHeight: 1.55,
+                  maxHeight: 220,
+                  overflow: 'auto',
+                  whiteSpace: 'pre-wrap',
+                }}
+              >
+                {rollbackRow.rollbackSql}
+              </pre>
+            </div>
+            <div className="row gap8" style={{ padding: '10px 16px 14px', justifyContent: 'flex-end', borderTop: '1px solid var(--border-hairline)' }}>
+              <Btn variant="ghost" size="sm" onClick={() => setRollbackRow(null)} disabled={rollbackBusy}>
+                {t('panels.cancel')}
+              </Btn>
+              <Btn
+                variant="danger"
+                size="sm"
+                icon="rotate-ccw"
+                testId="history-rollback-confirm"
+                disabled={rollbackBusy}
+                onClick={() => void executeRollback()}
+              >
+                {t('historyExt.rollbackExecute')}
+              </Btn>
+            </div>
+          </section>
+        </div>
+      )}
+
       {confirmClear && (
         <ConfirmModal
           title={t('panels.clearHistoryTitle')}
           message={t('panels.clearHistoryMsg')}
           confirmLabel={t('panels.clearHistory')}
           danger
-          onConfirm={() => { setConfirmClear(false); onClear?.() }}
+          onConfirm={() => { onClear?.(); setConfirmClear(false) }}
           onCancel={() => setConfirmClear(false)}
         />
       )}
@@ -346,7 +651,7 @@ export function HistoryPanel({ onClose, onAddSnippet, items, onClear, onInsert, 
           message={t('panels.pruneOrphansMsg', { count: orphanIds.length })}
           confirmLabel={t('panels.pruneOrphans', { count: orphanIds.length })}
           danger
-          onConfirm={() => { setConfirmPrune(false); onPruneOrphans?.(orphanIds) }}
+          onConfirm={() => { onPruneOrphans?.(orphanIds); setConfirmPrune(false) }}
           onCancel={() => setConfirmPrune(false)}
         />
       )}

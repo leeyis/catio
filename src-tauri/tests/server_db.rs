@@ -336,3 +336,84 @@ async fn server_passes_through_structured_db_error() {
     assert_eq!(body["kind"], json!("NotFound"), "body={body}");
     assert!(body["details"].is_object(), "missing details object: {body}");
 }
+
+#[tokio::test]
+async fn server_db_search_and_enhanced_history_filtering_work_end_to_end() {
+    let (cl, base) = authed().await;
+    let conn = connect_mem(&cl, &base).await;
+
+    let (st, _) = invoke(&cl, &base, "db_query", json!({
+        "connId": conn,
+        "sql": "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"
+    })).await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(&cl, &base, "db_query", json!({
+        "connId": conn,
+        "sql": "INSERT INTO items (id, label) VALUES (1, 'needle-alpha'), (2, 'other-beta')"
+    })).await;
+    assert_eq!(st, 200);
+    // Deliberate error query -> recorded in history with success=false and sanitized error.
+    let (st, _) = invoke(&cl, &base, "db_query", json!({
+        "connId": conn,
+        "sql": "SELECT * FROM missing_table_xyz"
+    })).await;
+    assert_eq!(st, 400);
+
+    // Dual-mode search over HTTP /api/invoke.
+    let (st, data_res) = invoke(&cl, &base, "db_search_data", json!({
+        "connId": conn,
+        "schema": "main",
+        "keyword": "needle-alpha",
+        "limitPerTable": 10,
+        "executionId": "srv-search-1"
+    })).await;
+    assert_eq!(st, 200, "{data_res}");
+    assert_eq!(data_res["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(data_res["hits"][0]["table"], "items");
+
+    let (st, struct_res) = invoke(&cl, &base, "db_search_structure", json!({
+        "connId": conn,
+        "schema": "main",
+        "keyword": "label"
+    })).await;
+    assert_eq!(st, 200, "{struct_res}");
+    assert!(struct_res["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|it| it["objectName"] == "items" && it["columnName"] == "label"));
+
+    // Filtered history: failed only.
+    let (st, failed_hist) = invoke(&cl, &base, "db_history", json!({
+        "filter": { "status": "failed" }
+    })).await;
+    assert_eq!(st, 200, "{failed_hist}");
+    let failed_arr = failed_hist.as_array().unwrap();
+    assert!(!failed_arr.is_empty());
+    assert!(failed_arr.iter().all(|h| h["success"] == false));
+
+    // Apply an edit with originalCells -> history records data_change + rollbackSql!
+    let (st, _) = invoke(&cl, &base, "db_apply_edits", json!({
+        "connId": conn,
+        "reqs": [{
+            "schema": "main",
+            "table": "items",
+            "kind": "update",
+            "pk": [["id", 1]],
+            "cells": [["label", "updated-alpha"]],
+            "binaryPkColumns": [],
+            "originalCells": [["id", 1], ["label", "needle-alpha"]]
+        }]
+    })).await;
+    assert_eq!(st, 200);
+
+    let (st, dml_hist) = invoke(&cl, &base, "db_history", json!({
+        "filter": { "activityKind": "data_change" }
+    })).await;
+    assert_eq!(st, 200, "{dml_hist}");
+    let dml_arr = dml_hist.as_array().unwrap();
+    assert!(
+        dml_arr.iter().any(|h| h["rollbackSql"].as_str().is_some_and(|s| s.contains("needle-alpha"))),
+        "expected rollbackSql in data_change history, got: {dml_hist}"
+    );
+}

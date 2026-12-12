@@ -32,4 +32,14 @@ describe('tabPersistence', () => {
     saveOpenTabs([{ id: 't1', kind: 'terminal', connId: 'live-h:22-u', title: 'h' }], 'dropped-active')
     expect(restoreOpenTabs()!.activeTab).toBe('t1')
   })
+
+  it('respects autoRestoreWorkspace=false preference unless overridden', async () => {
+    const { setPrefs } = await import('./preferences')
+    localStorage.setItem('catio-connections', JSON.stringify([{ id: 'live-h:22-u', name: 'h', host: 'h', port: 22, user: 'u', auth: { method: 'password' } }]))
+    saveOpenTabs([{ id: 't1', kind: 'terminal', connId: 'live-h:22-u', title: 'h' }], 't1')
+    setPrefs({ autoRestoreWorkspace: false })
+    expect(restoreOpenTabs()).toBeNull()
+    expect(restoreOpenTabs({ ignorePreference: true })?.activeTab).toBe('t1')
+    setPrefs({ autoRestoreWorkspace: true })
+  })
 })

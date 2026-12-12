@@ -77,4 +77,41 @@ describe('ImportConnectionsModal', () => {
     uploadFile('data-sources.json', 'not json at all')
     expect(await screen.findByText(/无法解析该文件/)).toBeTruthy()
   })
+
+  it('renders all 6 supported client tools and decrypts encrypted backup with selective checkbox preview', async () => {
+    const { exportEncryptedBackup } = await import('../../services/connectionImport')
+    wrap(<ImportConnectionsModal onClose={() => {}} />)
+    for (const label of ['DBeaver', 'Navicat', 'DataGrip', 'Another Redis Desktop Manager', 'RDM', 'SQLark']) {
+      expect(screen.getByText(label)).toBeTruthy()
+    }
+
+    const encrypted = await exportEncryptedBackup(
+      [
+        { id: 'p1', name: 'backup-pg', dbType: 'postgres', engineId: 'postgres', host: 'pg.local', port: 5432, user: 'app' },
+        { id: 'p2', name: 'backup-redis', dbType: 'redis', engineId: 'redis', host: 'redis.local', port: 6379, user: '' },
+      ],
+      'secret-pass-42',
+    )
+    const backupInput = screen.getByTestId('import-backup-file-input') as HTMLInputElement
+    fireEvent.change(backupInput, { target: { files: [new File([encrypted], 'my.catio-backup', { type: 'application/json' })] } })
+
+    const passInput = await screen.findByTestId('backup-passphrase-input')
+    // Wrong passphrase shows explicit error
+    fireEvent.change(passInput, { target: { value: 'wrong-pass' } })
+    fireEvent.click(screen.getByTestId('backup-decrypt-btn'))
+    expect(await screen.findByText(/口令错误|无法解密/)).toBeTruthy()
+
+    // Correct passphrase previews both items and allows unchecking one before import
+    fireEvent.change(passInput, { target: { value: 'secret-pass-42' } })
+    fireEvent.click(screen.getByTestId('backup-decrypt-btn'))
+    expect(await screen.findByText('backup-pg')).toBeTruthy()
+    expect(screen.getByText('backup-redis')).toBeTruthy()
+
+    // Uncheck backup-redis so only backup-pg is imported
+    fireEvent.click(screen.getByText('backup-redis'))
+    fireEvent.click(screen.getByText('导入 1 条'))
+    await waitFor(() => expect(h.saveDbConnection).toHaveBeenCalledTimes(1))
+    expect(h.saveDbConnection.mock.calls[0][0].name).toBe('backup-pg')
+    expect(h.saveDbConnection.mock.calls[0][0].needsAuth).toBe(true)
+  })
 })

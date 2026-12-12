@@ -32,6 +32,8 @@ pub mod transport;
 pub mod safety;
 pub mod large_value;
 pub mod dml_preview;
+pub mod sql_library;
+pub mod db_search;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

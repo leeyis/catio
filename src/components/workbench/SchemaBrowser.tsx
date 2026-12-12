@@ -1,5 +1,7 @@
 import { MetadataSearch } from './MetadataSearch'
 import { LazyTableColumns } from './LazyTableColumns'
+import { SqlLibraryTree } from './SqlLibraryTree'
+import type { SqlLibraryFile } from '../../services/db'
 /* ported from ref-ui/_extract/blob7.txt — verbatim per plan T1-T7; live multi-schema tree wired in E-series */
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -88,12 +90,27 @@ export interface SchemaBrowserProps {
   onToggleCollapse?: () => void
   /** 点击底栏连接状态条时打开当前连接的编辑弹窗（可直达 `transport` 页签）。 */
   onEditConnection?: (tab?: 'basic' | 'transport' | 'ssl' | 'safety') => void
+  /** WU-08: Explorer mode (`objects` | `library`), persisted per connection. */
+  explorerMode?: 'objects' | 'library'
+  onExplorerModeChange?: (mode: 'objects' | 'library') => void
+  /** WU-08: Open a SQL library file in a query tab. */
+  onOpenSqlFile?: (file: SqlLibraryFile) => void
+  /** WU-08: Surface loaded SQL library files for ⌘K quick open. */
+  onSqlFilesLoaded?: (files: SqlLibraryFile[]) => void
+  /** WU-08: Open Dual-Mode Full-DB Search modal from Schema menu. */
+  onOpenDbSearch?: (schema: string) => void
 }
 
-export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespace, onPick, onPickObject, onPin, onPinObject, active, onNewQuery, onOpenER, onOpenCompare, onOpenCommands, onNewObjectTemplate, onRefresh, onObjectAdmin, onTransferData, onExportDatabase, schemas, conn, live, refreshing, loading, collapsed, onToggleCollapse, onEditConnection, sqlActive, canSqlConsole = true, canEr = true, canStructureEdit = true, canViews = true, canFunctions = true, canDataCompare = true }: SchemaBrowserProps) {
+export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespace, onPick, onPickObject, onPin, onPinObject, active, onNewQuery, onOpenER, onOpenCompare, onOpenCommands, onNewObjectTemplate, onRefresh, onObjectAdmin, onTransferData, onExportDatabase, schemas, conn, live, refreshing, loading, collapsed, onToggleCollapse, onEditConnection, explorerMode: controlledMode, onExplorerModeChange, onOpenSqlFile, onSqlFilesLoaded, onOpenDbSearch, sqlActive, canSqlConsole = true, canEr = true, canStructureEdit = true, canViews = true, canFunctions = true, canDataCompare = true }: SchemaBrowserProps) {
   const { t } = useTranslation()
   const D = useData()
   const guard = useWriteGuard()
+  const [uncontrolledMode, setUncontrolledMode] = useState<'objects' | 'library'>('objects')
+  const explorerMode = controlledMode ?? uncontrolledMode
+  const setExplorerMode = (mode: 'objects' | 'library') => {
+    setUncontrolledMode(mode)
+    onExplorerModeChange?.(mode)
+  }
   // Live path: render every supplied namespace; mock path: the single seeded schema (pixel-identical).
   const namespaces: SchemaNamespace[] = schemas ?? D.schema.schemas
   const [q, setQ] = useState('')
@@ -177,7 +194,30 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
   return (
     <div className="col db-explorer" style={{ width, flex: 'none', borderRight: '1px solid var(--border-hairline)' }}>
       <div className="db-explorer-caption"><Icon name="database" size={12}/>{t('dbviews.workspace.explorer')}
-        {onOpenCommands&&<button type="button" className="icon-btn bare db-explorer-commands" data-testid="wb-commands" aria-label={t('dbviews.commands')} title={`${t('dbviews.commands')} · Ctrl / ⌘ + Shift + P`} aria-keyshortcuts="Control+Shift+P Meta+Shift+P" onClick={onOpenCommands}><Icon name="command" size={13}/></button>}
+        {onOpenCommands&&<button type="button" className="icon-btn bare db-explorer-commands" data-testid="wb-commands" aria-label={t('dbviews.commands')} title={`${t('dbviews.commands')} · Ctrl / ⌘ + K / Shift + P`} aria-keyshortcuts="Control+K Meta+K Control+Shift+P Meta+Shift+P" onClick={onOpenCommands}><Icon name="command" size={13}/></button>}
+      </div>
+      {/* Compact Objects | SQL Library switcher (WU-08) */}
+      <div className="exp-seg" role="tablist" aria-label={t('sqlLib.switcherLabel')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={explorerMode === 'objects'}
+          data-testid="explorer-seg-objects"
+          className={explorerMode === 'objects' ? 'on' : ''}
+          onClick={() => setExplorerMode('objects')}
+        >
+          {t('sqlLib.tabObjects')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={explorerMode === 'library'}
+          data-testid="explorer-seg-library"
+          className={explorerMode === 'library' ? 'on' : ''}
+          onClick={() => setExplorerMode('library')}
+        >
+          {t('sqlLib.tabLibrary')}
+        </button>
       </div>
       {/* header */}
       <div className="row" style={{ padding: '10px 10px 8px', justifyContent: 'space-between' }}>
@@ -238,6 +278,17 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
           </button>
         </div>
       )}
+      {/* Mode switch: SQL Library vs Object Tree */}
+      {explorerMode === 'library' ? (
+        <SqlLibraryTree
+          connId={connId}
+          connName={headerName}
+          defaultSchema={visibleNamespaces[0]?.name ?? namespaces[0]?.name}
+          onOpenFile={file => onOpenSqlFile?.(file)}
+          onFilesLoaded={onSqlFilesLoaded}
+        />
+      ) : (
+      <>
       {/* search + schema/database visibility filter */}
       <div className="row gap6" style={{ margin: '0 10px 8px', position: 'relative' }}>
         <div className="row gap6" style={{ flex: 1, minWidth: 0, height: 30, padding: '0 9px', background: 'var(--surface-sunken)', border: '1px solid var(--border-hairline)', borderRadius: 9 }}>
@@ -312,12 +363,14 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
           </div>
         ) : visibleNamespaces.map(ns => (
           <SchemaNode key={ns.name} connId={connId} engine={conn?.engineId??conn?.engine} ownerKey={JSON.stringify([connId ?? connKey,visible,!globalSearch])} ns={ns} query={query} active={active} onPick={onPick} onPickObject={onPickObject} onPin={onPin} onPinObject={onPinObject} live={!!live}
-            onNewQuery={onNewQuery} onOpenER={onOpenER} onOpenCompare={onOpenCompare} onNewObjectTemplate={onNewObjectTemplate} onRefresh={onRefresh} onObjectAdmin={onObjectAdmin} onTransferData={onTransferData} onExportDatabase={onExportDatabase}
+            onNewQuery={onNewQuery} onOpenER={onOpenER} onOpenCompare={onOpenCompare} onOpenDbSearch={onOpenDbSearch} onNewObjectTemplate={onNewObjectTemplate} onRefresh={onRefresh} onObjectAdmin={onObjectAdmin} onTransferData={onTransferData} onExportDatabase={onExportDatabase}
             sqlActive={sqlActive} canSqlConsole={canSqlConsole} canEr={canEr} canStructureEdit={canStructureEdit}
             canViews={canViews} canFunctions={canFunctions} canDataCompare={canDataCompare} onLoadNamespace={onLoadNamespace} />
         ))}
         </div>
       </div>
+      </>
+      )}
       {/* footer */}
       <button
         type="button"
@@ -354,6 +407,7 @@ interface SchemaNodeProps {
   onNewQuery: (schema?: string) => void
   onOpenER: (schema?: string) => void
   onOpenCompare?: () => void
+  onOpenDbSearch?: (schema: string) => void
   onNewObjectTemplate?: (schema: string, kind: 'table' | 'view') => void
   onRefresh?: () => void
   onObjectAdmin?: (op: 'drop' | 'rename' | 'truncate' | 'duplicate', objectType: 'TABLE' | 'VIEW', schema: string, name: string) => void
@@ -369,7 +423,7 @@ interface SchemaNodeProps {
 }
 
 /** One schema namespace rendered as a collapsible DB tree node (Tables / Views / Functions). */
-function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active, onPick, onPickObject, onPin, onPinObject, live, onNewQuery, onOpenER, onOpenCompare, onNewObjectTemplate, onRefresh, onObjectAdmin, onTransferData, onExportDatabase, sqlActive, canSqlConsole, canEr, canStructureEdit, canViews, canFunctions, canDataCompare }: SchemaNodeProps) {
+function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active, onPick, onPickObject, onPin, onPinObject, live, onNewQuery, onOpenER, onOpenCompare, onOpenDbSearch, onNewObjectTemplate, onRefresh, onObjectAdmin, onTransferData, onExportDatabase, sqlActive, canSqlConsole, canEr, canStructureEdit, canViews, canFunctions, canDataCompare }: SchemaNodeProps) {
   const { t } = useTranslation()
   const D = useData()
   // Schemas start COLLAPSED — a freshly-connected DB shows nothing expanded until the
@@ -397,6 +451,7 @@ function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active
     ...(canSqlConsole ? [{ icon: 'terminal', label: t('workbench.newQuery'), action: () => onNewQuery(ns.name) }] : []),
     ...(canEr ? [{ icon: 'network', label: t('workbench.erDiagram'), action: () => onOpenER(ns.name) }] : []),
     ...(live&&canSqlConsole&&canDataCompare&&onOpenCompare ? [{ icon:'git-compare', label:t('compare.title'), testId:'wb-compare', action:onOpenCompare }] : []),
+    ...(live&&onOpenDbSearch ? [{ icon: 'search', label: t('dbSearch.menuEntry'), testId: 'wb-db-search', action: () => onOpenDbSearch(ns.name) }] : []),
     ...(canStructureEdit && onNewObjectTemplate ? [
       { icon: 'table-2', label: t('workbench.newTable'), action: () => onNewObjectTemplate(ns.name, 'table') },
       ...(canViews ? [{ icon: 'eye', label: t('workbench.newView'), action: () => onNewObjectTemplate(ns.name, 'view') }] : []),

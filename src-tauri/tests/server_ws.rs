@@ -205,3 +205,74 @@ async fn ws_owned_sink_isolates_db_liveness_between_non_admin_users() {
     bob_ws.send(Message::Text(json!({ "type": "ping" }).to_string())).await.unwrap();
     assert_eq!(recv_json(&mut bob_ws).await["type"], "pong");
 }
+
+#[tokio::test]
+async fn ws_owned_sink_isolates_sql_file_changed_events_between_non_admin_users() {
+    let host = start().await;
+    let _admin_cookie = bootstrap_cookie(&host).await;
+    let (alice_http, alice_cookie) = register_and_cookie(&host, "alice_sql").await;
+    let (_bob_http, bob_cookie) = register_and_cookie(&host, "bob_sql").await;
+
+    let mut alice_req = format!("ws://{host}/ws").into_client_request().unwrap();
+    alice_req.headers_mut().insert(COOKIE, alice_cookie.parse().unwrap());
+    let (mut alice_ws, _) = tokio_tungstenite::connect_async(alice_req).await.expect("alice ws");
+
+    let mut bob_req = format!("ws://{host}/ws").into_client_request().unwrap();
+    bob_req.headers_mut().insert(COOKIE, bob_cookie.parse().unwrap());
+    let (mut bob_ws, _) = tokio_tungstenite::connect_async(bob_req).await.expect("bob ws");
+
+    // Both subscribe to the SAME fixed `db://sql-file-changed` topic.
+    for (ws, sub_id) in [(&mut alice_ws, "sub-a"), (&mut bob_ws, "sub-b")] {
+        ws.send(Message::Text(json!({
+            "type": "sub",
+            "id": sub_id,
+            "topic": "db://sql-file-changed"
+        }).to_string())).await.unwrap();
+        let ack = recv_json(ws).await;
+        assert_eq!(ack["ok"], true, "sub must succeed: {ack}");
+    }
+
+    // Alice starts watching her locked sandboxed sql_library (no custom dir allowed).
+    let watch_res = alice_http
+        .post(format!("http://{host}/api/invoke"))
+        .json(&json!({ "cmd": "db_sql_lib_watch_dir", "args": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(watch_res.status().as_u16(), 200);
+
+    // Alice saves a file -> emits db://sql-file-changed through OwnedWsEventSink.
+    let save_res = alice_http
+        .post(format!("http://{host}/api/invoke"))
+        .json(&json!({
+            "cmd": "db_sql_lib_save_file",
+            "args": { "path": "audit/q1.sql", "content": "SELECT 1;" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_res.status().as_u16(), 200);
+
+    let alice_ev = tokio::time::timeout(std::time::Duration::from_secs(3), recv_json(&mut alice_ws))
+        .await
+        .expect("alice must receive her own db://sql-file-changed event");
+    assert_eq!(alice_ev["type"], "event", "{alice_ev}");
+    assert_eq!(alice_ev["topic"], "db://sql-file-changed", "{alice_ev}");
+    assert_eq!(alice_ev["payload"]["path"], "audit/q1.sql", "{alice_ev}");
+
+    // Bob MUST NOT receive Alice's db://sql-file-changed event!
+    let bob_recv = tokio::time::timeout(std::time::Duration::from_millis(600), bob_ws.next()).await;
+    assert!(
+        bob_recv.is_err(),
+        "bob MUST NOT receive alice's db://sql-file-changed event, got: {bob_recv:?}"
+    );
+
+    // Stop watcher cleanly.
+    let stop_res = alice_http
+        .post(format!("http://{host}/api/invoke"))
+        .json(&json!({ "cmd": "db_sql_lib_watch_dir", "args": { "stop": true } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_res.status().as_u16(), 200);
+}

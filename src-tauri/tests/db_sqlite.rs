@@ -133,3 +133,78 @@ async fn sqlite_2mib_blob_chunked_sha256_and_disconnect_cleanup() {
         .unwrap_err();
     assert!(matches!(err, DbError::NotFound(_)), "expected NotFound after disconnect, got {err:?}");
 }
+
+#[tokio::test]
+async fn sqlite_dual_mode_search_data_structure_and_cancel() {
+    use catio_lib::db::manager::ConnManager;
+
+    let drv = connect(&mem_args()).await.expect("connect");
+    drv.query(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT, customer_code TEXT)",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE TABLE refunds (id INTEGER PRIMARY KEY, reason TEXT)",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "INSERT INTO orders (id, note, customer_code) VALUES (1, 'VIP20 promo', 'C100'), (2, 'VIP20 renewal', 'C101'), (3, 'regular', 'C102')",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "INSERT INTO refunds (id, reason) VALUES (1, 'VIP20 duplicate charge')",
+        0,
+    )
+    .await
+    .unwrap();
+
+    let mgr = ConnManager::default();
+    let conn_id = "conn-sqlite-search".to_string();
+    mgr.insert(conn_id.clone(), std::sync::Arc::from(drv)).await;
+
+    // 1. Data search finds hits across tables and respects limit_per_table budget.
+    let data_res = mgr
+        .search_data(&conn_id, Some("main"), "VIP20", None, 1, Some("search-1"))
+        .await
+        .expect("search_data");
+    assert!(!data_res.cancelled);
+    assert_eq!(data_res.hits.len(), 2);
+    let orders_hit = data_res.hits.iter().find(|h| h.table == "orders").unwrap();
+    assert_eq!(orders_hit.matched_rows, 1);
+    assert!(orders_hit.matched_columns.contains(&"note".to_string()));
+
+    // 2. Early cancel via `cancel_metadata` cancels `search_data` cleanly.
+    mgr.cancel_metadata(&conn_id, "search-cancel-1")
+        .await
+        .expect("cancel_metadata");
+    let cancelled = mgr
+        .search_data(
+            &conn_id,
+            Some("main"),
+            "VIP20",
+            None,
+            20,
+            Some("search-cancel-1"),
+        )
+        .await
+        .expect("cancelled search_data");
+    assert!(cancelled.cancelled);
+    assert!(cancelled.hits.is_empty());
+
+    // 3. Structure search finds both tables and columns across the database.
+    let struct_res = mgr
+        .search_structure(&conn_id, Some("main"), "customer_code", Some("struct-1"))
+        .await
+        .expect("search_structure");
+    assert!(!struct_res.cancelled);
+    assert!(struct_res
+        .items
+        .iter()
+        .any(|it| it.object_name == "orders" && it.column_name.as_deref() == Some("customer_code")));
+}

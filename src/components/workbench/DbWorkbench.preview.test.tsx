@@ -35,3 +35,35 @@ it('opens the same command palette from the explorer caption and keyboard withou
   expect(screen.getAllByRole('tab').map(tab=>tab.textContent)).toEqual(tabs)
 })
 it('keeps dotted, percent and same-named namespace tuples distinct',()=>{expect(tabIdOf.table('a.b','c')).not.toBe(tabIdOf.table('a','b.c'));expect(tabIdOf.table('a','%2E')).not.toBe(tabIdOf.table('a','.'));expect(tabIdOf.object('view','a.b','c')).not.toBe(tabIdOf.object('view','a','b.c'))})
+
+it('opens command palette on Ctrl+K with New Connection first, toggles Objects | SQL Library, and restores closed tabs on Ctrl+Shift+T', () => {
+  const onNewConn = vi.fn()
+  const ui = render(
+    <LanguageProvider>
+      <DataProvider>
+        <DbWorkbench conn={DATA.byId['d-orders']} workspaceTabId="wu08-test" onNewConnection={onNewConn} />
+      </DataProvider>
+    </LanguageProvider>,
+  )
+
+  // Ctrl+K opens unified command palette with New Connection as first option
+  fireEvent.keyDown(ui.container.querySelector('.db-workbench')!, { key: 'k', ctrlKey: true })
+  expect(screen.getByRole('dialog', { name: 'Database commands' })).toBeInTheDocument()
+  const options = screen.getAllByRole('option')
+  expect(options[0]).toHaveTextContent('New Connection')
+  fireEvent.keyDown(screen.getByTestId('db-command-palette-input'), { key: 'Escape' })
+  expect(screen.queryByRole('dialog')).toBeNull()
+
+  // Explorer switches between Objects and SQL Library
+  fireEvent.click(screen.getByTestId('explorer-seg-library'))
+  expect(screen.getByTestId('sql-library-panel')).toBeInTheDocument()
+  fireEvent.click(screen.getByTestId('explorer-seg-objects'))
+  expect(screen.queryByTestId('sql-library-panel')).toBeNull()
+
+  // Close orders tab -> Ctrl+Shift+T restores it
+  expect(screen.getByTestId('wbtab-table:public.orders')).toBeInTheDocument()
+  fireEvent.click(screen.getByTestId('wbtab-close-table:public.orders'))
+  expect(screen.queryByTestId('wbtab-table:public.orders')).toBeNull()
+  fireEvent.keyDown(ui.container.querySelector('.db-workbench')!, { key: 'T', ctrlKey: true, shiftKey: true })
+  expect(screen.getByTestId('wbtab-table:public.orders')).toBeInTheDocument()
+})

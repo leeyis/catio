@@ -523,3 +523,63 @@ async fn user_delete_immediately_invalidates_large_value_handles_and_tokens() {
     let admin_resp = admin.get(format!("{base}/api/db/large-value/{token}")).send().await.unwrap();
     assert_eq!(admin_resp.status().as_u16(), 404, "user_delete must immediately purge download tokens");
 }
+
+#[tokio::test]
+async fn web_sql_library_is_isolated_per_user_and_rejects_arbitrary_host_paths() {
+    let base = start().await;
+    let (alice, bob) = alice_and_bob(&base).await;
+
+    // 1. Alice saves a SQL file in her sandboxed library.
+    let (st, saved) = invoke(&alice, &base, "db_sql_lib_save_file", json!({
+        "path": "daily/alice_secret.sql",
+        "content": "SELECT 'ALICE_ONLY_TOKEN';",
+        "connectionName": "alice-pg",
+        "schema": "public"
+    })).await;
+    assert_eq!(st, 200, "alice save_file failed: {saved}");
+    assert_eq!(saved["path"], "daily/alice_secret.sql");
+
+    // 2. Bob lists and searches his own library -> MUST NOT see Alice's file or content.
+    let (st, bob_list) = invoke(&bob, &base, "db_sql_lib_list", json!({})).await;
+    assert_eq!(st, 200, "{bob_list}");
+    assert_eq!(bob_list["files"].as_array().unwrap().len(), 0, "bob must not see alice's sql files: {bob_list}");
+
+    let (st, bob_hits) = invoke(&bob, &base, "db_sql_lib_search_content", json!({
+        "keyword": "ALICE_ONLY_TOKEN"
+    })).await;
+    assert_eq!(st, 200, "{bob_hits}");
+    assert_eq!(bob_hits.as_array().unwrap().len(), 0, "bob must not search alice's sql files: {bob_hits}");
+
+    // 3. Web mode MUST reject arbitrary host paths on watch_dir, list, save_file, delete_file, and traversal paths.
+    for (cmd, payload) in [
+        ("db_sql_lib_watch_dir", json!({ "dir": "/etc" })),
+        ("db_sql_lib_list", json!({ "dir": "/tmp" })),
+        ("db_sql_lib_save_file", json!({ "dir": "/tmp", "path": "a.sql", "content": "SELECT 1" })),
+        ("db_sql_lib_save_file", json!({ "path": "../escape.sql", "content": "SELECT 1" })),
+        ("db_sql_lib_save_folder", json!({ "path": "../../escape" })),
+    ] {
+        let (st, body) = invoke(&alice, &base, cmd, payload).await;
+        assert_ne!(st, 200, "{cmd} must reject host/traversal path, got 200: {body}");
+    }
+
+    // 4. db_search_data / db_search_structure enforce connId ownership between Alice and Bob.
+    let (st, alice_conn_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{alice_conn_body}");
+    let alice_conn = alice_conn_body["connId"].as_str().unwrap().to_string();
+
+    let (st, body) = invoke(&bob, &base, "db_search_data", json!({
+        "connId": alice_conn,
+        "schema": "main",
+        "keyword": "test"
+    })).await;
+    assert_ne!(st, 200, "bob must not run db_search_data on alice's conn: {body}");
+
+    let (st, body) = invoke(&bob, &base, "db_search_structure", json!({
+        "connId": alice_conn,
+        "schema": "main",
+        "keyword": "test"
+    })).await;
+    assert_ne!(st, 200, "bob must not run db_search_structure on alice's conn: {body}");
+}

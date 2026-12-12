@@ -2588,6 +2588,7 @@ export default function App() {
                             density={density}
                             active={isShown}
                             workspaceTabId={tab.id}
+                            onNewConnection={() => openNewModal('db')}
                             onEditConnection={initialTab => {
                               const dbp = dbProfiles.find(p => p.id === tabConn.id)
                               if (dbp) editDbProfile(dbp, initialTab)
@@ -2658,6 +2659,11 @@ export default function App() {
                 noActiveConnection={!cur}
                 activeKind={cur ? (cur.kind === 'terminal' ? 'shell' : 'sql') : undefined}
                 activeEngine={cur && cur.kind === 'sql' ? curConn?.engine : undefined}
+                activeConnId={cur && cur.kind === 'sql' ? (listActiveDbConnections().find(a => a.profileId === cur.connId)?.connId ?? null) : null}
+                activeConnName={cur && cur.kind === 'sql' ? curConn?.name : undefined}
+                activeReadOnly={cur && cur.kind === 'sql' ? curConn?.readOnly : undefined}
+                activeIsProduction={cur && cur.kind === 'sql' ? curConn?.prod : undefined}
+                activeSavePassword={cur && cur.kind === 'sql' ? curConn?.savePassword : undefined}
                 onDelete={h => {
                   // Route the delete to the right store by kind: SQL queries live in
                   // the backend history file; shell commands live in localStorage.

@@ -24,7 +24,7 @@ it('owns Compare and ER in schema menus and commands in the explorer caption wit
   expect(screen.queryByRole('button',{name:'Data Compare'})).toBeNull()
   expect(screen.queryByRole('button',{name:'Database tools'})).toBeNull()
   const command=screen.getByRole('button',{name:'Database commands'})
-  expect(command).toHaveAttribute('aria-keyshortcuts','Control+Shift+P Meta+Shift+P')
+  expect(command).toHaveAttribute('aria-keyshortcuts','Control+K Meta+K Control+Shift+P Meta+Shift+P')
   fireEvent.click(command);expect(commands).toHaveBeenCalledOnce();expect(compare).not.toHaveBeenCalled()
   fireEvent.contextMenu(screen.getByTestId('schema-node:main'))
   expect(screen.getByRole('menuitem',{name:'ER diagram'})).toBeInTheDocument()

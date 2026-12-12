@@ -233,7 +233,34 @@ function createRpcHandler() {
     snippets: [],
     history: [],
     conversations: [],
+    'db-workspaces': [],
   }
+
+  let sqlLibFiles = [
+    {
+      path: 'daily/order-audit.sql',
+      name: 'order-audit.sql',
+      folder: 'daily',
+      snippet: 'SELECT id, customer_id, amount FROM public.orders ORDER BY id DESC LIMIT 50;',
+      content: '-- @catio-binding connName=prod-orders-pg schema=public\nSELECT id, customer_id, amount\nFROM public.orders\nORDER BY id DESC\nLIMIT 50;',
+      sizeBytes: 128,
+      updatedAt: 1700000000000,
+      connectionName: 'prod-orders-pg',
+      schema: 'public',
+    },
+    {
+      path: 'daily/refund-summary.sql',
+      name: 'refund-summary.sql',
+      folder: 'daily',
+      snippet: 'SELECT region, COUNT(*) AS cnt FROM public.orders GROUP BY region;',
+      content: '-- @catio-binding connName=prod-orders-pg schema=public\nSELECT region, COUNT(*) AS cnt\nFROM public.orders\nGROUP BY region;',
+      sizeBytes: 118,
+      updatedAt: 1700000000000,
+      connectionName: 'prod-orders-pg',
+      schema: 'public',
+    },
+  ]
+  const sqlLibFolders = [{ path: 'daily', name: 'daily', fileCount: 2 }]
 
   let writeUnlockedUntil = 0
   let writeUnlockReason = null
@@ -583,6 +610,110 @@ function createRpcHandler() {
           columns: ['id', 'customer_id', 'status', 'amount', 'region', 'created_at'],
           expandedSql: '"id", "customer_id", "status", "amount", "region", "created_at"',
         }
+      // ---- WU-08: SQL file library, dual-mode full-DB search, cancel metadata ----
+      case 'db_sql_lib_list':
+        return {
+          root: '/users/1/sql_library',
+          files: sqlLibFiles,
+          folders: sqlLibFolders,
+        }
+      case 'db_sql_lib_save_file': {
+        const rel = String(args.path || 'untitled.sql')
+        const parts = rel.split('/')
+        const name = parts[parts.length - 1] || rel
+        const folder = parts.length > 1 ? parts.slice(0, -1).join('/') : ''
+        const content = String(args.content || '')
+        const entry = {
+          path: rel,
+          name,
+          folder,
+          snippet: content.replace(/\s+/g, ' ').trim().slice(0, 140),
+          content,
+          sizeBytes: Buffer.byteLength(content, 'utf8'),
+          updatedAt: Date.now(),
+          connectionId: args.connectionId || undefined,
+          connectionName: args.connectionName || 'prod-orders-pg',
+          schema: args.schema || 'public',
+        }
+        sqlLibFiles = [...sqlLibFiles.filter(f => f.path !== rel), entry]
+        return entry
+      }
+      case 'db_sql_lib_delete_file': {
+        const before = sqlLibFiles.length
+        sqlLibFiles = sqlLibFiles.filter(f => f.path !== args.path)
+        return sqlLibFiles.length < before
+      }
+      case 'db_sql_lib_save_folder': {
+        const rel = String(args.path || 'scripts')
+        const name = rel.split('/').pop() || rel
+        if (!sqlLibFolders.some(f => f.path === rel)) {
+          sqlLibFolders.push({ path: rel, name, fileCount: 0 })
+        }
+        return { path: rel, name, fileCount: 0 }
+      }
+      case 'db_sql_lib_search_content': {
+        const kw = String(args.keyword || '').toLowerCase()
+        return sqlLibFiles
+          .filter(f => f.content.toLowerCase().includes(kw) || f.path.toLowerCase().includes(kw))
+          .map(f => ({
+            path: f.path,
+            name: f.name,
+            folder: f.folder,
+            line: 2,
+            snippet: f.snippet,
+            connectionName: f.connectionName,
+            schema: f.schema,
+          }))
+      }
+      case 'db_sql_lib_watch_dir':
+        return { watching: !args.stop, dir: '/users/1/sql_library' }
+      case 'db_search_data':
+        return {
+          keyword: String(args.keyword || ''),
+          schema: args.schema || 'public',
+          hits: [
+            {
+              schema: args.schema || 'public',
+              table: 'orders',
+              matchedColumns: ['status', 'payload_note'],
+              matchedRows: 24,
+              columns: ['id', 'status', 'amount'],
+              sampleRows: [[1001, 'paid', 84.0]],
+            },
+          ],
+          scannedTables: 2,
+          totalMatchedRows: 24,
+          truncated: false,
+          cancelled: false,
+          errors: [],
+        }
+      case 'db_search_structure':
+        return {
+          keyword: String(args.keyword || ''),
+          items: [
+            {
+              schema: args.schema || 'public',
+              objectName: 'orders',
+              objectKind: 'table',
+              columnName: null,
+              dataType: null,
+              detail: 'table',
+            },
+            {
+              schema: args.schema || 'public',
+              objectName: 'orders',
+              objectKind: 'column',
+              columnName: 'amount',
+              dataType: 'numeric(12,2)',
+              detail: 'numeric(12,2)',
+            },
+          ],
+          truncated: false,
+          cancelled: false,
+          errors: [],
+        }
+      case 'db_cancel_metadata':
+        return null
       default:
         return null
     }
@@ -1917,6 +2048,198 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       }
       await page.locator('#modal-multidb button:has(svg[data-icon="x"])').first().click()
       await page.waitForSelector('#modal-multidb', { state: 'hidden', timeout: 5000 })
+    }
+
+    // Step 3c (wave1-workspace · WU-08): Verify Explorer Objects | SQL Library toggle,
+    // Schema menu -> Dual-mode Full-DB Search modal, unified Ctrl+K / Ctrl+Shift+P Command
+    // Palette (keyboard nav + ESC + New Connection first item), 6-tool Import modal + Encrypted
+    // Backup section, and full-screen SettingsView auto-restore workspace toggle.
+    const runWave1Workspace = suite === 'wave1-workspace' || suite === 'wave1' || suite === 'all'
+    if (runWave1Workspace) {
+      // ① Explorer top segmented control: Objects | SQL Library
+      const segObjects = page.locator('[data-testid="explorer-seg-objects"]')
+      const segLibrary = page.locator('[data-testid="explorer-seg-library"]')
+      await segObjects.waitFor({ state: 'visible', timeout: 5000 })
+      await segLibrary.waitFor({ state: 'visible', timeout: 5000 })
+      await segLibrary.click()
+      await page.waitForSelector('[data-testid="sql-library-panel"]', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('[data-testid="sql-lib-new-file"]', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('[data-testid="sql-lib-file:daily/order-audit.sql"]', { state: 'visible', timeout: 5000 })
+
+      const libText = (await page.locator('[data-testid="sql-library-panel"]').textContent()) || ''
+      if (!libText.includes('order-audit.sql') || !libText.includes('prod-orders-pg')) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:sql-lib] expected seeded SQL file & connection binding subtitle, got: "${libText.slice(0, 140)}"`)
+      }
+
+      const libInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...libInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:sql-lib] ${f}`))
+      agg.selectArrowsMissing += libInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += libInv.metrics.fallbackIcons
+      agg.leftStripes += libInv.metrics.leftStripes
+      agg.wcagFailures += libInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu08-${mode}-${theme}-sql-library.png`), animations: 'disabled' })
+      }
+
+      await segObjects.click()
+      await page.waitForSelector('[data-testid="sql-library-panel"]', { state: 'hidden', timeout: 5000 })
+
+      // ② Schema context menu preserves ER / Data Compare / New View and opens Dual-mode Full-DB Search
+      await page.locator('[data-testid="schema-node:public"]').click({ button: 'right' })
+      await page.waitForSelector('[data-testid="wb-db-search"]', { state: 'visible', timeout: 5000 })
+      const compareVisible = await page.locator('[data-testid="wb-compare"]').isVisible()
+      if (!compareVisible) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:schema-menu] Schema menu missing existing Data Compare entry`)
+      }
+      await page.locator('[data-testid="wb-db-search"]').click()
+      await page.waitForSelector('#modal-db-search', { state: 'visible', timeout: 5000 })
+
+      await page.locator('[data-testid="db-search-input"]').fill('paid')
+      await page.locator('[data-testid="db-search-run"]').click()
+      await page.locator('#modal-db-search td', { hasText: 'public.orders' }).first().waitFor({ state: 'visible', timeout: 5000 })
+
+      await page.locator('[data-testid="db-search-tab-structure"]').click()
+      await page.locator('[data-testid="db-search-input"]').fill('amount')
+      await page.locator('[data-testid="db-search-run"]').click()
+      await page.locator('#modal-db-search td', { hasText: 'amount' }).first().waitFor({ state: 'visible', timeout: 5000 })
+
+      const searchInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...searchInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:db-search] ${f}`))
+      agg.selectArrowsMissing += searchInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += searchInv.metrics.fallbackIcons
+      agg.leftStripes += searchInv.metrics.leftStripes
+      agg.wcagFailures += searchInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu08-${mode}-${theme}-db-search.png`), animations: 'disabled' })
+      }
+      await page.keyboard.press('Escape')
+      await page.waitForSelector('#modal-db-search', { state: 'hidden', timeout: 5000 })
+
+      // ③ Unified Command Palette: Ctrl+K keyboard navigation + ESC, then Ctrl+Shift+P -> New Connection -> 6-tool Import modal
+      await segObjects.click()
+      await page.keyboard.press('Control+k')
+      await page.waitForSelector('#modal-cmdk', { state: 'visible', timeout: 5000 })
+
+      const cmdkOptions = page.locator('#modal-cmdk [role="option"]')
+      const firstId = await cmdkOptions.nth(0).getAttribute('data-testid')
+      if (firstId !== 'cmdk-item-new-connection') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:cmdk] expected first command palette item to be cmdk-item-new-connection, got "${firstId}"`)
+      }
+      if ((await cmdkOptions.nth(0).getAttribute('aria-selected')) !== 'true') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:cmdk] expected first item aria-selected="true" initially`)
+      }
+      await page.keyboard.press('ArrowDown')
+      if ((await cmdkOptions.nth(1).getAttribute('aria-selected')) !== 'true') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:cmdk] ArrowDown did not move aria-selected to second option`)
+      }
+      await page.keyboard.press('ArrowUp')
+      if ((await cmdkOptions.nth(0).getAttribute('aria-selected')) !== 'true') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:cmdk] ArrowUp did not move aria-selected back to first option`)
+      }
+
+      const cmdkInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...cmdkInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:cmdk] ${f}`))
+      agg.selectArrowsMissing += cmdkInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += cmdkInv.metrics.fallbackIcons
+      agg.leftStripes += cmdkInv.metrics.leftStripes
+      agg.wcagFailures += cmdkInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu08-${mode}-${theme}-cmdk.png`), animations: 'disabled' })
+      }
+
+      await page.keyboard.press('Escape')
+      await page.waitForSelector('#modal-cmdk', { state: 'hidden', timeout: 5000 })
+
+      // Re-open via Ctrl+Shift+P and press Enter on first item ("New Connection") -> open 6-tool Import modal
+      await segObjects.click()
+      await page.keyboard.press('Control+Shift+P')
+      await page.waitForSelector('#modal-cmdk', { state: 'visible', timeout: 5000 })
+      await page.keyboard.press('Enter')
+      await page.waitForSelector('[data-testid="conn-modal"]', { state: 'visible', timeout: 5000 })
+
+      await page.locator('[data-testid="conn-modal"] button:has(svg[data-icon="download"])').first().click()
+      await page.waitForSelector('#modal-import-connections', { state: 'visible', timeout: 5000 })
+
+      for (const toolId of ['dbeaver', 'navicat', 'datagrip', 'ardm', 'rdm', 'sqlark']) {
+        const visible = await page.locator(`[data-testid="import-tool-${toolId}"]`).isVisible()
+        if (!visible) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:import] missing client tool card import-tool-${toolId}`)
+        }
+      }
+      if (!(await page.locator('[data-testid="import-backup-section"]').isVisible())) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:import] missing encrypted local backup section`)
+      }
+
+      const importInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...importInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:import] ${f}`))
+      agg.selectArrowsMissing += importInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += importInv.metrics.fallbackIcons
+      agg.leftStripes += importInv.metrics.leftStripes
+      agg.wcagFailures += importInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu08-${mode}-${theme}-import-6tools.png`), animations: 'disabled' })
+      }
+
+      await page.locator('#modal-import-connections button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('#modal-import-connections', { state: 'hidden', timeout: 5000 })
+      await page.locator('[data-testid="conn-modal"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="conn-modal"]', { state: 'hidden', timeout: 5000 })
+
+      // ④ SettingsView preserves full-screen layout (§0.2B #2) and exposes Auto-Restore Workspace toggle
+      const settingsBtn = page.locator('button.tb-iconbtn:has(svg[data-icon="settings"])').first()
+      await settingsBtn.click()
+      await page.waitForSelector('[data-testid="setting-auto-restore-workspace"]', { state: 'visible', timeout: 5000 })
+      const settingsInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: false,
+      })
+      allFailures.push(...settingsInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-workspace:settings] ${f}`))
+      agg.selectArrowsMissing += settingsInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += settingsInv.metrics.fallbackIcons
+      agg.leftStripes += settingsInv.metrics.leftStripes
+      agg.wcagFailures += settingsInv.metrics.wcagFailures
+      await settingsBtn.click()
+      await page.waitForSelector('[data-testid="setting-auto-restore-workspace"]', { state: 'hidden', timeout: 5000 })
     }
 
     // Assertion #9 base hook: TitleBar never contains a search input

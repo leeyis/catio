@@ -184,4 +184,117 @@ describe('HistoryPanel', () => {
     // …but legacy rows without a recorded engine are kept (can't be classified)
     expect(screen.getByText('select legacy')).toBeTruthy()
   })
+
+  it('filters SQL history by status, activityKind, and time range, and executes rollback SQL through write guard', async () => {
+    const { WriteGuardProvider } = await import('../dbviews/WriteUnlockModal')
+    const nowSecs = Math.floor(Date.now() / 1000)
+    const onExecuteRollback = vi.fn().mockResolvedValue(undefined)
+    const sqlItems: HistoryItem[] = [
+      {
+        id: 'ok-dml',
+        kind: 'sql',
+        target: 'prod-pg',
+        text: 'UPDATE orders SET amount = 200 WHERE id = 1',
+        when: '10:00',
+        dur: '4ms',
+        ts: nowSecs - 120,
+        success: true,
+        affectedRows: 1,
+        activityKind: 'data_change',
+        rollbackSql: 'UPDATE orders SET amount = 100 WHERE id = 1;',
+      },
+      {
+        id: 'fail-ddl',
+        kind: 'sql',
+        target: 'prod-pg',
+        text: 'ALTER TABLE orders DROP COLUMN nope',
+        when: '09:00',
+        dur: '2ms',
+        ts: nowSecs - 86400 * 3,
+        success: false,
+        error: 'column does not exist',
+        activityKind: 'schema_change',
+      },
+    ]
+
+    render(
+      <LanguageProvider>
+        <DataProvider>
+          <WriteGuardProvider>
+            <HistoryPanel
+              onClose={() => {}}
+              items={sqlItems}
+              activeKind="sql"
+              activeConnId="conn-prod"
+              activeConnName="prod-pg"
+              activeReadOnly={false}
+              onExecuteRollback={onExecuteRollback}
+            />
+          </WriteGuardProvider>
+        </DataProvider>
+      </LanguageProvider>,
+    )
+
+    // Filter to failed only
+    fireEvent.change(screen.getByTestId('history-filter-status'), { target: { value: 'failed' } })
+    expect(screen.getByText('ALTER TABLE orders DROP COLUMN nope')).toBeTruthy()
+    expect(screen.queryByText('UPDATE orders SET amount = 200 WHERE id = 1')).toBeNull()
+
+    // Filter to all status + 1h window + data_change
+    fireEvent.change(screen.getByTestId('history-filter-status'), { target: { value: 'all' } })
+    fireEvent.change(screen.getByTestId('history-filter-time'), { target: { value: '1h' } })
+    fireEvent.change(screen.getByTestId('history-filter-kind'), { target: { value: 'data_change' } })
+    expect(screen.getByText('UPDATE orders SET amount = 200 WHERE id = 1')).toBeTruthy()
+    expect(screen.queryByText('ALTER TABLE orders DROP COLUMN nope')).toBeNull()
+
+    // Open rollback preview and confirm execution
+    fireEvent.click(screen.getByTestId('history-rollback-ok-dml'))
+    expect(screen.getByTestId('history-rollback-modal')).toBeTruthy()
+    expect(screen.getByTestId('history-rollback-sql')).toHaveTextContent('UPDATE orders SET amount = 100 WHERE id = 1;')
+    fireEvent.click(screen.getByTestId('history-rollback-confirm'))
+    await vi.waitFor(() => expect(onExecuteRollback).toHaveBeenCalledWith('UPDATE orders SET amount = 100 WHERE id = 1;', sqlItems[0]))
+  })
+
+  it('blocks rollback SQL behind WriteUnlockModal when active connection is read-only', async () => {
+    const { WriteGuardProvider } = await import('../dbviews/WriteUnlockModal')
+    const onExecuteRollback = vi.fn().mockResolvedValue(undefined)
+    const sqlItems: HistoryItem[] = [
+      {
+        id: 'ro-dml',
+        kind: 'sql',
+        target: 'prod-pg',
+        text: 'DELETE FROM orders WHERE id = 9',
+        when: '10:00',
+        dur: '4ms',
+        success: true,
+        activityKind: 'data_change',
+        rollbackSql: 'INSERT INTO orders (id) VALUES (9);',
+      },
+    ]
+
+    render(
+      <LanguageProvider>
+        <DataProvider>
+          <WriteGuardProvider>
+            <HistoryPanel
+              onClose={() => {}}
+              items={sqlItems}
+              activeKind="sql"
+              activeConnId="conn-ro"
+              activeConnName="prod-pg"
+              activeReadOnly
+              activeIsProduction
+              onExecuteRollback={onExecuteRollback}
+            />
+          </WriteGuardProvider>
+        </DataProvider>
+      </LanguageProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('history-rollback-ro-dml'))
+    fireEvent.click(screen.getByTestId('history-rollback-confirm'))
+    // Read-only guard must intercept and open the unlock modal without executing rollback SQL!
+    expect(await screen.findByTestId('modal-unlock')).toBeTruthy()
+    expect(onExecuteRollback).not.toHaveBeenCalled()
+  })
 })

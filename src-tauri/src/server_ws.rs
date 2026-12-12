@@ -93,6 +93,15 @@ impl WsHub {
             .any(|c| c.topics.contains(topic))
     }
 
+    /// True iff at least one currently-registered connection belongs to `owner_id`.
+    pub fn has_owner_connections(&self, owner_id: &str) -> bool {
+        self.conns
+            .lock()
+            .unwrap()
+            .values()
+            .any(|c| c.owner_id.as_deref() == Some(owner_id))
+    }
+
     /// Emits `payload` on `topic` to exactly the connections whose authenticated owner matches
     /// `owner_id` AND that are subscribed to `topic`. A normal user never sees another user's
     /// Agent events; an admin sees only their own too (identity is the owner, not the role).

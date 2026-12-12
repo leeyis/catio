@@ -319,31 +319,75 @@ pub async fn db_query(conn_id: String, sql: String, max_rows: Option<u32>, defau
     conn_name: Option<String>, engine: Option<String>, profile_id: Option<String>, execution_id: Option<String>, timeout_ms: Option<u64>, query_session_id: Option<String>,
     mgr: tauri::State<'_, ConnManager>, app: tauri::AppHandle) -> Result<QueryResult, DbError> {
     let started = Instant::now();
-    let mut result = mgr.query_in_session(&conn_id, &sql, max_rows.unwrap_or(1000), default_namespace.as_deref(), execution_id.as_deref(), timeout_ms, query_session_id.as_deref()).await?;
-    mgr.externalize_large_values(&conn_id, None, &mut result, crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD);
+    let activity_kind = history::classify_activity_kind(&sql).to_string();
+    let query_res = mgr
+        .query_in_session(
+            &conn_id,
+            &sql,
+            max_rows.unwrap_or(1000),
+            default_namespace.as_deref(),
+            execution_id.as_deref(),
+            timeout_ms,
+            query_session_id.as_deref(),
+        )
+        .await;
     let dur = format!("{}ms", started.elapsed().as_millis());
-
-    // Best-effort: record a history entry on success. Never fail the query if
-    // history persistence has a problem. The friendly name / engine / profile id
-    // are persisted so the history panel can show readable labels and filter by
-    // database type even after the connection is closed.
-    if let Ok(dir) = app_data_dir(&app) {
-        let entry = HistoryEntry {
-            id: HISTORY_IDS.next(),
-            kind: "sql".into(),
-            target: conn_id,
-            text: sql,
-            when: now_stamp(),
-            dur,
-            name: conn_name,
-            engine,
-            profile_id,
-        };
-        let list = history::append_capped(history::load_history(&dir), entry, history::MAX_HISTORY);
-        let _ = history::save_history(&dir, &list);
+    match query_res {
+        Ok(mut result) => {
+            mgr.externalize_large_values(
+                &conn_id,
+                None,
+                &mut result,
+                crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD,
+            );
+            // Best-effort: record a history entry on success. Never fail the query if
+            // history persistence has a problem.
+            if let Ok(dir) = app_data_dir(&app) {
+                let entry = HistoryEntry {
+                    id: HISTORY_IDS.next(),
+                    kind: "sql".into(),
+                    target: conn_id,
+                    text: sql,
+                    when: now_stamp(),
+                    dur,
+                    name: conn_name,
+                    engine,
+                    profile_id,
+                    success: true,
+                    affected_rows: result.rows_affected,
+                    error: None,
+                    activity_kind,
+                    rollback_sql: None,
+                };
+                let list = history::append_capped(history::load_history(&dir), entry, history::MAX_HISTORY);
+                let _ = history::save_history(&dir, &list);
+            }
+            Ok(result)
+        }
+        Err(err) => {
+            if let Ok(dir) = app_data_dir(&app) {
+                let entry = HistoryEntry {
+                    id: HISTORY_IDS.next(),
+                    kind: "sql".into(),
+                    target: conn_id,
+                    text: sql,
+                    when: now_stamp(),
+                    dur,
+                    name: conn_name,
+                    engine,
+                    profile_id,
+                    success: false,
+                    affected_rows: None,
+                    error: Some(err.to_string()),
+                    activity_kind,
+                    rollback_sql: None,
+                };
+                let list = history::append_capped(history::load_history(&dir), entry, history::MAX_HISTORY);
+                let _ = history::save_history(&dir, &list);
+            }
+            Err(err)
+        }
     }
-
-    Ok(result)
 }
 
 pub(crate) fn split_query_core(db: crate::db::DatabaseType, sql: &str) -> Result<Vec<String>, DbError> {
@@ -390,12 +434,18 @@ pub async fn db_query_session_transaction(conn_id:String,query_session_id:String
     mgr.query_session_transaction(&conn_id,&query_session_id,action).await
 }
 
-/// Read persisted execution history (most-recent first). `conn_id` is accepted
-/// for API symmetry with the frontend; history is currently global.
+/// Read persisted execution history (most-recent first) with optional filter.
 #[tauri::command]
-pub async fn db_history(app: tauri::AppHandle) -> Result<Vec<HistoryEntry>, DbError> {
+pub async fn db_history(
+    filter: Option<history::HistoryFilter>,
+    app: tauri::AppHandle,
+) -> Result<Vec<HistoryEntry>, DbError> {
     let dir = app_data_dir(&app)?;
-    Ok(history::load_history(&dir))
+    let list = history::load_history(&dir);
+    Ok(match filter {
+        Some(f) => history::filter_history(&list, &f),
+        None => list,
+    })
 }
 
 /// Clear the persisted DB query history (writes an empty list).
@@ -625,11 +675,40 @@ pub async fn db_preview_dml(conn_id: String, req: EditRequest,
 
 #[tauri::command]
 pub async fn db_apply_edits(conn_id: String, reqs: Vec<EditRequest>,
-    mgr: tauri::State<'_, ConnManager>) -> Result<u64, DbError> {
+    mgr: tauri::State<'_, ConnManager>, app: tauri::AppHandle) -> Result<u64, DbError> {
     let target_schema = reqs.first().and_then(|r| r.schema.as_deref());
     mgr.assert_write_allowed(&conn_id, "apply grid edits", target_schema).await?;
-    let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id))?;
-    crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await
+    let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id.clone()))?;
+    let started = Instant::now();
+    let affected = crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await?;
+    if let Ok(dir) = app_data_dir(&app) {
+        let summary_sql = reqs
+            .iter()
+            .filter_map(|r| build_sql(drv.db_type(), r).ok())
+            .collect::<Vec<_>>()
+            .join(";\n");
+        if !summary_sql.is_empty() {
+            let entry = HistoryEntry {
+                id: HISTORY_IDS.next(),
+                kind: "sql".into(),
+                target: conn_id,
+                text: summary_sql,
+                when: now_stamp(),
+                dur: format!("{}ms", started.elapsed().as_millis()),
+                name: None,
+                engine: Some(format!("{:?}", drv.db_type()).to_lowercase()),
+                profile_id: None,
+                success: true,
+                affected_rows: Some(affected),
+                error: None,
+                activity_kind: "data_change".into(),
+                rollback_sql: history::build_edits_rollback_sql(drv.db_type(), &reqs),
+            };
+            let list = history::append_capped(history::load_history(&dir), entry, history::MAX_HISTORY);
+            let _ = history::save_history(&dir, &list);
+        }
+    }
+    Ok(affected)
 }
 
 /// Execute a batch of raw statements (e.g. Data Compare's generated sync SQL) on `conn_id`
@@ -1584,6 +1663,153 @@ pub async fn db_expand_wildcard(
         schema.as_deref(),
         &table,
         table_alias.as_deref(),
+    )
+    .await
+}
+
+// ── WU-08: Sandboxed SQL file library & dual-mode full-DB search ─────────────
+
+fn desktop_sql_library_root(
+    app: &tauri::AppHandle,
+    dir: Option<&str>,
+) -> Result<std::path::PathBuf, DbError> {
+    if let Some(custom) = dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(std::path::PathBuf::from(custom));
+    }
+    Ok(app_data_dir(app)?.join("sql_library"))
+}
+
+#[tauri::command]
+pub async fn db_sql_lib_list(
+    dir: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<crate::db::sql_library::SqlLibraryListing, DbError> {
+    let root = desktop_sql_library_root(&app, dir.as_deref())?;
+    crate::db::sql_library::list_library(&root)
+}
+
+#[tauri::command]
+pub async fn db_sql_lib_save_file(
+    dir: Option<String>,
+    path: String,
+    content: String,
+    connection_id: Option<String>,
+    connection_name: Option<String>,
+    schema: Option<String>,
+    expected_updated_at: Option<u64>,
+    watchers: tauri::State<'_, std::sync::Arc<crate::db::sql_library::SqlLibraryWatcherRegistry>>,
+    app: tauri::AppHandle,
+) -> Result<crate::db::sql_library::SqlLibraryFile, DbError> {
+    let root = desktop_sql_library_root(&app, dir.as_deref())?;
+    let req = crate::db::sql_library::SqlLibrarySaveFileRequest {
+        dir,
+        path,
+        content,
+        connection_id,
+        connection_name,
+        schema,
+        expected_updated_at,
+    };
+    let saved = crate::db::sql_library::save_file(&root, &req)?;
+    watchers.notify_if_watching("desktop", &root, &saved.path, "modified");
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn db_sql_lib_delete_file(
+    dir: Option<String>,
+    path: String,
+    watchers: tauri::State<'_, std::sync::Arc<crate::db::sql_library::SqlLibraryWatcherRegistry>>,
+    app: tauri::AppHandle,
+) -> Result<bool, DbError> {
+    let root = desktop_sql_library_root(&app, dir.as_deref())?;
+    let deleted = crate::db::sql_library::delete_file(&root, &path)?;
+    if deleted {
+        watchers.notify_if_watching("desktop", &root, &path, "deleted");
+    }
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub async fn db_sql_lib_save_folder(
+    dir: Option<String>,
+    path: String,
+    app: tauri::AppHandle,
+) -> Result<crate::db::sql_library::SqlLibraryFolder, DbError> {
+    let root = desktop_sql_library_root(&app, dir.as_deref())?;
+    crate::db::sql_library::save_folder(&root, &path)
+}
+
+#[tauri::command]
+pub async fn db_sql_lib_search_content(
+    dir: Option<String>,
+    keyword: String,
+    max_results: Option<usize>,
+    app: tauri::AppHandle,
+) -> Result<Vec<crate::db::sql_library::SqlLibrarySearchHit>, DbError> {
+    let root = desktop_sql_library_root(&app, dir.as_deref())?;
+    crate::db::sql_library::search_content(&root, &keyword, max_results.unwrap_or(100))
+}
+
+#[tauri::command]
+pub async fn db_sql_lib_watch_dir(
+    dir: Option<String>,
+    stop: Option<bool>,
+    watchers: tauri::State<'_, std::sync::Arc<crate::db::sql_library::SqlLibraryWatcherRegistry>>,
+    app: tauri::AppHandle,
+) -> Result<crate::db::sql_library::SqlLibraryWatchStatus, DbError> {
+    if stop.unwrap_or(false) {
+        watchers.stop("desktop");
+        return Ok(crate::db::sql_library::SqlLibraryWatchStatus {
+            watching: false,
+            dir: String::new(),
+        });
+    }
+    let root = desktop_sql_library_root(&app, dir.as_deref())?;
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app.clone()));
+    watchers.watch(
+        "desktop".into(),
+        root,
+        sink,
+        std::time::Duration::from_millis(500),
+    )
+}
+
+#[tauri::command]
+pub async fn db_search_data(
+    conn_id: String,
+    schema: Option<String>,
+    keyword: String,
+    tables: Option<Vec<String>>,
+    limit_per_table: Option<u32>,
+    execution_id: Option<String>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::db_search::DbDataSearchResult, DbError> {
+    mgr.search_data(
+        &conn_id,
+        schema.as_deref(),
+        &keyword,
+        tables.as_deref(),
+        limit_per_table.unwrap_or(50),
+        execution_id.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn db_search_structure(
+    conn_id: String,
+    schema: Option<String>,
+    keyword: String,
+    execution_id: Option<String>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::db_search::DbStructureSearchResult, DbError> {
+    mgr.search_structure(
+        &conn_id,
+        schema.as_deref(),
+        &keyword,
+        execution_id.as_deref(),
     )
     .await
 }

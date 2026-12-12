@@ -129,12 +129,13 @@ export function clearUserStores(): void {
 export const USER_STORES = [
   'connections', 'db-connections', 'vnc-connections', 'rdp-connections',
   'tunnel-connections', 'groups', 'connection-favorites', 'snippets', 'history', 'conversations',
+  'db-workspaces',
 ] as const
 
 /** Ephemeral per-browser UI blobs (open tabs, recent sessions) that are NOT per-item collections.
  *  In server mode they must be wiped on user switch so the next user can't see the previous user's
  *  open-tab / recent-connection metadata. */
-const EPHEMERAL_LS_KEYS = ['catio-open-tabs', 'catio-recent-sessions']
+const EPHEMERAL_LS_KEYS = ['catio-open-tabs', 'catio-recent-sessions', 'catio-db-workspaces']
 export function clearEphemeralServerState(): void {
   if (!isServer() || typeof localStorage === 'undefined') return
   for (const k of EPHEMERAL_LS_KEYS) { try { localStorage.removeItem(k) } catch { /* ignore */ } }

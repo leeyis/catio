@@ -26,6 +26,8 @@ export interface Prefs {
   mcpLiveLog: boolean
   /** Terminal command suggestion mode: live | onDemand (tap Alt/⌥) | off. */
   historySuggestMode: HistorySuggestMode
+  /** Auto-restore last workspace tabs & per-connection DB workbench state on startup (WU-08). */
+  autoRestoreWorkspace: boolean
 }
 
 interface FontOption<K> { key: K; label: string; stack: string }
@@ -59,6 +61,7 @@ export const DEFAULT_PREFS: Prefs = {
   mcpWhitelist: [],
   mcpLiveLog: false,
   historySuggestMode: 'live',
+  autoRestoreWorkspace: true,
 }
 
 const STORAGE_KEY = 'catio-prefs'

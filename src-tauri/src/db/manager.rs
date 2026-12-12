@@ -1013,4 +1013,69 @@ impl ConnManager {
     pub fn remove_large_values_for_owner(&self, owner_id: i64) -> usize {
         self.large_values.remove_for_owner(owner_id)
     }
+
+    // ── WU-08: Dual-mode full-DB search (cancelable via `db_cancel_metadata`) ──
+
+    pub async fn search_data(
+        &self,
+        connection: &str,
+        schema: Option<&str>,
+        keyword: &str,
+        tables: Option<&[String]>,
+        limit_per_table: u32,
+        execution_id: Option<&str>,
+    ) -> Result<crate::db::db_search::DbDataSearchResult, DbError> {
+        self.touch_activity(connection);
+        let (driver, guard) = {
+            let connections = self.conns.lock().await;
+            let driver = connections
+                .get(connection)
+                .cloned()
+                .ok_or_else(|| DbError::NotFound(connection.into()))?;
+            let guard = match execution_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(exec_id) => Some(
+                    self.running
+                        .register(&format!("metadata:{connection}"), exec_id)?,
+                ),
+                None => None,
+            };
+            (driver, guard)
+        };
+        let cancel = guard
+            .as_ref()
+            .map(|g| g.token.clone())
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        crate::db::db_search::search_data(driver, schema, keyword, tables, limit_per_table, cancel)
+            .await
+    }
+
+    pub async fn search_structure(
+        &self,
+        connection: &str,
+        schema: Option<&str>,
+        keyword: &str,
+        execution_id: Option<&str>,
+    ) -> Result<crate::db::db_search::DbStructureSearchResult, DbError> {
+        self.touch_activity(connection);
+        let (driver, guard) = {
+            let connections = self.conns.lock().await;
+            let driver = connections
+                .get(connection)
+                .cloned()
+                .ok_or_else(|| DbError::NotFound(connection.into()))?;
+            let guard = match execution_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(exec_id) => Some(
+                    self.running
+                        .register(&format!("metadata:{connection}"), exec_id)?,
+                ),
+                None => None,
+            };
+            (driver, guard)
+        };
+        let cancel = guard
+            .as_ref()
+            .map(|g| g.token.clone())
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        crate::db::db_search::search_structure(driver, schema, keyword, cancel).await
+    }
 }

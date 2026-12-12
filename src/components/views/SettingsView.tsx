@@ -225,6 +225,20 @@ function AppearanceSettings() {
           />
         }
       />
+      <SettingRow
+        icon="history"
+        title={t('workspaceRestore.settingTitle')}
+        desc={t('workspaceRestore.settingDesc')}
+        control={
+          <span data-testid="setting-auto-restore-workspace">
+            <Toggle
+              on={prefs.autoRestoreWorkspace !== false}
+              accent
+              onChange={v => update({ autoRestoreWorkspace: v })}
+            />
+          </span>
+        }
+      />
     </Block>
   )
 }

@@ -107,6 +107,11 @@ export interface SqlConsoleProps {
   onNavigateObject?: (schema: string | undefined, table: string) => void
   /** 上报"是否处于最大化"(paneMode !== 'split')给父级 DbWorkbench。 */
   onFullscreenChange?: (fullscreen: boolean) => void
+  /** WU-08: Optional workspace draft persistence & SQL library binding. */
+  sqlFilePath?: string
+  initialCursorOffset?: number
+  onDraftChange?: (sql: string, cursorOffset: number) => void
+  onSaveSqlFile?: (path: string, sql: string) => Promise<void>
 }
 
 type CompletedStatement = QueryStatementReceipt
@@ -250,6 +255,10 @@ export function SqlConsole({
   savePassword,
   onNavigateObject,
   onFullscreenChange,
+  sqlFilePath,
+  initialCursorOffset,
+  onDraftChange,
+  onSaveSqlFile,
   querySessions = false,
   workbenchId,
   sessionOwnerId,
@@ -270,6 +279,20 @@ export function SqlConsole({
           : undefined
   const D = useData()
   const [code, setCode] = useState(fresh ? (initialCode ?? '') : D.sampleSQL)
+  useEffect(() => {
+    onDraftChange?.(code, initialCursorOffset ?? code.length)
+  }, [code, initialCursorOffset, onDraftChange])
+  useEffect(() => {
+    if (!sqlFilePath || !onSaveSqlFile || !active) return
+    const onSaveKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        void onSaveSqlFile(sqlFilePath, code)
+      }
+    }
+    window.addEventListener('keydown', onSaveKey)
+    return () => window.removeEventListener('keydown', onSaveKey)
+  }, [sqlFilePath, onSaveSqlFile, active, code])
   const [phase, setPhase] = useState<'idle' | 'running' | 'done'>(fresh ? 'idle' : 'done')
   const [result, setResult] = useState<LiveResultState | null>(null)
   // Pinned result tabs created by "Run in new result tab" (mode #5).

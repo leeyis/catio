@@ -6,6 +6,7 @@
 import type { Tab } from '../services/types'
 import { loadProfiles } from './connections'
 import { listDbConnections } from './dbConnections'
+import { getPrefs } from './preferences'
 
 const KEY = 'catio-open-tabs'
 
@@ -38,8 +39,9 @@ function loadRaw(): Persisted | null {
 }
 
 /** Restore the subset of persisted tabs that map to a saved SSH/DB profile. Returns
- *  null when nothing restorable. */
-export function restoreOpenTabs(): { tabs: Tab[]; activeTab: string } | null {
+ *  null when auto-restore is disabled in settings or nothing restorable. */
+export function restoreOpenTabs(opts?: { ignorePreference?: boolean }): { tabs: Tab[]; activeTab: string } | null {
+  if (!opts?.ignorePreference && getPrefs().autoRestoreWorkspace === false) return null
   const r = loadRaw()
   if (!r) return null
   const sshIds = new Set(loadProfiles().map(p => p.id))
