@@ -8,6 +8,7 @@ pub mod identifiers;
 pub mod risk;
 pub mod splitter;
 pub mod types;
+pub mod table_alter;
 
 pub use dialect_profile::{profile_for_database_type, profile_for_dialect, DialectProfile};
 pub use identifiers::{

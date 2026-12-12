@@ -2516,3 +2516,436 @@ pub async fn db_start_export(
     )
     .await
 }
+
+// ── WU-10: Multi-change table structure designer, visual CREATE TABLE & SQLite safe rebuild ──
+
+/// Execute DDL statements on an independent `fork_query_session()` (NEVER `exec_batch`, which
+/// rejects DDL). Wraps in `BEGIN` / `COMMIT` / `ROLLBACK` when `transactional_ddl == true`.
+/// When `transactional_ddl == false` (MySQL/Oracle/etc.), reports the exact number of already-
+/// succeeded statements on failure without falsely claiming rollback.
+async fn execute_ddl_statements_via_fork(
+    drv: &dyn Driver,
+    statements: &[String],
+    transactional_ddl: bool,
+) -> Result<usize, DbError> {
+    if statements.is_empty() {
+        return Ok(0);
+    }
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (session, owns_session) = match drv.fork_query_session().await {
+        Ok(s) => (Some(s), true),
+        Err(DbError::Unsupported(_)) => (None, false),
+        Err(e) => return Err(e),
+    };
+
+    let target: &dyn Driver = session.as_deref().unwrap_or(drv);
+    let use_tx = transactional_ddl && owns_session && target.capabilities().transactions;
+
+    if use_tx {
+        if let Err(e) = target
+            .transaction_command(crate::db::query_session::TransactionAction::Begin, cancel.clone())
+            .await
+        {
+            if let Some(s) = &session {
+                let _ = s.close_query_session().await;
+            }
+            return Err(e);
+        }
+    }
+
+    let mut executed = 0usize;
+    for (idx, stmt) in statements.iter().enumerate() {
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Err(err) = target.query(trimmed, 0).await {
+            if use_tx {
+                let _ = target
+                    .transaction_command(
+                        crate::db::query_session::TransactionAction::Rollback,
+                        cancel.clone(),
+                    )
+                    .await;
+                if let Some(s) = &session {
+                    let _ = s.close_query_session().await;
+                }
+                return Err(err);
+            }
+            if let Some(s) = &session {
+                let _ = s.close_query_session().await;
+            }
+            return Err(DbError::QueryFailed(format!(
+                "Statement {}/{} failed after {} statement(s) already succeeded (non-transactional DDL — earlier statements were NOT rolled back): {}",
+                idx + 1,
+                statements.len(),
+                executed,
+                err
+            )));
+        }
+        executed += 1;
+    }
+
+    if use_tx {
+        if let Err(err) = target
+            .transaction_command(
+                crate::db::query_session::TransactionAction::Commit,
+                cancel.clone(),
+            )
+            .await
+        {
+            let _ = target
+                .transaction_command(
+                    crate::db::query_session::TransactionAction::Rollback,
+                    cancel,
+                )
+                .await;
+            if let Some(s) = &session {
+                let _ = s.close_query_session().await;
+            }
+            return Err(err);
+        }
+    }
+
+    if let Some(s) = &session {
+        let _ = s.close_query_session().await;
+    }
+    Ok(executed)
+}
+
+pub async fn preview_create_table_core(
+    conn_id: &str,
+    schema: Option<&str>,
+    plan: &crate::db::sql::table_alter::TableCreatePlan,
+    mgr: &ConnManager,
+) -> Result<crate::db::sql::table_alter::CreateTablePreview, DbError> {
+    let drv = mgr
+        .get(conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.to_string()))?;
+    crate::db::sql::table_alter::build_create_table_preview(
+        drv.db_type(),
+        drv.driver_profile(),
+        schema,
+        plan,
+    )
+}
+
+pub async fn apply_create_table_core(
+    conn_id: &str,
+    schema: Option<&str>,
+    plan: &crate::db::sql::table_alter::TableCreatePlan,
+    mgr: &ConnManager,
+) -> Result<crate::db::sql::table_alter::DdlApplyResult, DbError> {
+    mgr.assert_write_allowed(conn_id, "create table", schema)
+        .await?;
+    let drv = writable_drv(conn_id, mgr).await?;
+    let preview = crate::db::sql::table_alter::build_create_table_preview(
+        drv.db_type(),
+        drv.driver_profile(),
+        schema,
+        plan,
+    )?;
+    let total_statements = preview.statements.len();
+    let statements_executed =
+        execute_ddl_statements_via_fork(drv.as_ref(), &preview.statements, preview.transactional_ddl)
+            .await?;
+
+    let ns = schema.unwrap_or("");
+    let fingerprint = match drv.table_structure(ns, plan.table_name.trim()).await {
+        Ok(st) => {
+            let raw_ddl = if drv.db_type() == crate::db::DatabaseType::Sqlite {
+                crate::db::sqlite_rebuild::introspect_sqlite_table_on_driver(
+                    drv.as_ref(),
+                    ns,
+                    plan.table_name.trim(),
+                )
+                .await
+                .ok()
+                .map(|s| s.raw_table_sql)
+            } else {
+                None
+            };
+            Some(crate::db::sql::table_alter::compute_structure_fingerprint(
+                schema,
+                plan.table_name.trim(),
+                &st,
+                raw_ddl.as_deref(),
+            ))
+        }
+        Err(_) => None,
+    };
+
+    Ok(crate::db::sql::table_alter::DdlApplyResult {
+        statements_executed,
+        total_statements,
+        used_rebuild: false,
+        transactional_ddl: preview.transactional_ddl,
+        fingerprint,
+        warnings: preview.warnings,
+    })
+}
+
+pub async fn preview_table_alter_core(
+    conn_id: &str,
+    schema: &str,
+    table: &str,
+    plan: &crate::db::sql::table_alter::TableStructureChangePlan,
+    mgr: &ConnManager,
+) -> Result<crate::db::sql::table_alter::AlterPreview, DbError> {
+    let drv = mgr
+        .get(conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.to_string()))?;
+    let structure = drv.table_structure(schema, table).await?;
+    let schema_opt = if schema.trim().is_empty() {
+        None
+    } else {
+        Some(schema.trim())
+    };
+
+    if drv.db_type() == crate::db::DatabaseType::Sqlite {
+        let snap =
+            crate::db::sqlite_rebuild::introspect_sqlite_table_on_driver(drv.as_ref(), schema, table)
+                .await?;
+        let fingerprint = crate::db::sql::table_alter::compute_structure_fingerprint(
+            schema_opt,
+            table,
+            &structure,
+            Some(&snap.raw_table_sql),
+        );
+        if crate::db::sql::table_alter::sqlite_plan_requires_rebuild(&structure, plan) {
+            let rebuild_plan =
+                crate::db::sqlite_rebuild::build_sqlite_rebuild_plan(&snap, plan, "preview")?;
+            let mut warnings = rebuild_plan.warnings.clone();
+            warnings.push(
+                "SQLite safe rebuild protocol: PRAGMA foreign_keys = OFF outside transaction -> BEGIN IMMEDIATE -> recreate table -> copy data -> DROP old -> RENAME tmp -> recreate indexes/triggers/views -> PRAGMA foreign_key_check (0 rows) -> COMMIT -> RAII restore PRAGMA foreign_keys."
+                    .into(),
+            );
+            return Ok(crate::db::sql::table_alter::AlterPreview {
+                statements: rebuild_plan.preview_statements(),
+                requires_rebuild: true,
+                transactional_ddl: true,
+                warnings,
+                fingerprint,
+            });
+        }
+        return crate::db::sql::table_alter::build_table_alter_preview(
+            drv.db_type(),
+            drv.driver_profile(),
+            schema_opt,
+            table,
+            &structure,
+            Some(&snap.raw_table_sql),
+            plan,
+        );
+    }
+
+    crate::db::sql::table_alter::build_table_alter_preview(
+        drv.db_type(),
+        drv.driver_profile(),
+        schema_opt,
+        table,
+        &structure,
+        None,
+        plan,
+    )
+}
+
+pub async fn apply_table_alter_core(
+    conn_id: &str,
+    schema: &str,
+    table: &str,
+    plan: &crate::db::sql::table_alter::TableStructureChangePlan,
+    expected_fingerprint: &str,
+    mgr: &ConnManager,
+) -> Result<crate::db::sql::table_alter::DdlApplyResult, DbError> {
+    let schema_opt = if schema.trim().is_empty() {
+        None
+    } else {
+        Some(schema.trim())
+    };
+    mgr.assert_write_allowed(conn_id, "alter table structure", schema_opt)
+        .await?;
+    let drv = writable_drv(conn_id, mgr).await?;
+
+    let structure = drv.table_structure(schema, table).await?;
+
+    if drv.db_type() == crate::db::DatabaseType::Sqlite {
+        let snap =
+            crate::db::sqlite_rebuild::introspect_sqlite_table_on_driver(drv.as_ref(), schema, table)
+                .await?;
+        let actual_fp = crate::db::sql::table_alter::compute_structure_fingerprint(
+            schema_opt,
+            table,
+            &structure,
+            Some(&snap.raw_table_sql),
+        );
+        if actual_fp != expected_fingerprint.trim() {
+            return Err(DbError::FingerprintMismatch {
+                expected: expected_fingerprint.trim().to_string(),
+                actual: actual_fp,
+            });
+        }
+        if crate::db::sql::table_alter::sqlite_plan_requires_rebuild(&structure, plan) {
+            let suffix = format!("{:08x}", rand::random::<u32>());
+            let rebuild_plan =
+                crate::db::sqlite_rebuild::build_sqlite_rebuild_plan(&snap, plan, &suffix)?;
+            let receipt =
+                crate::db::sqlite_rebuild::execute_rebuild_on_driver(drv.clone(), &rebuild_plan)
+                    .await?;
+            let next_fp = match (
+                drv.table_structure(schema, table).await,
+                crate::db::sqlite_rebuild::introspect_sqlite_table_on_driver(
+                    drv.as_ref(),
+                    schema,
+                    table,
+                )
+                .await,
+            ) {
+                (Ok(st2), Ok(snap2)) => Some(
+                    crate::db::sql::table_alter::compute_structure_fingerprint(
+                        schema_opt,
+                        table,
+                        &st2,
+                        Some(&snap2.raw_table_sql),
+                    ),
+                ),
+                _ => None,
+            };
+            return Ok(crate::db::sql::table_alter::DdlApplyResult {
+                statements_executed: receipt.statements_executed,
+                total_statements: receipt.statements_executed,
+                used_rebuild: true,
+                transactional_ddl: true,
+                fingerprint: next_fp,
+                warnings: rebuild_plan.warnings,
+            });
+        }
+        let preview = crate::db::sql::table_alter::build_table_alter_preview(
+            drv.db_type(),
+            drv.driver_profile(),
+            schema_opt,
+            table,
+            &structure,
+            Some(&snap.raw_table_sql),
+            plan,
+        )?;
+        let total = preview.statements.len();
+        let executed = execute_ddl_statements_via_fork(
+            drv.as_ref(),
+            &preview.statements,
+            preview.transactional_ddl,
+        )
+        .await?;
+        let next_fp = match (
+            drv.table_structure(schema, table).await,
+            crate::db::sqlite_rebuild::introspect_sqlite_table_on_driver(
+                drv.as_ref(),
+                schema,
+                table,
+            )
+            .await,
+        ) {
+            (Ok(st2), Ok(snap2)) => Some(
+                crate::db::sql::table_alter::compute_structure_fingerprint(
+                    schema_opt,
+                    table,
+                    &st2,
+                    Some(&snap2.raw_table_sql),
+                ),
+            ),
+            _ => None,
+        };
+        return Ok(crate::db::sql::table_alter::DdlApplyResult {
+            statements_executed: executed,
+            total_statements: total,
+            used_rebuild: false,
+            transactional_ddl: preview.transactional_ddl,
+            fingerprint: next_fp,
+            warnings: preview.warnings,
+        });
+    }
+
+    let preview = crate::db::sql::table_alter::build_table_alter_preview(
+        drv.db_type(),
+        drv.driver_profile(),
+        schema_opt,
+        table,
+        &structure,
+        None,
+        plan,
+    )?;
+    if preview.fingerprint != expected_fingerprint.trim() {
+        return Err(DbError::FingerprintMismatch {
+            expected: expected_fingerprint.trim().to_string(),
+            actual: preview.fingerprint,
+        });
+    }
+    let total = preview.statements.len();
+    let executed = execute_ddl_statements_via_fork(
+        drv.as_ref(),
+        &preview.statements,
+        preview.transactional_ddl,
+    )
+    .await?;
+    let next_fp = drv
+        .table_structure(schema, table)
+        .await
+        .ok()
+        .map(|st2| {
+            crate::db::sql::table_alter::compute_structure_fingerprint(schema_opt, table, &st2, None)
+        });
+    Ok(crate::db::sql::table_alter::DdlApplyResult {
+        statements_executed: executed,
+        total_statements: total,
+        used_rebuild: false,
+        transactional_ddl: preview.transactional_ddl,
+        fingerprint: next_fp,
+        warnings: preview.warnings,
+    })
+}
+
+#[tauri::command]
+pub async fn db_preview_create_table(
+    conn_id: String,
+    schema: Option<String>,
+    plan: crate::db::sql::table_alter::TableCreatePlan,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::sql::table_alter::CreateTablePreview, DbError> {
+    preview_create_table_core(&conn_id, schema.as_deref(), &plan, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_apply_create_table(
+    conn_id: String,
+    schema: Option<String>,
+    plan: crate::db::sql::table_alter::TableCreatePlan,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::sql::table_alter::DdlApplyResult, DbError> {
+    apply_create_table_core(&conn_id, schema.as_deref(), &plan, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_preview_table_alter(
+    conn_id: String,
+    schema: String,
+    table: String,
+    plan: crate::db::sql::table_alter::TableStructureChangePlan,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::sql::table_alter::AlterPreview, DbError> {
+    preview_table_alter_core(&conn_id, &schema, &table, &plan, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_apply_table_alter(
+    conn_id: String,
+    schema: String,
+    table: String,
+    plan: crate::db::sql::table_alter::TableStructureChangePlan,
+    expected_fingerprint: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::sql::table_alter::DdlApplyResult, DbError> {
+    apply_table_alter_core(&conn_id, &schema, &table, &plan, &expected_fingerprint, &mgr).await
+}

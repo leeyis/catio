@@ -1072,6 +1072,67 @@ function createRpcHandler() {
           newTargetFingerprint: 'b'.repeat(64),
           warnings: [],
         }
+      // ---- WU-10: Multi-change structure designer & visual create table ----
+      case 'db_preview_create_table': {
+        const tbl = args.plan?.tableName || 'new_table'
+        const sch = args.schema || 'public'
+        return {
+          statements: [`CREATE TABLE "${sch}"."${tbl}" ("id" bigint NOT NULL, PRIMARY KEY ("id"));`],
+          transactionalDdl: true,
+          warnings: [],
+        }
+      }
+      case 'db_apply_create_table':
+        return {
+          statementsExecuted: 1,
+          totalStatements: 1,
+          usedRebuild: false,
+          transactionalDdl: true,
+          fingerprint: 'fp-create-1',
+          warnings: [],
+        }
+      case 'db_preview_table_alter': {
+        const sch = args.schema || 'public'
+        const tbl = args.table || 'orders'
+        const plan = args.plan || {}
+        const stmts = []
+        for (const c of plan.addColumns || []) {
+          stmts.push(`ALTER TABLE "${sch}"."${tbl}" ADD COLUMN "${c.name}" ${c.dataType || 'text'}${c.nullable === false ? ' NOT NULL' : ''};`)
+        }
+        for (const m of plan.modifyColumns || []) {
+          if (m.dataType) {
+            stmts.push(`ALTER TABLE "${sch}"."${tbl}" ALTER COLUMN "${m.originalName}" TYPE ${m.dataType};`)
+          }
+          if (m.newName && m.newName !== m.originalName) {
+            stmts.push(`ALTER TABLE "${sch}"."${tbl}" RENAME COLUMN "${m.originalName}" TO "${m.newName}";`)
+          }
+        }
+        for (const d of plan.dropColumns || []) {
+          stmts.push(`ALTER TABLE "${sch}"."${tbl}" DROP COLUMN "${d}";`)
+        }
+        for (const ix of plan.addIndexes || []) {
+          stmts.push(`CREATE ${ix.unique ? 'UNIQUE ' : ''}INDEX "${ix.name}" ON "${sch}"."${tbl}" (${(ix.columns || []).map(c => `"${c}"`).join(', ')});`)
+        }
+        if (stmts.length === 0) {
+          stmts.push(`-- No structural statements generated for "${sch}"."${tbl}"`)
+        }
+        return {
+          statements: stmts,
+          requiresRebuild: Boolean(plan.forceRebuild),
+          transactionalDdl: true,
+          warnings: [],
+          fingerprint: 'fp-orders-v1',
+        }
+      }
+      case 'db_apply_table_alter':
+        return {
+          statementsExecuted: 1,
+          totalStatements: 1,
+          usedRebuild: Boolean(args.plan?.forceRebuild),
+          transactionalDdl: true,
+          fingerprint: 'fp-orders-v2',
+          warnings: [],
+        }
       default:
         return null
     }
@@ -3365,6 +3426,178 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       }
       await page.locator('.db-file-flow button:has(svg[data-icon="x"])').first().click()
       await page.waitForSelector('.db-file-flow', { state: 'hidden', timeout: 5000 })
+    }
+
+    // Step 3h (wave2-struct · WU-10): Verify multi-change structure draft designer (#tsec-struct &
+    // #struct-draft-bar), §0.2B #6 preservation (search + x/y + refresh, NO New Table in Columns),
+    // zero left stripes on diff rows, non-SQLite strictly hides SQLite rebuild button, Add Index
+    // modal <select> arrows, and Schema menu -> visual Create Partitioned Table modal.
+    const runWave2Struct = suite === 'wave2-struct' || suite === 'wave2' || suite === 'all'
+    if (runWave2Struct) {
+      const ordersLeaf = page.locator('[data-testid="schema-tbl:public.orders"]')
+      if (!(await ordersLeaf.isVisible().catch(() => false))) {
+        await page.locator('[data-testid="schema-node:public"]').click()
+        await ordersLeaf.waitFor({ state: 'visible', timeout: 5000 })
+      }
+      await ordersLeaf.click()
+      await page.waitForSelector('[data-testid="seg-structure"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="seg-structure"]').click()
+      await page.waitForSelector('#tsec-struct', { state: 'visible', timeout: 5000 })
+      await page.locator('#tsec-struct td', { hasText: 'customer_id' }).first().waitFor({ state: 'visible', timeout: 5000 })
+
+      // ① §0.2B #6: metadata search + x/y count + Refresh preserved; NO "New table" button in Columns tab
+      const colMetaCount = (await page.locator('#tsec-struct .db-metadata-count').textContent())?.trim()
+      if (colMetaCount !== '10 / 10') {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-struct:columns] expected "10 / 10", got "${colMetaCount}"`)
+      }
+      const dupNewTableCount = await page.locator('#tsec-struct button', { hasText: /新建表|New table/ }).count()
+      if (dupNewTableCount > 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-struct:columns] §0.2B #6 violation: found ${dupNewTableCount} "New table" button inside #tsec-struct`)
+      }
+
+      // ② Stage multi-change draft: add a new inline column + modify existing `status` column
+      await page.locator('#tsec-struct .db-structure-toolbar button', { hasText: /添加列|Add column/ }).click()
+      await page.waitForSelector('#struct-draft-bar', { state: 'visible', timeout: 5000 })
+      const addedRow = page.locator('#tsec-struct tr[data-draft-status="added"]').first()
+      await addedRow.locator('input').nth(0).fill('priority')
+      await addedRow.locator('input').nth(1).fill('integer')
+
+      // Click `status` cell to inline-edit and modify its type
+      await page.locator('#tsec-struct tr[data-testid="struct-col-row-status"] td').nth(2).click()
+      const modRow = page.locator('#tsec-struct tr[data-testid="struct-col-row-status"]')
+      await modRow.locator('input').nth(1).fill('varchar(32)')
+
+      // Strictly assert non-SQLite connection hides SQLite rebuild button & notice
+      const sqliteRebuildBtnCount = await page.locator('[data-testid="btn-sqlite-rebuild"]').count()
+      const sqliteNoticeCount = await page.locator('[data-testid="sqlite-rebuild-notice"]').count()
+      if (sqliteRebuildBtnCount > 0 || sqliteNoticeCount > 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-struct:sqlite-gate] non-SQLite table rendered SQLite rebuild controls (btn=${sqliteRebuildBtnCount}, notice=${sqliteNoticeCount})`)
+      }
+
+      // Verify zero vertical left color stripes on diff rows (.db-struct-row-add / .db-struct-row-mod)
+      const diffRowStripes = await page.evaluate(() => {
+        const targets = [...document.querySelectorAll('#tsec-struct .db-struct-row-add, #tsec-struct .db-struct-row-mod, #tsec-struct .db-struct-row-add td, #tsec-struct .db-struct-row-mod td')]
+        let count = 0
+        for (const el of targets) {
+          const st = getComputedStyle(el)
+          const blw = parseFloat(st.borderLeftWidth) || 0
+          if (blw >= 2) count++
+          const bef = getComputedStyle(el, '::before')
+          if (bef && bef.content && bef.content !== 'none' && bef.content !== 'normal') {
+            const bw = parseFloat(bef.width) || 0
+            const bh = parseFloat(bef.height) || 0
+            if (bw > 0 && bw <= 6 && bh >= 12) count++
+          }
+        }
+        return count
+      })
+      if (diffRowStripes > 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-struct:stripes] found ${diffRowStripes} vertical left stripe(s) on structure diff rows`)
+      }
+
+      const structDraftInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...structDraftInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-struct:draft] ${f}`))
+      agg.selectArrowsMissing += structDraftInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += structDraftInv.metrics.fallbackIcons
+      agg.leftStripes += structDraftInv.metrics.leftStripes + diffRowStripes
+      agg.wcagFailures += structDraftInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu10-${mode}-${theme}-struct-draft.png`), animations: 'disabled' })
+      }
+
+      // ③ Preview Alter SQL modal from #struct-draft-bar
+      await page.locator('[data-testid="struct-draft-preview"]').click()
+      await page.waitForSelector('[data-testid="alter-preview-modal"]', { state: 'visible', timeout: 5000 })
+      const previewSqlText = (await page.locator('[data-testid="alter-preview-sql"]').textContent()) || ''
+      if (!previewSqlText.includes('ADD COLUMN "priority"') || !previewSqlText.includes('ALTER COLUMN "status"')) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-struct:preview] unexpected alter preview SQL: ${previewSqlText}`)
+      }
+      const alterPreviewInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...alterPreviewInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-struct:preview] ${f}`))
+      agg.selectArrowsMissing += alterPreviewInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += alterPreviewInv.metrics.fallbackIcons
+      agg.leftStripes += alterPreviewInv.metrics.leftStripes
+      agg.wcagFailures += alterPreviewInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu10-${mode}-${theme}-alter-preview.png`), animations: 'disabled' })
+      }
+
+      await page.locator('[data-testid="alter-preview-modal"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="alter-preview-modal"]', { state: 'hidden', timeout: 5000 })
+      await page.locator('[data-testid="struct-draft-reset"]').click()
+      await page.waitForSelector('#struct-draft-bar', { state: 'hidden', timeout: 5000 })
+
+      // ④ Indexes tab Add Index modal (<select> arrow & custom checkbox check)
+      await page.locator('[data-testid="object-view-indexes"]').click()
+      await page.locator('#tsec-struct .db-structure-toolbar button', { hasText: /新建索引|Add index/ }).click()
+      await page.waitForSelector('[data-testid="struct-add-index-modal"]', { state: 'visible', timeout: 5000 })
+      const addIdxInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...addIdxInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-struct:add-index] ${f}`))
+      agg.selectArrowsMissing += addIdxInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += addIdxInv.metrics.fallbackIcons
+      agg.leftStripes += addIdxInv.metrics.leftStripes
+      agg.wcagFailures += addIdxInv.metrics.wcagFailures
+      await page.locator('[data-testid="struct-add-index-modal"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="struct-add-index-modal"]', { state: 'hidden', timeout: 5000 })
+
+      // ⑤ Schema context menu -> Visual Create Partitioned Table modal (CreateObjectModal)
+      await page.locator('[data-testid="schema-node:public"]').click({ button: 'right' })
+      await page.locator('button', { hasText: /新建表|New table/ }).first().click()
+      await page.waitForSelector('[data-testid="create-object-modal"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="create-table-name"]').fill('order_events')
+      await page.locator('[data-testid="create-partition-strategy"]').selectOption('RANGE')
+      await page.locator('[data-testid="create-partition-key"]').fill('created_at')
+      await page.locator('[data-testid="create-add-partition"]').click()
+      const createSqlText = (await page.locator('[data-testid="create-table-sql-preview"]').textContent()) || ''
+      if (!createSqlText.includes('PARTITION BY RANGE (created_at)') || !createSqlText.includes('PARTITION OF "public"."order_events"')) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-struct:create-table] unexpected partitioned CREATE TABLE SQL: ${createSqlText}`)
+      }
+
+      const createModalInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...createModalInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-struct:create-table] ${f}`))
+      agg.selectArrowsMissing += createModalInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += createModalInv.metrics.fallbackIcons
+      agg.leftStripes += createModalInv.metrics.leftStripes
+      agg.wcagFailures += createModalInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu10-${mode}-${theme}-create-partitioned-table.png`), animations: 'disabled' })
+      }
+      await page.locator('[data-testid="create-object-modal"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="create-object-modal"]', { state: 'hidden', timeout: 5000 })
     }
 
     // Assertion #9 base hook: TitleBar never contains a search input

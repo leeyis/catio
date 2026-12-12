@@ -358,7 +358,12 @@ pub fn run() {
             // ── WU-13: Unified data jobs & streaming export ──────────────────
             db::commands::db_task_history_list,
             db::commands::db_task_cancel,
-            db::commands::db_start_export
+            db::commands::db_start_export,
+            // ── WU-10: Table create & multi-change alter / SQLite safe rebuild ─
+            db::commands::db_preview_create_table,
+            db::commands::db_apply_create_table,
+            db::commands::db_preview_table_alter,
+            db::commands::db_apply_table_alter
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

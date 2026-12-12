@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { LanguageProvider } from '../../state/LanguageContext'
 import { DataProvider } from '../../state/DataContext'
-import { DatabaseWorkProvider, hasBusyDatabaseDraftWork } from '../../state/databaseDraftWork'
+import { DatabaseWorkProvider, hasBusyDatabaseDraftWork, hasPendingDatabaseWork } from '../../state/databaseDraftWork'
 import i18n from '../../i18n'
 import { StructureView } from './StructureView'
 import type { TableStructure } from '../../services/types'
@@ -112,5 +112,15 @@ describe('Structure workspace', () => {
     expect(screen.getByText(/^Successful statement receipts: 1\./)).toHaveTextContent('Check the database state before preparing another change')
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
     expect(api.runQuery).toHaveBeenCalledTimes(2)
+  })
+  it('tracks multi-change structure draft as pending workspace work and clears on reset', async () => {
+    render(wrap(view())); await screen.findByText('amount')
+    expect(hasPendingDatabaseWork({ ownerId: 'structure-test' })).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Add column' }))
+    expect(await screen.findByTestId('struct-draft-bar')).toBeInTheDocument()
+    await waitFor(() => expect(hasPendingDatabaseWork({ ownerId: 'structure-test' })).toBe(true))
+    fireEvent.click(screen.getByTestId('struct-draft-reset'))
+    expect(screen.queryByTestId('struct-draft-bar')).not.toBeInTheDocument()
+    await waitFor(() => expect(hasPendingDatabaseWork({ ownerId: 'structure-test' })).toBe(false))
   })
 })

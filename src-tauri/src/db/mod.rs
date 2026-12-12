@@ -38,6 +38,7 @@ pub mod native_ddl;
 pub mod schema_diff_runner;
 pub mod task_history;
 pub mod streaming_export;
+pub mod sqlite_rebuild;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

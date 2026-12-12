@@ -1972,3 +1972,116 @@ export async function startStreamingExport(
     ...(operationId ? { operationId } : {}),
   })
 }
+
+// ---- WU-10: Visual CREATE TABLE, multi-change ALTER TABLE & SQLite safe rebuild ----
+
+export interface TableCreatePartitionSpec {
+  strategy: 'RANGE' | 'LIST' | 'HASH' | string
+  expression: string
+  partitions?: { name: string; bound: string }[]
+}
+
+export interface TableCreatePlan {
+  tableName: string
+  ifNotExists?: boolean
+  columns: import('../components/dbviews/structureDraft').BackendCreateColumnSpec[]
+  primaryKey?: string[]
+  foreignKeys?: import('../components/dbviews/structureDraft').BackendForeignKeySpec[]
+  constraints?: import('../components/dbviews/structureDraft').BackendConstraintSpec[]
+  indexes?: import('../components/dbviews/structureDraft').BackendIndexSpec[]
+  partition?: TableCreatePartitionSpec | null
+  options?: import('../components/dbviews/structureDraft').BackendTableOptionsPatch | null
+}
+
+export interface CreateTablePreview {
+  statements: string[]
+  transactionalDdl: boolean
+  warnings: string[]
+}
+
+export interface AlterPreview {
+  statements: string[]
+  requiresRebuild: boolean
+  transactionalDdl: boolean
+  warnings: string[]
+  fingerprint: string
+}
+
+export interface DdlApplyResult {
+  statementsExecuted: number
+  totalStatements: number
+  usedRebuild: boolean
+  transactionalDdl: boolean
+  fingerprint?: string | null
+  warnings: string[]
+}
+
+export async function previewCreateTable(
+  connId: string,
+  schema: string | undefined,
+  plan: TableCreatePlan,
+): Promise<CreateTablePreview> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Previewing CREATE TABLE SQL requires an active backend')
+  }
+  return rpc<CreateTablePreview>('db_preview_create_table', {
+    connId,
+    ...(schema ? { schema } : {}),
+    plan,
+  })
+}
+
+export async function applyCreateTable(
+  connId: string,
+  schema: string | undefined,
+  plan: TableCreatePlan,
+): Promise<DdlApplyResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Creating a table requires an active backend')
+  }
+  const res = await rpc<DdlApplyResult>('db_apply_create_table', {
+    connId,
+    ...(schema ? { schema } : {}),
+    plan,
+  })
+  invalidateSchemaCache(connId, schema ? { schema } : {})
+  return res
+}
+
+export async function previewTableAlter(
+  connId: string,
+  schema: string,
+  table: string,
+  plan: import('../components/dbviews/structureDraft').TableStructureChangePlan,
+): Promise<AlterPreview> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Previewing ALTER TABLE SQL requires an active backend')
+  }
+  return rpc<AlterPreview>('db_preview_table_alter', {
+    connId,
+    schema,
+    table,
+    plan,
+  })
+}
+
+export async function applyTableAlter(
+  connId: string,
+  schema: string,
+  table: string,
+  plan: import('../components/dbviews/structureDraft').TableStructureChangePlan,
+  expectedFingerprint: string,
+): Promise<DdlApplyResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Applying ALTER TABLE changes requires an active backend')
+  }
+  const res = await rpc<DdlApplyResult>('db_apply_table_alter', {
+    connId,
+    schema,
+    table,
+    plan,
+    expectedFingerprint,
+  })
+  invalidateSchemaCache(connId, schema ? { schema } : {})
+  return res
+}

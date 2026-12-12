@@ -2567,6 +2567,49 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             to_json_val(res)
         }
 
+        // ── WU-10: Visual CREATE TABLE, multi-change ALTER TABLE & SQLite safe rebuild ─
+        "db_preview_create_table" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema");
+            let plan: crate::db::sql::table_alter::TableCreatePlan = from_arg(&args, "plan")?;
+            to_json_val(commands::preview_create_table_core(conn_id, schema, &plan, conns).await?)
+        }
+        "db_apply_create_table" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema");
+            let plan: crate::db::sql::table_alter::TableCreatePlan = from_arg(&args, "plan")?;
+            to_json_val(commands::apply_create_table_core(conn_id, schema, &plan, conns).await?)
+        }
+        "db_preview_table_alter" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").unwrap_or("");
+            let table = require(&args, "table")?;
+            let plan: crate::db::sql::table_alter::TableStructureChangePlan =
+                from_arg(&args, "plan")?;
+            to_json_val(
+                commands::preview_table_alter_core(conn_id, schema, table, &plan, conns).await?,
+            )
+        }
+        "db_apply_table_alter" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema").unwrap_or("");
+            let table = require(&args, "table")?;
+            let plan: crate::db::sql::table_alter::TableStructureChangePlan =
+                from_arg(&args, "plan")?;
+            let expected_fingerprint = require(&args, "expectedFingerprint")?;
+            to_json_val(
+                commands::apply_table_alter_core(
+                    conn_id,
+                    schema,
+                    table,
+                    &plan,
+                    expected_fingerprint,
+                    conns,
+                )
+                .await?,
+            )
+        }
+
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }

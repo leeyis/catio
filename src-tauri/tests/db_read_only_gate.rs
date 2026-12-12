@@ -580,6 +580,30 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
                 "expectedTargetFingerprint": diff_fp
             }),
         ),
+        // WU-10: Table create & multi-change alter MUST enforce the read-only gate!
+        (
+            "db_apply_create_table",
+            json!({
+                "connId": ro_conn,
+                "schema": "main",
+                "plan": {
+                    "tableName": "ro_created_tbl",
+                    "columns": [{ "name": "id", "dataType": "INTEGER", "nullable": false, "primaryKey": true }]
+                }
+            }),
+        ),
+        (
+            "db_apply_table_alter",
+            json!({
+                "connId": ro_conn,
+                "schema": "main",
+                "table": "orders",
+                "plan": {
+                    "addColumns": [{ "name": "note", "dataType": "TEXT", "nullable": true }]
+                },
+                "expectedFingerprint": "any-fp-blocked-before-write"
+            }),
+        ),
     ];
 
     for (cmd, args) in write_routes {

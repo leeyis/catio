@@ -11,12 +11,17 @@ import type { TableStructure } from '../../services/types'
 const tableStructure = vi.fn()
 const tableDdl = vi.fn()
 const dropTableChildObject = vi.fn()
+const previewTableAlter = vi.fn()
+const applyTableAlter = vi.fn()
 vi.mock('../../services/db', () => ({
   tableStructure: (...a: unknown[]) => tableStructure(...a),
   tableDdl: (...a: unknown[]) => tableDdl(...a),
   runQuery: vi.fn(),
   dropTableChildObject: (...a: unknown[]) => dropTableChildObject(...a),
-  dbErrMsg: (e: unknown) => (e instanceof Error ? e.message : String(e)),
+  previewTableAlter: (...a: unknown[]) => previewTableAlter(...a),
+  applyTableAlter: (...a: unknown[]) => applyTableAlter(...a),
+  dbErrMsg: (e: unknown) => (e instanceof Error ? e.message : (typeof e === 'object' && e && 'message' in e ? String((e as { message: unknown }).message) : String(e))),
+  dbErrKind: (e: unknown) => (typeof e === 'object' && e && 'kind' in e ? String((e as { kind: unknown }).kind) : undefined),
 }))
 
 const wrap = (ui: React.ReactNode) =>
@@ -295,5 +300,209 @@ describe('StructureView WU-09 约束/分区 6 页签搜索+计数+刷新+删除 
     fireEvent.click(screen.getByTestId('ddl-include-storage'))
     await waitFor(() => expect(tableDdl).toHaveBeenCalledWith('c1', 'public', 'orders', false))
     await waitFor(() => expect(screen.getByTestId('ddl-code-view')).not.toHaveTextContent('TABLESPACE'))
+  })
+})
+
+describe('StructureView WU-10 多变更草稿设计器与 SQLite 能力门控', () => {
+  beforeAll(async () => { await i18n.changeLanguage('en') })
+
+  const baseCaps = {
+    writable: true,
+    transactions: true,
+    schemas: true,
+    sqlConsole: true,
+    er: true,
+    structureEdit: true,
+    views: true,
+    functions: true,
+    nativeDdl: true,
+    triggers: true,
+    constraints: true,
+    partitions: true,
+    sqliteRebuild: false,
+  }
+
+  it('stages multi-change draft (add/edit/reorder/undo/index/options) into #struct-draft-bar and hides New Table button (§0.2B #6)', async () => {
+    tableStructure.mockResolvedValue(struct)
+    previewTableAlter.mockReset().mockResolvedValue({
+      statements: [
+        'ALTER TABLE "public"."orders" ADD COLUMN "priority" integer;',
+        'CREATE INDEX "idx_orders_priority" ON "public"."orders" ("priority");',
+      ],
+      requiresRebuild: false,
+      transactionalDdl: true,
+      warnings: [],
+      fingerprint: 'fp-pg-123',
+    })
+    applyTableAlter.mockReset().mockResolvedValue({
+      statementsExecuted: 2,
+      totalStatements: 2,
+      usedRebuild: false,
+      transactionalDdl: true,
+      fingerprint: 'fp-pg-456',
+      warnings: [],
+    })
+
+    wrap(<StructureView table="orders" connId="c1" schema="public" engine="postgres" caps={baseCaps} />)
+    await screen.findByText('主键编号')
+
+    // §0.2B #6: Columns tab NEVER duplicates a "New table" button
+    expect(screen.queryByRole('button', { name: /New table/i })).toBeNull()
+    expect(screen.queryByTestId('struct-draft-bar')).toBeNull()
+
+    // Add an inline draft column
+    fireEvent.click(screen.getByRole('button', { name: 'Add column' }))
+    const draftBar = await screen.findByTestId('struct-draft-bar')
+    expect(draftBar).toHaveAttribute('id', 'struct-draft-bar')
+    const nameInput = screen.getByLabelText('Column')
+    const typeInput = screen.getByLabelText('Type')
+    fireEvent.change(nameInput, { target: { value: 'priority' } })
+    fireEvent.change(typeInput, { target: { value: 'integer' } })
+
+    // Reorder column up & stage a table option change
+    const moveUpBtns = screen.getAllByTitle('Move column up')
+    fireEvent.click(moveUpBtns[moveUpBtns.length - 1])
+    fireEvent.click(screen.getByTestId('struct-options-toggle'))
+    fireEvent.change(screen.getByLabelText('Tablespace'), { target: { value: 'fast_ssd' } })
+
+    // Stage an index into the exact same draft
+    fireEvent.click(screen.getByText(/^Indexes/))
+    fireEvent.click(screen.getByRole('button', { name: 'Add index' }))
+    fireEvent.change(screen.getByLabelText('Index name'), { target: { value: 'idx_orders_priority' } })
+    fireEvent.change(screen.getByLabelText('Columns (comma-separated)'), { target: { value: 'priority' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add to draft' }))
+
+    // Non-SQLite MUST NEVER render SQLite rebuild button or notice
+    expect(screen.queryByTestId('btn-sqlite-rebuild')).toBeNull()
+    expect(screen.queryByTestId('sqlite-rebuild-notice')).toBeNull()
+
+    // Preview & apply unified Alter SQL
+    fireEvent.click(screen.getByTestId('struct-draft-preview'))
+    expect(await screen.findByTestId('alter-preview-modal')).toBeInTheDocument()
+    expect(screen.getByTestId('alter-preview-sql')).toHaveTextContent('ADD COLUMN "priority"')
+    expect(previewTableAlter).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() =>
+      expect(applyTableAlter).toHaveBeenCalledWith(
+        'c1',
+        'public',
+        'orders',
+        expect.objectContaining({
+          addColumns: [expect.objectContaining({ name: 'priority', dataType: 'integer' })],
+          addIndexes: [expect.objectContaining({ name: 'idx_orders_priority', columns: ['priority'] })],
+          tableOptionsPatch: expect.objectContaining({ tablespace: 'fast_ssd' }),
+        }),
+        'fp-pg-123',
+      ),
+    )
+  })
+
+  it('supports single-row undo and full draft reset', async () => {
+    tableStructure.mockResolvedValue(struct)
+    wrap(<StructureView table="orders" connId="c1" schema="public" engine="postgres" caps={baseCaps} />)
+    await screen.findByText('主键编号')
+
+    // Click note cell to inline-edit, change type, then undo single row
+    fireEvent.click(screen.getByText('note'))
+    fireEvent.change(screen.getByLabelText('Type'), { target: { value: 'varchar(255)' } })
+    expect(await screen.findByTestId('struct-draft-bar')).toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('Undo row changes'))
+    expect(screen.queryByTestId('struct-draft-bar')).toBeNull()
+
+    // Stage a drop column and reset entire draft
+    const dropBtns = screen.getAllByTitle('Drop column')
+    fireEvent.click(dropBtns[1])
+    expect(await screen.findByTestId('struct-draft-bar')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('struct-draft-reset'))
+    expect(screen.queryByTestId('struct-draft-bar')).toBeNull()
+  })
+
+  it('strictly gates SQLite rebuild button and notice on capabilities.sqliteRebuild === true', async () => {
+    tableStructure.mockResolvedValue(struct)
+    previewTableAlter.mockReset().mockResolvedValue({
+      statements: [
+        'PRAGMA foreign_keys = OFF; -- executed outside transaction',
+        'BEGIN IMMEDIATE;',
+        'DROP TABLE "main"."orders";',
+        'PRAGMA foreign_key_check;',
+        'COMMIT;',
+      ],
+      requiresRebuild: true,
+      transactionalDdl: true,
+      warnings: [],
+      fingerprint: 'fp-sqlite-1',
+    })
+
+    wrap(
+      <StructureView
+        table="orders"
+        connId="c-sqlite"
+        schema="main"
+        engine="sqlite"
+        caps={{ ...baseCaps, sqliteRebuild: true }}
+      />,
+    )
+    await screen.findByText('主键编号')
+
+    // Modifying an existing column type on SQLite requires rebuild
+    fireEvent.click(screen.getByText('note'))
+    fireEvent.change(screen.getByLabelText('Type'), { target: { value: 'INTEGER' } })
+
+    expect(await screen.findByTestId('sqlite-rebuild-notice')).toBeInTheDocument()
+    const rebuildBtn = screen.getByTestId('btn-sqlite-rebuild')
+    expect(rebuildBtn).toBeInTheDocument()
+
+    fireEvent.click(rebuildBtn)
+    await waitFor(() =>
+      expect(previewTableAlter).toHaveBeenCalledWith(
+        'c-sqlite',
+        'main',
+        'orders',
+        expect.objectContaining({ forceRebuild: true }),
+      ),
+    )
+    expect(await screen.findByText('SQLite Safe Rebuild')).toBeInTheDocument()
+  })
+
+  it('shows FingerprintMismatch refresh CTA and non-transactional partial failure count without claiming rollback', async () => {
+    tableStructure.mockResolvedValue(struct)
+    previewTableAlter.mockReset().mockResolvedValue({
+      statements: [
+        'ALTER TABLE `orders` ADD COLUMN `a` INT;',
+        'ALTER TABLE `orders` ADD COLUMN `b` INT;',
+      ],
+      requiresRebuild: false,
+      transactionalDdl: false,
+      warnings: [],
+      fingerprint: 'fp-mysql-stale',
+    })
+    applyTableAlter.mockReset().mockRejectedValueOnce({
+      kind: 'FingerprintMismatch',
+      message: 'Table structure changed concurrently',
+    })
+
+    wrap(<StructureView table="orders" connId="c-mysql" schema="app" engine="mysql" caps={baseCaps} />)
+    await screen.findByText('主键编号')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add column' }))
+    fireEvent.change(screen.getByLabelText('Column'), { target: { value: 'a' } })
+    fireEvent.click(screen.getByTestId('struct-draft-preview'))
+    expect(await screen.findByTestId('non-transactional-ddl-warning')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    expect(await screen.findByText(/fingerprint mismatch/i)).toBeInTheDocument()
+
+    // Non-transactional multi-statement partial failure reports exact succeeded count
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    applyTableAlter.mockReset().mockRejectedValueOnce(
+      new Error('Statement 2/2 failed after 1 statement(s) already succeeded (earlier DDL statements were NOT rolled back on this engine): syntax error'),
+    )
+    fireEvent.click(screen.getByTestId('struct-draft-preview'))
+    await screen.findByTestId('alter-preview-modal')
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    const receipt = await screen.findByTestId('alter-partial-receipt')
+    expect(receipt).toHaveTextContent('1 / 2')
+    expect(receipt).toHaveTextContent(/NOT automatically rolled back/i)
   })
 })

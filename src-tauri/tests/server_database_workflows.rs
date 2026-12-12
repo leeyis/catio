@@ -509,3 +509,127 @@ async fn web_streaming_export_download_and_task_history_workflow() {
     assert!(hist_str.contains("op-web-csv-1"), "history missing completed job: {hist}");
     assert!(!hist_str.contains(token), "task_history_list must NEVER contain downloadToken!");
 }
+
+// ── WU-10: Web Server create/alter table workflows, fingerprint drift, ownership & read-only gate ──
+
+#[tokio::test]
+async fn http_table_create_and_alter_enforce_fingerprint_ownership_and_readonly() {
+    let (rig, admin) = Rig::start().await;
+    let rw_conn = rig.connection(&admin).await;
+
+    // 1. Preview & apply visual CREATE TABLE over HTTP `/api/invoke`
+    let create_plan = json!({
+        "tableName": "ledger",
+        "columns": [
+            { "name": "id", "dataType": "INTEGER", "nullable": false, "primaryKey": true },
+            { "name": "code", "dataType": "TEXT", "nullable": false }
+        ],
+        "indexes": [
+            { "name": "idx_ledger_code", "columns": ["code"], "unique": true }
+        ]
+    });
+    let (st, prev_create) = rig
+        .call(
+            &admin,
+            "db_preview_create_table",
+            json!({ "connId": rw_conn, "schema": "main", "plan": create_plan }),
+        )
+        .await;
+    assert_eq!(st, 200, "{prev_create}");
+    assert_eq!(prev_create["transactionalDdl"], true);
+    assert_eq!(prev_create["statements"].as_array().unwrap().len(), 2);
+
+    let (st, applied_create) = rig
+        .call(
+            &admin,
+            "db_apply_create_table",
+            json!({ "connId": rw_conn, "schema": "main", "plan": create_plan }),
+        )
+        .await;
+    assert_eq!(st, 200, "{applied_create}");
+    assert_eq!(applied_create["statementsExecuted"], 2);
+
+    rig.sql(&admin, &rw_conn, "INSERT INTO ledger VALUES (1, 'L-01')").await;
+
+    // 2. Preview & apply multi-change ALTER TABLE triggering SQLite safe rebuild
+    let alter_plan = json!({
+        "modifyColumns": [
+            { "originalName": "code", "dataType": "VARCHAR(64)", "nullable": false }
+        ],
+        "addColumns": [
+            { "name": "note", "dataType": "TEXT", "nullable": true }
+        ]
+    });
+    let (st, alter_prev) = rig
+        .call(
+            &admin,
+            "db_preview_table_alter",
+            json!({ "connId": rw_conn, "schema": "main", "table": "ledger", "plan": alter_plan }),
+        )
+        .await;
+    assert_eq!(st, 200, "{alter_prev}");
+    assert_eq!(alter_prev["requiresRebuild"], true);
+    let fp = alter_prev["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(fp.len(), 64);
+
+    // 3. Stale expectedFingerprint returns structured `FingerprintMismatch` without mutating
+    let (st, mismatch) = rig
+        .call(
+            &admin,
+            "db_apply_table_alter",
+            json!({
+                "connId": rw_conn,
+                "schema": "main",
+                "table": "ledger",
+                "plan": alter_plan,
+                "expectedFingerprint": "0000000000000000000000000000000000000000000000000000000000000000"
+            }),
+        )
+        .await;
+    assert_eq!(st, 400, "{mismatch}");
+    assert_eq!(mismatch["kind"], "FingerprintMismatch");
+
+    // 4. Matching expectedFingerprint applies SQLite safe rebuild and keeps data intact
+    let (st, alter_applied) = rig
+        .call(
+            &admin,
+            "db_apply_table_alter",
+            json!({
+                "connId": rw_conn,
+                "schema": "main",
+                "table": "ledger",
+                "plan": alter_plan,
+                "expectedFingerprint": fp
+            }),
+        )
+        .await;
+    assert_eq!(st, 200, "{alter_applied}");
+    assert_eq!(alter_applied["usedRebuild"], true);
+    assert_eq!(
+        rig.sql(&admin, &rw_conn, "SELECT id, code, note FROM ledger").await["rows"],
+        json!([[1, "L-01", null]])
+    );
+
+    // 5. Ownership isolation: non-owner Bob is rejected on ALL 4 commands
+    let bob = Rig::client();
+    assert_eq!(
+        rig.call(
+            &bob,
+            "auth_register",
+            json!({"username":"wu10-bob","password":"fixture-only-123"})
+        )
+        .await
+        .0,
+        200
+    );
+    for (cmd, payload) in [
+        ("db_preview_create_table", json!({"connId": rw_conn, "schema": "main", "plan": create_plan})),
+        ("db_apply_create_table", json!({"connId": rw_conn, "schema": "main", "plan": create_plan})),
+        ("db_preview_table_alter", json!({"connId": rw_conn, "schema": "main", "table": "ledger", "plan": alter_plan})),
+        ("db_apply_table_alter", json!({"connId": rw_conn, "schema": "main", "table": "ledger", "plan": alter_plan, "expectedFingerprint": fp})),
+    ] {
+        let (status, body) = rig.call(&bob, cmd, payload).await;
+        assert_eq!(status, 400, "{cmd}: {body}");
+        assert_eq!(body["error"], "connection not found", "{cmd}: {body}");
+    }
+}

@@ -790,3 +790,502 @@ async fn streaming_export_100k_rows_consistent_snapshot_and_cancel_zero_leftover
     assert!(history.iter().any(|h| h.operation_id == "op-cancel-counting" && h.status == TaskStatus::Cancelled));
     assert!(history.iter().any(|h| h.operation_id == "op-cancel-writing" && h.status == TaskStatus::Cancelled));
 }
+
+// ── WU-10: SQLite Safe Table Rebuild Protocol & Fingerprint Drift Integration Tests ──
+
+#[tokio::test]
+async fn sqlite_rebuild_parent_referenced_by_child_fk_with_index_trigger_and_100_rows() {
+    use catio_lib::db::commands::{apply_table_alter_core, preview_table_alter_core};
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::sql::table_alter::{
+        CreateColumnSpec, ModifyColumnSpec, TableStructureChangePlan,
+    };
+
+    let drv = connect(&mem_args()).await.expect("connect");
+    drv.query(
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY, code TEXT NOT NULL, note TEXT)",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE INDEX idx_parents_code ON parents(code)",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER, action TEXT)",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE TRIGGER trg_parents_after_update AFTER UPDATE ON parents \
+         BEGIN INSERT INTO audit_log (parent_id, action) VALUES (NEW.id, 'updated'); END",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE TABLE children (\
+            id INTEGER PRIMARY KEY, \
+            parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE, \
+            label TEXT\
+         )",
+        0,
+    )
+    .await
+    .unwrap();
+
+    // Seed 100 parent rows and 100 child rows referencing them.
+    for i in 1..=100 {
+        drv.query(
+            &format!("INSERT INTO parents VALUES ({i}, 'P{i:03}', 'note-{i}')"),
+            0,
+        )
+        .await
+        .unwrap();
+        drv.query(
+            &format!("INSERT INTO children VALUES ({i}, {i}, 'child-{i}')"),
+            0,
+        )
+        .await
+        .unwrap();
+    }
+
+    let mgr = ConnManager::default();
+    let conn_id = "conn-wu10-parent-fk".to_string();
+    mgr.insert(conn_id.clone(), std::sync::Arc::from(drv)).await;
+
+    // Alter parent table: modify column type, reorder columns, add new column with default.
+    let plan = TableStructureChangePlan {
+        modify_columns: vec![ModifyColumnSpec {
+            original_name: "code".into(),
+            data_type: Some("VARCHAR(64)".into()),
+            nullable: Some(false),
+            ..Default::default()
+        }],
+        add_columns: vec![CreateColumnSpec {
+            name: "tier".into(),
+            data_type: "TEXT".into(),
+            nullable: false,
+            default: Some("'standard'".into()),
+            ..Default::default()
+        }],
+        reorder_columns: Some(vec!["id".into(), "note".into(), "code".into(), "tier".into()]),
+        ..Default::default()
+    };
+
+    let preview = preview_table_alter_core(&conn_id, "main", "parents", &plan, &mgr)
+        .await
+        .expect("preview parent alter");
+    assert!(preview.requires_rebuild);
+    assert!(preview.transactional_ddl);
+
+    let receipt = apply_table_alter_core(&conn_id, "main", "parents", &plan, &preview.fingerprint, &mgr)
+        .await
+        .expect("apply parent rebuild");
+    assert!(receipt.used_rebuild);
+
+    // 1. All 100 parent rows & 100 child rows survived intact with new column & reordered layout.
+    let cnt = mgr
+        .query(&conn_id, "SELECT COUNT(*) FROM parents", 1, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(cnt.rows[0][0], serde_json::json!(100));
+    let sample = mgr
+        .query(
+            &conn_id,
+            "SELECT id, note, code, tier FROM parents WHERE id = 42",
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sample.rows[0], vec![
+        serde_json::json!(42),
+        serde_json::json!("note-42"),
+        serde_json::json!("P042"),
+        serde_json::json!("standard"),
+    ]);
+
+    // 2. Child table FK STILL references original table name `parents` (NOT a temp name!).
+    let child_ddl = mgr
+        .query(
+            &conn_id,
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='children'",
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let child_sql = child_ddl.rows[0][0].as_str().unwrap();
+    assert!(
+        child_sql.contains("REFERENCES parents(id)"),
+        "child FK target must remain `parents`, got: {child_sql}"
+    );
+    assert!(!child_sql.contains("__catio_rebuild_"));
+
+    // 3. `PRAGMA foreign_key_check` returns 0 violations and `PRAGMA foreign_keys` is still 1.
+    let fkc = mgr
+        .query(&conn_id, "PRAGMA foreign_key_check", 100, None, None, None)
+        .await
+        .unwrap();
+    assert!(fkc.rows.is_empty(), "expected 0 FK violations, got {:?}", fkc.rows);
+    let fk_on = mgr
+        .query(&conn_id, "PRAGMA foreign_keys", 1, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(fk_on.rows[0][0], serde_json::json!(1));
+
+    // 4. Explicit index and trigger were recreated and trigger still fires!
+    let st = mgr.get(&conn_id).await.unwrap().table_structure("main", "parents").await.unwrap();
+    assert!(st.indexes.iter().any(|i| i.name == "idx_parents_code"));
+    assert!(st.triggers.iter().any(|t| t.name == "trg_parents_after_update"));
+    mgr.query(&conn_id, "UPDATE parents SET note = 'edited' WHERE id = 1", 0, None, None, None)
+        .await
+        .unwrap();
+    let audit = mgr
+        .query(&conn_id, "SELECT COUNT(*) FROM audit_log WHERE parent_id = 1", 1, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(audit.rows[0][0], serde_json::json!(1));
+}
+
+#[tokio::test]
+async fn sqlite_rebuild_self_referencing_fk_table() {
+    use catio_lib::db::commands::{apply_table_alter_core, preview_table_alter_core};
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::sql::table_alter::{ModifyColumnSpec, TableStructureChangePlan};
+
+    let drv = connect(&mem_args()).await.expect("connect");
+    drv.query(
+        "CREATE TABLE categories (\
+            id INTEGER PRIMARY KEY, \
+            parent_id INTEGER REFERENCES categories(id) ON DELETE SET NULL, \
+            title TEXT NOT NULL\
+         )",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "INSERT INTO categories VALUES (1, NULL, 'Root'), (2, 1, 'Child'), (3, 2, 'Grandchild')",
+        0,
+    )
+    .await
+    .unwrap();
+
+    let mgr = ConnManager::default();
+    let conn_id = "conn-wu10-self-fk".to_string();
+    mgr.insert(conn_id.clone(), std::sync::Arc::from(drv)).await;
+
+    let plan = TableStructureChangePlan {
+        modify_columns: vec![ModifyColumnSpec {
+            original_name: "title".into(),
+            data_type: Some("VARCHAR(128)".into()),
+            nullable: Some(false),
+            ..Default::default()
+        }],
+        reorder_columns: Some(vec!["id".into(), "title".into(), "parent_id".into()]),
+        ..Default::default()
+    };
+    let preview = preview_table_alter_core(&conn_id, "main", "categories", &plan, &mgr)
+        .await
+        .expect("preview self-fk");
+    assert!(preview.requires_rebuild);
+
+    let receipt = apply_table_alter_core(&conn_id, "main", "categories", &plan, &preview.fingerprint, &mgr)
+        .await
+        .expect("apply self-fk rebuild");
+    assert!(receipt.used_rebuild);
+
+    // Self-referencing FK still points to `categories`, 0 FK violations, and invalid insert is rejected!
+    let ddl = mgr
+        .query(
+            &conn_id,
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='categories'",
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let sql = ddl.rows[0][0].as_str().unwrap();
+    assert!(sql.contains(r#"REFERENCES "categories" ("id")"#), "{sql}");
+    assert!(!sql.contains("__catio_rebuild_"), "{sql}");
+
+    let fkc = mgr
+        .query(&conn_id, "PRAGMA foreign_key_check", 50, None, None, None)
+        .await
+        .unwrap();
+    assert!(fkc.rows.is_empty());
+
+    let orphan_err = mgr
+        .query(
+            &conn_id,
+            "INSERT INTO categories (id, title, parent_id) VALUES (4, 'Orphan', 999)",
+            0,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(orphan_err.is_err(), "self-referencing FK enforcement must remain active after rebuild");
+}
+
+#[tokio::test]
+async fn sqlite_rebuild_without_rowid_strict_composite_pk_generated_cols_and_dependent_view() {
+    use catio_lib::db::commands::{apply_table_alter_core, preview_table_alter_core};
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::sql::table_alter::{
+        CreateColumnSpec, ModifyColumnSpec, TableStructureChangePlan,
+    };
+
+    let drv = connect(&mem_args()).await.expect("connect");
+    drv.query(
+        "CREATE TABLE invoice_lines (\
+            tenant_id INTEGER NOT NULL, \
+            line_no INTEGER NOT NULL, \
+            unit_price REAL NOT NULL, \
+            qty INTEGER NOT NULL, \
+            subtotal REAL GENERATED ALWAYS AS (unit_price * qty) STORED, \
+            tag TEXT GENERATED ALWAYS AS ('T' || tenant_id || '-' || line_no) VIRTUAL, \
+            PRIMARY KEY (tenant_id, line_no)\
+         ) WITHOUT ROWID, STRICT",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "CREATE VIEW v_invoice_summary AS \
+         SELECT tenant_id, line_no, subtotal, tag FROM invoice_lines",
+        0,
+    )
+    .await
+    .unwrap();
+    drv.query(
+        "INSERT INTO invoice_lines (tenant_id, line_no, unit_price, qty) VALUES \
+         (1, 1, 10.5, 2), (1, 2, 25.0, 4), (2, 1, 9.0, 3)",
+        0,
+    )
+    .await
+    .unwrap();
+
+    let mgr = ConnManager::default();
+    let conn_id = "conn-wu10-strict-gen".to_string();
+    mgr.insert(conn_id.clone(), std::sync::Arc::from(drv)).await;
+
+    let plan = TableStructureChangePlan {
+        add_columns: vec![CreateColumnSpec {
+            name: "currency".into(),
+            data_type: "TEXT".into(),
+            nullable: false,
+            default: Some("'USD'".into()),
+            ..Default::default()
+        }],
+        modify_columns: vec![ModifyColumnSpec {
+            original_name: "qty".into(),
+            data_type: Some("INT".into()),
+            nullable: Some(false),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let preview = preview_table_alter_core(&conn_id, "main", "invoice_lines", &plan, &mgr)
+        .await
+        .expect("preview strict table");
+    assert!(preview.requires_rebuild);
+
+    let receipt = apply_table_alter_core(
+        &conn_id,
+        "main",
+        "invoice_lines",
+        &plan,
+        &preview.fingerprint,
+        &mgr,
+    )
+    .await
+    .expect("apply strict rebuild");
+    assert!(receipt.used_rebuild);
+
+    // Verify WITHOUT ROWID, STRICT, composite PK, and both generated columns survived!
+    let ddl = mgr
+        .query(
+            &conn_id,
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='invoice_lines'",
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let table_sql = ddl.rows[0][0].as_str().unwrap();
+    assert!(table_sql.contains("WITHOUT ROWID"), "{table_sql}");
+    assert!(table_sql.contains("STRICT"), "{table_sql}");
+    assert!(table_sql.contains(r#"PRIMARY KEY ("tenant_id", "line_no")"#), "{table_sql}");
+    assert!(table_sql.contains("GENERATED ALWAYS AS (unit_price * qty) STORED"), "{table_sql}");
+    assert!(table_sql.contains("VIRTUAL"), "{table_sql}");
+
+    // Verify dependent view still works and returns computed STORED + VIRTUAL generated columns!
+    let view_rows = mgr
+        .query(
+            &conn_id,
+            "SELECT tenant_id, line_no, subtotal, tag FROM v_invoice_summary ORDER BY tenant_id, line_no",
+            10,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(view_rows.rows.len(), 3);
+    assert_eq!(view_rows.rows[1][2], serde_json::json!(100.0));
+    assert_eq!(view_rows.rows[1][3], serde_json::json!("T1-2"));
+
+    // STRICT enforcement still blocks storing non-numeric text into REAL column.
+    let strict_err = mgr
+        .query(
+            &conn_id,
+            "INSERT INTO invoice_lines (tenant_id, line_no, unit_price, qty, currency) VALUES (9, 1, 'not-a-number', 1, 'USD')",
+            0,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(strict_err.is_err(), "STRICT type enforcement must survive rebuild");
+}
+
+#[tokio::test]
+async fn sqlite_rebuild_fk_violation_triggers_rollback_preserves_table_and_restores_fk_pragma() {
+    use catio_lib::db::commands::{apply_table_alter_core, preview_table_alter_core};
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::sql::table_alter::{ForeignKeySpec, TableStructureChangePlan};
+
+    let drv = connect(&mem_args()).await.expect("connect");
+    drv.query("CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT)", 0)
+        .await
+        .unwrap();
+    drv.query("CREATE TABLE payments (id INTEGER PRIMARY KEY, account_id INTEGER, amount REAL)", 0)
+        .await
+        .unwrap();
+    drv.query("INSERT INTO accounts VALUES (1, 'Acme')", 0).await.unwrap();
+    // Row 2 has orphan account_id = 999 which will fail `PRAGMA foreign_key_check`!
+    drv.query("INSERT INTO payments VALUES (1, 1, 50.0), (2, 999, 75.0)", 0)
+        .await
+        .unwrap();
+
+    let mgr = ConnManager::default();
+    let conn_id = "conn-wu10-fk-rollback".to_string();
+    mgr.insert(conn_id.clone(), std::sync::Arc::from(drv)).await;
+
+    let plan = TableStructureChangePlan {
+        add_fks: vec![ForeignKeySpec {
+            name: None,
+            columns: vec!["account_id".into()],
+            ref_schema: None,
+            ref_table: "accounts".into(),
+            ref_columns: vec!["id".into()],
+            on_delete: Some("RESTRICT".into()),
+            on_update: None,
+        }],
+        ..Default::default()
+    };
+    let preview = preview_table_alter_core(&conn_id, "main", "payments", &plan, &mgr)
+        .await
+        .expect("preview fk add");
+    assert!(preview.requires_rebuild);
+
+    let err = apply_table_alter_core(&conn_id, "main", "payments", &plan, &preview.fingerprint, &mgr)
+        .await
+        .expect_err("orphan FK row must cause PRAGMA foreign_key_check rollback");
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(msg.contains("foreign_key_check"), "expected foreign_key_check error detail, got: {err}");
+
+    // Original table & both rows must remain 100% intact, with zero leftover temp tables.
+    let rows = mgr
+        .query(&conn_id, "SELECT id, account_id, amount FROM payments ORDER BY id", 10, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(rows.rows.len(), 2);
+    assert_eq!(rows.rows[1][1], serde_json::json!(999));
+
+    let leftovers = mgr
+        .query(
+            &conn_id,
+            "SELECT name FROM sqlite_master WHERE name LIKE '__catio_rebuild_%'",
+            10,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(leftovers.rows.is_empty(), "temp rebuild table leaked: {:?}", leftovers.rows);
+
+    // `PRAGMA foreign_keys` MUST be restored to 1!
+    let fk_state = mgr
+        .query(&conn_id, "PRAGMA foreign_keys", 1, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(fk_state.rows[0][0], serde_json::json!(1));
+}
+
+#[tokio::test]
+async fn sqlite_alter_rejects_stale_expected_fingerprint_with_fingerprint_mismatch() {
+    use catio_lib::db::commands::{apply_table_alter_core, preview_table_alter_core};
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::sql::table_alter::{CreateColumnSpec, TableStructureChangePlan};
+    use catio_lib::db::DbError;
+
+    let drv = connect(&mem_args()).await.expect("connect");
+    drv.query("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT)", 0)
+        .await
+        .unwrap();
+
+    let mgr = ConnManager::default();
+    let conn_id = "conn-wu10-fp-drift".to_string();
+    mgr.insert(conn_id.clone(), std::sync::Arc::from(drv)).await;
+
+    let plan = TableStructureChangePlan {
+        add_columns: vec![CreateColumnSpec {
+            name: "body".into(),
+            data_type: "TEXT".into(),
+            nullable: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let preview = preview_table_alter_core(&conn_id, "main", "docs", &plan, &mgr)
+        .await
+        .expect("preview docs alter");
+    let stale_fp = preview.fingerprint.clone();
+
+    // Simulate concurrent out-of-band DDL drift!
+    mgr.query(&conn_id, "ALTER TABLE docs ADD COLUMN concurrent_col TEXT", 0, None, None, None)
+        .await
+        .unwrap();
+
+    let err = apply_table_alter_core(&conn_id, "main", "docs", &plan, &stale_fp, &mgr)
+        .await
+        .expect_err("stale fingerprint must be rejected");
+    assert!(
+        matches!(err, DbError::FingerprintMismatch { ref expected, ref actual } if expected == &stale_fp && actual != &stale_fp),
+        "expected DbError::FingerprintMismatch, got {err:?}"
+    );
+
+    // Ensure `body` column was NOT added because execution was refused.
+    let st = mgr.get(&conn_id).await.unwrap().table_structure("main", "docs").await.unwrap();
+    assert!(!st.columns.iter().any(|c| c.name == "body"));
+    assert!(st.columns.iter().any(|c| c.name == "concurrent_col"));
+}
