@@ -40,11 +40,16 @@ function objectsToNamespace(raw:Objects):SchemaNamespace {
 }
 export async function loadSchemaNamespace(connId:string,name:string):Promise<SchemaNamespace>{
   if(!isTauri()&&!isServer())return DATA.schema.schemas.find(ns=>ns.name===name)??{name,tables:[],views:[],functions:[]}
-  const [raw, extended] = await Promise.all([
-    cached<Objects>(connId,`namespace:${name}`,()=>rpc('db_schema_namespace',{connId,schema:name})),
-    cached<ExtendedObjects|undefined>(connId,`extended:${name}`,()=>rpc<ExtendedObjects>('db_list_extended_objects',{connId,schema:name}).catch(()=>undefined)),
-  ])
-  return { ...objectsToNamespace(raw), ...(extended ? { extended } : {}) }
+  const raw = await cached<Objects>(connId,`namespace:${name}`,()=>rpc('db_schema_namespace',{connId,schema:name}))
+  return objectsToNamespace(raw)
+}
+export async function loadExtendedObjects(connId:string,name:string):Promise<ExtendedObjects|undefined>{
+  if(!isTauri()&&!isServer())return DATA.schema.schemas.find(ns=>ns.name===name)?.extended
+  return cached<ExtendedObjects|undefined>(
+    connId,
+    `extended:${name}`,
+    ()=>Promise.resolve(rpc<ExtendedObjects>('db_list_extended_objects',{connId,schema:name})).catch(()=>undefined),
+  )
 }
 export async function getSchema(connId:string,options:{lazy?:boolean}={}):Promise<Schema>{
   if(!isTauri()&&!isServer())return DATA.schema

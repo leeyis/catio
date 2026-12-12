@@ -131,7 +131,11 @@ export function ObjectAdminModal({ op, schema, name, onConfirm, onCancel }: Obje
   function confirm() {
     if (!enabled) return
     if (destructive) {
-      onConfirm(undefined, op === 'dropSchema' ? { cascade } : undefined)
+      if (op === 'dropSchema') {
+        onConfirm(undefined, { cascade })
+      } else {
+        onConfirm(undefined)
+      }
       return
     }
     if (op === 'vacuum') {

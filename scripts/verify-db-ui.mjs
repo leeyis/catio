@@ -3739,7 +3739,11 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
         await ordersLeaf.waitFor({ state: 'visible', timeout: 5000 })
       }
       await ordersLeaf.click()
-      await page.waitForSelector('[data-testid="grid-row"]', { state: 'visible', timeout: 5000 })
+      const segDataBtn = page.locator('[data-testid="object-view-data"]').first()
+      if ((await segDataBtn.count()) > 0 && (await segDataBtn.isVisible().catch(() => false))) {
+        await segDataBtn.click()
+      }
+      await page.locator('[data-testid="grid-row"]:visible').first().waitFor({ state: 'visible', timeout: 5000 })
 
       // Open DataGrid export dropdown & click `高级导出…`
       await page.locator('.db-object-workspace button', { hasText: '导出' }).first().click()
@@ -4323,11 +4327,11 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
     if (runWave2Io) {
       // ① Return to public.orders DataGrid and open TableImportDialog
       await page.locator('[data-testid="wbtab-table:public.orders"]').click()
-      const dataSubtab = page.locator('button[role="tab"]', { hasText: /^数据$|^Data$/ }).first()
-      if ((await dataSubtab.count()) > 0 && (await dataSubtab.isVisible())) {
+      const dataSubtab = page.locator('[data-testid="object-view-data"]').first()
+      if ((await dataSubtab.count()) > 0 && (await dataSubtab.isVisible().catch(() => false))) {
         await dataSubtab.click()
       }
-      await page.waitForSelector('[data-testid="grid-row"]', { timeout: 5000 })
+      await page.locator('[data-testid="grid-row"]:visible').first().waitFor({ state: 'visible', timeout: 5000 })
       const importBtn = page.locator('button', { hasText: /^导入$|^Import$/ }).first()
       await importBtn.waitFor({ state: 'visible', timeout: 5000 })
       await importBtn.click()

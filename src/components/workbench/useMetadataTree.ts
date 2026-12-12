@@ -1,5 +1,5 @@
 import {useCallback,useEffect,useRef,useState} from 'react'
-import {getSchema,loadSchemaNamespace,invalidateSchemaCache,SCHEMA_INVALIDATED_EVENT,dbErrMsg} from '../../services/db'
+import {getSchema,loadSchemaNamespace,loadExtendedObjects,invalidateSchemaCache,SCHEMA_INVALIDATED_EVENT,dbErrMsg} from '../../services/db'
 import type {Schema} from '../../services/types'
 
 export function useMetadataTree(connId:string|undefined){
@@ -36,7 +36,11 @@ export function useMetadataTree(connId:string|undefined){
     const request=++sequence.current,version=epoch.current;pending.current.set(name,request)
     setSchema(current=>current?{...current,schemas:current.schemas.map(ns=>ns.name===name?{...ns,status:'loading',error:undefined}:ns)}:current)
     try{
-      const result=await loadSchemaNamespace(connId,name)
+      const [base, extended] = await Promise.all([
+        loadSchemaNamespace(connId,name),
+        loadExtendedObjects(connId,name).catch(()=>undefined),
+      ])
+      const result = extended ? { ...base, extended } : base
       if(version===epoch.current&&pending.current.get(name)===request)setSchema(current=>current?{...current,schemas:current.schemas.map(ns=>ns.name===name?result:ns)}:current)
     }catch(e){
       if(version===epoch.current&&pending.current.get(name)===request)setSchema(current=>current?{...current,schemas:current.schemas.map(ns=>ns.name===name?{...ns,status:'error',error:dbErrMsg(e)}:ns)}:current)
