@@ -426,17 +426,20 @@ impl Driver for SqlServerDriver {
     async fn query(&self, sql: &str, max_rows: u32) -> Result<QueryResult, DbError> {
         let mut client = self.client.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {return Err(DbError::NotFound("closed SQL session".into()));}
+        let started_total = std::time::Instant::now();
 
         if is_row_returning(sql) || needs_session_batch(sql) {
-            // SELECT / WITH / EXEC — stream rows, honour max_rows
+            // SELECT / WITH / EXEC — stream ALL result sets, honouring max_rows per set
+            let started_exec = std::time::Instant::now();
             let mut stream = client
                 .simple_query(sql)
                 .await
                 .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let execute_ms = started_exec.elapsed().as_millis() as u64;
 
-            let mut columns: Vec<ColumnInfo> = vec![];
-            let mut rows: Vec<Vec<serde_json::Value>> = vec![];
-            let mut truncated = false;
+            let started_fetch = std::time::Instant::now();
+            let mut pages_map: std::collections::BTreeMap<usize, crate::db::result::ResultSetPage> =
+                std::collections::BTreeMap::new();
 
             while let Some(item) = stream
                 .try_next()
@@ -444,8 +447,13 @@ impl Driver for SqlServerDriver {
                 .map_err(|e| DbError::QueryFailed(e.to_string()))?
             {
                 match item {
-                    QueryItem::Metadata(meta) if meta.result_index() == 0 => {
-                        columns = meta
+                    QueryItem::Metadata(meta) => {
+                        let idx = meta.result_index();
+                        let entry = pages_map.entry(idx).or_insert_with(|| crate::db::result::ResultSetPage {
+                            label: Some(format!("Result {}", idx + 1)),
+                            ..Default::default()
+                        });
+                        entry.columns = meta
                             .columns()
                             .iter()
                             .map(|c| ColumnInfo {
@@ -455,34 +463,53 @@ impl Driver for SqlServerDriver {
                             })
                             .collect();
                     }
-                    QueryItem::Metadata(_) => {}
-                    QueryItem::Row(row) if row.result_index() == 0 => {
-                        if rows.len() < max_rows as usize {
+                    QueryItem::Row(row) => {
+                        let idx = row.result_index();
+                        let entry = pages_map.entry(idx).or_insert_with(|| crate::db::result::ResultSetPage {
+                            label: Some(format!("Result {}", idx + 1)),
+                            ..Default::default()
+                        });
+                        if entry.rows.len() < max_rows as usize {
                             let vals: Vec<serde_json::Value> =
                                 row.cells().map(|(_, cell)| cell_to_json(cell)).collect();
-                            rows.push(vals);
+                            entry.rows.push(vals);
                         } else {
-                            truncated = true;
+                            entry.truncated = true;
                         }
                     }
-                    QueryItem::Row(_) => {}
                 }
             }
+            let fetch_ms = started_fetch.elapsed().as_millis() as u64;
+
+            let pages: Vec<crate::db::result::ResultSetPage> = pages_map.into_values().collect();
+            let first = pages.first().cloned().unwrap_or_default();
+            let multi = if pages.len() > 1 { Some(pages) } else { None };
 
             Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
                 binary_cells: Vec::new(),
                 large_values: Vec::new(),
-                columns,
-                rows,
+                columns: first.columns,
+                rows: first.rows,
                 rows_affected: None,
-                truncated,
+                truncated: first.truncated,
+                result_sets: multi,
+                timing: Some(crate::db::result::QueryTiming {
+                    total_ms: started_total.elapsed().as_millis() as u64,
+                    connect_ms: None,
+                    parse_ms: None,
+                    execute_ms: Some(execute_ms),
+                    fetch_ms: Some(fetch_ms),
+                }),
+                ..Default::default()
             }))
         } else {
             // INSERT / UPDATE / DELETE / DDL — use execute for rows_affected
+            let started_exec = std::time::Instant::now();
             let result = client
                 .execute(sql, &[])
                 .await
                 .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let execute_ms = started_exec.elapsed().as_millis() as u64;
             let affected: u64 = result.rows_affected().iter().sum();
             Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
                 binary_cells: Vec::new(),
@@ -491,6 +518,14 @@ impl Driver for SqlServerDriver {
                 rows: vec![],
                 rows_affected: Some(affected),
                 truncated: false,
+                timing: Some(crate::db::result::QueryTiming {
+                    total_ms: started_total.elapsed().as_millis() as u64,
+                    connect_ms: None,
+                    parse_ms: None,
+                    execute_ms: Some(execute_ms),
+                    fetch_ms: Some(0),
+                }),
+                ..Default::default()
             }))
         }
     }

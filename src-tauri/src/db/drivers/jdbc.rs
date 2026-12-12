@@ -292,6 +292,7 @@ impl JdbcDriver {
         let request=self.proc.start("executeQuery",self.params(params))?;
         let request_id=request.id;let mut response=Box::pin(request.response());
         let mut abandoned=JdbcAbandoned{proc:self.proc.clone(),params:self.params(json!({})),closed:self.closed.clone(),armed:true};
+        let started = std::time::Instant::now();
         let received=tokio::select! {
             result=&mut response=>result,
             _=cancel.cancelled()=>{
@@ -310,7 +311,16 @@ impl JdbcDriver {
             }
         };
         abandoned.armed=false;
-        Ok(map_query_result(&self.response("executeQuery",received)?,max_rows))
+        let mut qr = map_query_result(&self.response("executeQuery",received)?,max_rows);
+        if qr.timing.is_none() {
+            let total_ms = started.elapsed().as_millis() as u64;
+            qr.timing = Some(crate::db::result::QueryTiming {
+                total_ms,
+                execute_ms: Some(total_ms),
+                ..Default::default()
+            });
+        }
+        Ok(qr)
     }
 
     fn meta_params(&self, schema: &str) -> Value {
@@ -322,7 +332,8 @@ impl Drop for JdbcDriver {
     fn drop(&mut self) { self.close(); }
 }
 
-/// Map the plugin's executeQuery result → catio QueryResult.
+/// Map the plugin's executeQuery result → catio QueryResult (including optional multi-result sets,
+/// server warnings/messages, timing, and error position when supplied by the sidecar).
 fn map_query_result(v: &Value, max_rows: u32) -> QueryResult {
     let columns: Vec<ColumnInfo> = v.get("columns").and_then(|c| c.as_array()).map(|arr| {
         arr.iter().enumerate().map(|(index, n)| ColumnInfo {
@@ -343,7 +354,72 @@ fn map_query_result(v: &Value, max_rows: u32) -> QueryResult {
 
     let affected = v.get("affected_rows").and_then(|a| a.as_u64());
     let rows_affected = if columns.is_empty() { affected.or(Some(0)) } else { None };
-    crate::db::typed_value::mark_binary_columns(QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected, truncated })
+
+    let result_sets = v
+        .get("result_sets")
+        .or_else(|| v.get("resultSets"))
+        .and_then(Value::as_array)
+        .filter(|arr| arr.len() > 1)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let sub = map_query_result(item, max_rows);
+                    crate::db::result::ResultSetPage {
+                        label: item.get("label").and_then(Value::as_str).map(str::to_string).or_else(|| Some(format!("Result {}", idx + 1))),
+                        columns: sub.columns,
+                        rows: sub.rows,
+                        binary_cells: sub.binary_cells,
+                        large_values: Vec::new(),
+                        rows_affected: sub.rows_affected,
+                        truncated: sub.truncated,
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+
+    let messages: Vec<crate::db::result::ServerMessage> = v
+        .get("messages")
+        .or_else(|| v.get("warnings"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    if let Some(s) = m.as_str() {
+                        Some(crate::db::result::ServerMessage {
+                            severity: "warning".into(),
+                            message: s.to_string(),
+                            code: None,
+                            timestamp_ms: None,
+                        })
+                    } else {
+                        serde_json::from_value::<crate::db::result::ServerMessage>(m.clone()).ok()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let timing = v
+        .get("timing")
+        .and_then(|t| serde_json::from_value::<crate::db::result::QueryTiming>(t.clone()).ok());
+    let error_position = v
+        .get("error_position")
+        .or_else(|| v.get("errorPosition"))
+        .and_then(|p| serde_json::from_value::<crate::db::result::ErrorPosition>(p.clone()).ok());
+
+    crate::db::typed_value::mark_binary_columns(QueryResult {
+        binary_cells: Vec::new(),
+        large_values: Vec::new(),
+        columns,
+        rows,
+        rows_affected,
+        truncated,
+        result_sets,
+        messages,
+        timing,
+        error_position,
+    })
 }
 
 /// Map the plugin's getColumns result → catio ColumnDef list.

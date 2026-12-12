@@ -83,7 +83,7 @@ pub fn parse_es_response(body: Value, max_rows: u32) -> QueryResult {
         let has_cursor = body.get("cursor").and_then(|c| c.as_str()).map_or(false, |c| !c.is_empty());
         let truncated = has_cursor || out.len() > max_rows as usize;
         out.truncate(max_rows as usize);
-        return QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows: out, rows_affected: None, truncated };
+        return QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows: out, rows_affected: None, truncated, ..Default::default() };
     }
     // 2) hits.hits
     if let Some(hits) = body.pointer("/hits/hits").and_then(|v| v.as_array()) {
@@ -112,6 +112,7 @@ pub fn parse_es_response(body: Value, max_rows: u32) -> QueryResult {
         ]],
         rows_affected: None,
         truncated: false,
+        ..Default::default()
     }
 }
 
@@ -140,7 +141,7 @@ fn flatten_hits(hits: &[Value], max_rows: u32) -> QueryResult {
         Some(v) => v.clone(),
         None => Value::Null,
     }).collect()).collect();
-    QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected: None, truncated }
+    QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected: None, truncated, ..Default::default() }
 }
 
 /// 聚合响应:bucket 聚合每桶一行(子对象取 .value);metric 聚合一行多列。
@@ -170,7 +171,7 @@ fn parse_aggregations(aggs: &Value) -> Option<QueryResult> {
         }).collect();
         let rows = rows_maps.iter().map(|r| keys.iter()
             .map(|k| r.get(k).cloned().unwrap_or(Value::Null)).collect()).collect();
-        return Some(QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected: None, truncated: false });
+        return Some(QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected: None, truncated: false, ..Default::default() });
     }
     let mut columns = Vec::new();
     let mut row = Vec::new();
@@ -179,7 +180,7 @@ fn parse_aggregations(aggs: &Value) -> Option<QueryResult> {
         row.push(sub.get("value").cloned().unwrap_or_else(|| Value::String(sub.to_string())));
     }
     if columns.is_empty() { return None; }
-    Some(QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows: vec![row], rows_affected: None, truncated: false })
+    Some(QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows: vec![row], rows_affected: None, truncated: false, ..Default::default() })
 }
 
 #[cfg(test)]

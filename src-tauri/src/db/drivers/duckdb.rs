@@ -130,12 +130,35 @@ fn resolve_catalog(conn: &Connection, database: &str) -> Result<String, DbError>
 }
 
 fn duckdb_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<QueryResult, DbError> {
+    let started_total = std::time::Instant::now();
     if !crate::db::pagination::returns_rows(DatabaseType::Duckdb, sql) {
+        let started_exec = std::time::Instant::now();
         let affected = conn.execute(sql, []).map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        return Ok(crate::db::typed_value::mark_binary_columns(QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns: vec![], rows: vec![], rows_affected: Some(affected as u64), truncated: false }));
+        let execute_ms = started_exec.elapsed().as_millis() as u64;
+        return Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
+            binary_cells: Vec::new(),
+            large_values: Vec::new(),
+            columns: vec![],
+            rows: vec![],
+            rows_affected: Some(affected as u64),
+            truncated: false,
+            timing: Some(crate::db::result::QueryTiming {
+                total_ms: started_total.elapsed().as_millis() as u64,
+                connect_ms: Some(0),
+                parse_ms: Some(0),
+                execute_ms: Some(execute_ms),
+                fetch_ms: Some(0),
+            }),
+            ..Default::default()
+        }));
     }
+    let started_parse = std::time::Instant::now();
     let mut stmt = conn.prepare(sql).map_err(|e| DbError::QueryFailed(e.to_string()))?;
+    let parse_ms = started_parse.elapsed().as_millis() as u64;
+    let started_exec = std::time::Instant::now();
     let arrow = stmt.query_arrow([]).map_err(|e| DbError::QueryFailed(e.to_string()))?;
+    let execute_ms = started_exec.elapsed().as_millis() as u64;
+    let started_fetch = std::time::Instant::now();
     let schema = arrow.get_schema();
     let columns = schema.fields().iter().map(|field| ColumnInfo {
         name: field.name().clone(),
@@ -152,7 +175,23 @@ fn duckdb_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<Q
                 .collect::<Result<Vec<_>, _>>()?);
         }
     }
-    Ok(crate::db::typed_value::mark_binary_columns(QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected: None, truncated }))
+    let fetch_ms = started_fetch.elapsed().as_millis() as u64;
+    Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
+        binary_cells: Vec::new(),
+        large_values: Vec::new(),
+        columns,
+        rows,
+        rows_affected: None,
+        truncated,
+        timing: Some(crate::db::result::QueryTiming {
+            total_ms: started_total.elapsed().as_millis() as u64,
+            connect_ms: Some(0),
+            parse_ms: Some(parse_ms),
+            execute_ms: Some(execute_ms),
+            fetch_ms: Some(fetch_ms),
+        }),
+        ..Default::default()
+    }))
 }
 
 #[async_trait]

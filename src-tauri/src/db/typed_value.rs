@@ -37,12 +37,28 @@ pub fn binary_type(name: &str) -> bool {
 
 /// Strictly typed engines can use column metadata; SQLite must mark each actual ValueRef instead.
 pub fn mark_binary_columns(mut result: QueryResult) -> QueryResult {
-    result.binary_cells = result.rows.iter().enumerate().flat_map(|(r, row)| {
-        let columns = &result.columns;
-        row.iter().enumerate().filter_map(move |(c, v)|
-            (!v.is_null() && columns.get(c).is_some_and(|col| binary_type(&col.type_name))).then_some([r,c]))
-    }).collect();
+    result.binary_cells = compute_binary_cells(&result.columns, &result.rows);
+    if let Some(ref mut pages) = result.result_sets {
+        for page in pages.iter_mut() {
+            page.binary_cells = compute_binary_cells(&page.columns, &page.rows);
+        }
+    }
     result
+}
+
+pub fn compute_binary_cells(
+    columns: &[crate::db::result::ColumnInfo],
+    rows: &[Vec<Value>],
+) -> Vec<[usize; 2]> {
+    rows.iter()
+        .enumerate()
+        .flat_map(|(r, row)| {
+            row.iter().enumerate().filter_map(move |(c, v)| {
+                (!v.is_null() && columns.get(c).is_some_and(|col| binary_type(&col.type_name)))
+                    .then_some([r, c])
+            })
+        })
+        .collect()
 }
 
 fn validate_columns(names: &[String], values: &[(String, Value)]) -> Result<HashSet<String>, DbError> {

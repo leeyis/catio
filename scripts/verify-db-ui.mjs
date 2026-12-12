@@ -422,6 +422,48 @@ function createRpcHandler() {
           binaryCells,
           largeValues,
           truncated: true,
+          ...(cmd === 'db_query'
+            ? {
+                resultSets: [
+                  {
+                    name: 'Result 1',
+                    columns: [
+                      { name: 'id', type: 'bigint', pk: true },
+                      { name: 'customer_id', type: 'bigint', fk: true },
+                      { name: 'status', type: 'text' },
+                      { name: 'amount', type: 'numeric(12,2)' },
+                      { name: 'region', type: 'text' },
+                    ],
+                    rows: rows.slice(0, 12).map(r => [r[0], r[1], r[2], r[3], r[6]]),
+                    truncated: false,
+                  },
+                  {
+                    name: 'Result 2',
+                    columns: [
+                      { name: 'region', type: 'text' },
+                      { name: 'order_count', type: 'bigint' },
+                      { name: 'total_amount', type: 'numeric(12,2)' },
+                    ],
+                    rows: [
+                      ['us-east-1', 42, 18420.5],
+                      ['eu-west-1', 31, 14210.0],
+                      ['ap-east-1', 27, 11895.25],
+                    ],
+                    truncated: false,
+                  },
+                ],
+                messages: [
+                  { severity: 'notice', message: 'NOTICE: using index orders_pkey on public.orders', detail: 'PostgreSQL 16.2 planner' },
+                ],
+                timing: {
+                  totalMs: 36,
+                  connectMs: 4,
+                  parseMs: 2,
+                  executeMs: 24,
+                  fetchMs: 6,
+                },
+              }
+            : {}),
         }
       }
       case 'db_read_large_value_chunk': {
@@ -508,6 +550,38 @@ function createRpcHandler() {
           matchedRows: 12,
           affectedRows: args.req?.dryRun ? 0 : 12,
           dryRun: !!args.req?.dryRun,
+        }
+      case 'db_split_query': {
+        const raw = String(args.sql || '').trim()
+        return raw ? [raw] : []
+      }
+      case 'db_explain':
+        return {
+          columns: [{ name: 'QUERY PLAN', type: 'json' }],
+          rows: [[JSON.stringify([{ Plan: { 'Node Type': 'Index Scan', 'Relation Name': 'orders', 'Index Name': 'orders_pkey', 'Total Cost': 18.4, 'Plan Rows': 12 } }])]],
+          truncated: false,
+        }
+      case 'db_preview_dml_changes':
+        return {
+          rewrittenSql: 'SELECT * FROM public.orders WHERE status = \'pending\' LIMIT 50',
+          estimatedRows: 12,
+          sample: {
+            columns: [
+              { name: 'id', type: 'bigint', pk: true },
+              { name: 'status', type: 'text' },
+              { name: 'amount', type: 'numeric(12,2)' },
+            ],
+            rows: [
+              [1002, 'pending', 97.75],
+              [1006, 'pending', 152.75],
+            ],
+            truncated: false,
+          },
+        }
+      case 'db_expand_wildcard':
+        return {
+          columns: ['id', 'customer_id', 'status', 'amount', 'region', 'created_at'],
+          expandedSql: '"id", "customer_id", "status", "amount", "region", "created_at"',
         }
       default:
         return null
@@ -1630,6 +1704,219 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       await runDropBtn.click()
       await checkRunAccent('expanded')
       await page.keyboard.press('Escape')
+    }
+
+    // Step 3b (wave1-sql): Verify Vite-bundled SQL Web Worker, 3 context <select> arrows,
+    // 5-mode Run dropdown, first/last-line anti-clipping Hover Card, parameter dialog,
+    // multi-result-sets / Messages / Timing tabs, and Multi-DB modal across all themes & viewports.
+    const runWave1Sql = suite === 'wave1-sql' || suite === 'wave1' || suite === 'all'
+    if (runWave1Sql) {
+      // ① Wait for real Vite-bundled module Web Worker to boot & respond with 0 404/CSP errors
+      const workerHost = page.locator('[data-sql-worker-mode]').first()
+      await workerHost.waitFor({ state: 'visible', timeout: 10000 })
+      await page.waitForFunction(
+        () => {
+          const el = document.querySelector('[data-sql-worker-mode]')
+          return (
+            el?.getAttribute('data-sql-worker-mode') === 'worker' &&
+            el?.getAttribute('data-sql-worker-ready') === 'true' &&
+            Number(el?.getAttribute('data-sql-worker-seq') || '0') >= 1
+          )
+        },
+        null,
+        { timeout: 10000 },
+      )
+      if (failedRequests.length > 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-sql:worker] HTTP >= 400 while booting SQL Worker: ${failedRequests.join(', ')}`)
+      }
+
+      // ② Assert all 3 context <select> elements (Schema / LIMIT / Timeout) are visible and carry --select-arrow
+      const ctxSelectCheck = await page.evaluate(() => {
+        const errs = []
+        const selects = [...document.querySelectorAll('.db-query-options select')].filter((el) => {
+          const st = getComputedStyle(el)
+          const r = el.getBoundingClientRect()
+          return st.display !== 'none' && r.width > 0 && r.height > 0
+        })
+        if (selects.length < 3) {
+          errs.push(`expected >= 3 visible context <select> controls in .db-query-options, got ${selects.length}`)
+        }
+        for (const sel of selects) {
+          const bgImg = getComputedStyle(sel).backgroundImage || ''
+          if (!bgImg.includes('data:image/svg+xml')) {
+            errs.push(`context <select aria-label="${sel.getAttribute('aria-label') || ''}"> missing --select-arrow (${bgImg})`)
+          }
+        }
+        return errs
+      })
+      allFailures.push(...ctxSelectCheck.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-sql:selects] ${f}`))
+
+      // ③ Verify 5-mode Run dropdown opens with 5 menuitems while keeping accent surface
+      if ((await runDropBtn.count()) > 0) {
+        await runDropBtn.click()
+        const runModeCount = await page.locator('[role="menu"] [role="menuitem"]').count()
+        if (runModeCount !== 5) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-sql:run-menu] expected 5 run mode menuitems, got ${runModeCount}`)
+        }
+        await page.keyboard.press('Escape')
+      }
+
+      // ④ Populate multi-line SQL with table refs on BOTH first line and last line + :min_amount parameter
+      const sqlDoc = [
+        'SELECT o.id, o.status, o.amount::numeric',
+        'FROM public.orders o',
+        'WHERE o.amount >= :min_amount',
+        '-- audit filter 1',
+        '-- audit filter 2',
+        '-- audit filter 3',
+        '-- audit filter 4',
+        '-- audit filter 5',
+        '-- audit filter 6',
+        '-- audit filter 7',
+        '-- audit filter 8',
+        'JOIN public.customers c ON c.id = o.customer_id;',
+      ].join('\n')
+
+      const prevSeq = Number((await workerHost.getAttribute('data-sql-worker-seq')) || '0')
+      const cmContent = page.locator('.db-sql-console .cm-content').first()
+      await cmContent.click()
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A')
+      await page.keyboard.insertText(sqlDoc)
+
+      await page.waitForFunction(
+        (minSeq) => {
+          const el = document.querySelector('[data-sql-worker-mode]')
+          const seq = Number(el?.getAttribute('data-sql-worker-seq') || '0')
+          const refs = document.querySelectorAll('.cm-sql-ident-ref').length
+          const params = document.querySelectorAll('.param-tok').length
+          const plays = document.querySelectorAll('.cm-sql-play-gutter .gutter-play').length
+          return seq > minSeq && refs >= 2 && params >= 1 && plays >= 1
+        },
+        prevSeq,
+        { timeout: 10000 },
+      )
+
+      // Check Hover Card on BOTH first table ref (near top) and last table ref (near bottom)
+      const identRefs = page.locator('.cm-sql-ident-ref')
+      const refCount = await identRefs.count()
+      const verifyHoverUnclipped = async (label, locator) => {
+        await locator.scrollIntoViewIfNeeded()
+        await locator.hover()
+        await page.waitForSelector('#sql-hover-card', { state: 'visible', timeout: 5000 })
+        const check = await page.evaluate(() => {
+          const card = document.getElementById('sql-hover-card')
+          const root = document.querySelector('[data-sql-worker-mode]')
+          if (!card || !root) return { ok: false, reason: 'missing card or root' }
+          const c = card.getBoundingClientRect()
+          const r = root.getBoundingClientRect()
+          const clippedRoot = c.left < r.left - 1 || c.top < r.top - 1 || c.right > r.right + 1 || c.bottom > r.bottom + 1
+          const clippedVp = c.left < 0 || c.top < 0 || c.right > window.innerWidth + 1 || c.bottom > window.innerHeight + 1
+          if (clippedRoot || clippedVp) {
+            return {
+              ok: false,
+              reason: `card (${Math.round(c.left)},${Math.round(c.top)}..${Math.round(c.right)},${Math.round(c.bottom)}) clipped against editor (${Math.round(r.left)},${Math.round(r.top)}..${Math.round(r.right)},${Math.round(r.bottom)}) or viewport (${window.innerWidth}x${window.innerHeight})`,
+            }
+          }
+          return { ok: true, height: c.height, width: c.width }
+        })
+        if (!check.ok) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-sql:hover-${label}] ${check.reason}`)
+        }
+      }
+
+      await verifyHoverUnclipped('first-line', identRefs.first())
+      await verifyHoverUnclipped('last-line', identRefs.nth(refCount - 1))
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu07-${mode}-${theme}-hover-card.png`), animations: 'disabled' })
+      }
+      // Move pointer away from editor to dismiss Hover Card cleanly
+      await page.mouse.move(4, 4)
+
+      // ⑤ Click Run -> unbound :min_amount opens #modal-params -> fill & execute -> verify multi-result-sets + Messages + Timing
+      await page.locator('[data-testid="sql-run"]').click()
+      await page.waitForSelector('#modal-params', { state: 'visible', timeout: 5000 })
+      const paramsInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...paramsInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-sql:params-modal] ${f}`))
+      agg.selectArrowsMissing += paramsInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += paramsInv.metrics.fallbackIcons
+      agg.leftStripes += paramsInv.metrics.leftStripes
+      agg.wcagFailures += paramsInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu07-${mode}-${theme}-modal-params.png`), animations: 'disabled' })
+      }
+
+      await page.locator('[data-testid="sql-param-input-min_amount"]').fill('100')
+      await page.locator('[data-testid="sql-params-execute"]').click()
+      await page.waitForSelector('#modal-params', { state: 'hidden', timeout: 5000 })
+      await page.waitForSelector('[data-testid="sql-result-tab-1"]', { timeout: 5000 })
+      await page.waitForSelector('[data-testid="sql-result-tab-2"]', { timeout: 5000 })
+
+      // Switch to Result 2, Messages (PG NOTICE), and Timing (36 ms breakdown)
+      await page.locator('[data-testid="sql-result-tab-2"]').click()
+      await page.locator('[data-testid="sql-tab-messages"]').click()
+      const logText = (await page.locator('[data-testid="sql-execution-log"]').textContent()) || ''
+      if (!logText.includes('orders_pkey')) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-sql:messages] expected server NOTICE in Messages tab, got: "${logText.slice(0, 120)}"`)
+      }
+      await page.locator('[data-testid="sql-tab-timing"]').click()
+      const timingText = (await page.locator('[data-testid="sql-timing-panel"]').textContent()) || ''
+      if (!timingText.includes('36 ms')) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave1-sql:timing] expected 36 ms total timing breakdown, got: "${timingText.slice(0, 120)}"`)
+      }
+      await page.locator('[data-testid="sql-result-tab-1"]').click()
+
+      const sqlAfterRunInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...sqlAfterRunInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-sql:console] ${f}`))
+      agg.selectArrowsMissing += sqlAfterRunInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += sqlAfterRunInv.metrics.fallbackIcons
+      agg.leftStripes += sqlAfterRunInv.metrics.leftStripes
+      agg.wcagFailures += sqlAfterRunInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu07-${mode}-${theme}-sql-console.png`), animations: 'disabled' })
+      }
+
+      // ⑥ Open Multi-DB dialog (#modal-multidb) and verify modal + custom checkboxes + backdrop luminance
+      await page.locator('[data-testid="sql-multidb-btn"]').click()
+      await page.waitForSelector('#modal-multidb', { state: 'visible', timeout: 5000 })
+      const multiInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...multiInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave1-sql:multidb] ${f}`))
+      agg.selectArrowsMissing += multiInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += multiInv.metrics.fallbackIcons
+      agg.leftStripes += multiInv.metrics.leftStripes
+      agg.wcagFailures += multiInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu07-${mode}-${theme}-modal-multidb.png`), animations: 'disabled' })
+      }
+      await page.locator('#modal-multidb button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('#modal-multidb', { state: 'hidden', timeout: 5000 })
     }
 
     // Assertion #9 base hook: TitleBar never contains a search input

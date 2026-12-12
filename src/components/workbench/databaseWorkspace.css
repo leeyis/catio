@@ -154,3 +154,49 @@
 .db-structure .structrow-actions .icon-btn { width:24px; height:24px; }
 .db-structure .structrow:focus-within .structrow-actions { opacity:1; }
 @media (prefers-reduced-motion:reduce) { .db-workbench * { scroll-behavior:auto; } }
+
+/* WU-07: SQL Pro editor gutter play, parameter tokens, hover card, and error position markers */
+.cm-sql-play-gutter { width:20px; min-width:20px; }
+.cm-sql-play-gutter .cm-gutterElement { display:flex; align-items:center; justify-content:center; padding:0; }
+.gutter-play {
+  display:inline-flex; align-items:center; justify-content:center;
+  width:16px; height:16px; padding:0; border:0; border-radius:4px;
+  background:transparent; color:var(--text-tertiary); cursor:pointer;
+  opacity:.72; transition:opacity .12s, background-color .12s, color .12s;
+}
+.gutter-play:hover,
+.gutter-play:focus-visible {
+  opacity:1; background:var(--accent-soft); color:var(--accent-primary);
+  outline:none;
+}
+.gutter-play:focus-visible { outline:1.5px solid var(--accent-primary); outline-offset:1px; }
+.param-tok {
+  display:inline-block; padding:0 4px; border-radius:3px;
+  background:var(--surface-sunken); color:var(--text-primary);
+  border:1px solid var(--border-hairline-alt); cursor:pointer;
+  transition:border-color .12s, background-color .12s, color .12s;
+}
+.param-tok:hover {
+  border-color:var(--accent-primary); background:var(--accent-soft); color:var(--accent-primary);
+}
+.cm-sql-ident-ref {
+  border-bottom:1px dotted var(--border-hairline-alt); cursor:pointer;
+}
+.cm-sql-ident-ref:hover {
+  border-bottom-color:var(--accent-primary); color:var(--accent-primary);
+}
+.cm-sql-error-pos {
+  text-decoration:underline wavy var(--danger-fg);
+  text-underline-offset:3px;
+  background:var(--danger-soft);
+  border-radius:2px;
+}
+.sql-hover {
+  position:absolute; z-index:35; width:268px; max-width:calc(100% - 16px);
+  padding:10px 12px; border-radius:8px;
+  background:var(--surface-elevated); color:var(--text-primary);
+  border:1px solid var(--border-hairline-alt);
+  box-shadow:var(--shadow-dropdown);
+  font-size:11.5px; line-height:1.5;
+  pointer-events:auto;
+}

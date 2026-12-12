@@ -1,8 +1,13 @@
-import { describe, it, expect, beforeAll } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { describe, it, expect, beforeAll, vi } from 'vitest'
+import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { LanguageProvider } from '../../state/LanguageContext'
 import i18n from '../../i18n'
-import { ExplainPlanViewer } from './ExplainPlanViewer'
+import {
+  ExplainPlanViewer,
+  explainPlanToTableData,
+  explainPlanToCsv,
+  explainPlanToHtml,
+} from './ExplainPlanViewer'
 import type { ParsedExplainPlan } from './explainPlan'
 
 const plan: ParsedExplainPlan = {
@@ -58,5 +63,31 @@ describe('ExplainPlanViewer', () => {
     wrap(<ExplainPlanViewer plan={plan} />)
     fireEvent.click(screen.getByTestId('explain-view-summary'))
     expect(screen.getByText('orders_pkey')).toBeInTheDocument()
+  })
+
+  it('copies raw JSON, preserves Locate source SQL, and formats CSV/HTML/table exports', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    const onLocateSource = vi.fn()
+    wrap(<ExplainPlanViewer plan={plan} sourceSql="SELECT * FROM users" onLocateSource={onLocateSource} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Locate source SQL' }))
+    expect(onLocateSource).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByTestId('explain-copy-json'))
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+    expect(writeText.mock.calls[0][0]).toContain('Seq Scan')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Export plan' }))
+    expect(screen.getByRole('menuitem', { name: 'Export JSON' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Export CSV' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Export HTML' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Export XLSX' })).toBeInTheDocument()
+
+    const tbl = explainPlanToTableData(plan)
+    expect(tbl.rows).toHaveLength(2)
+    expect(tbl.rows[1]).toContain('orders_pkey')
+    expect(explainPlanToCsv(plan)).toContain('Seq Scan,users')
+    expect(explainPlanToHtml(plan, 'SELECT * FROM users')).toContain('<title>EXPLAIN Plan (POSTGRES)</title>')
   })
 })

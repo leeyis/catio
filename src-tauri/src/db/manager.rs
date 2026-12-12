@@ -794,9 +794,19 @@ impl ConnManager {
             if guard.token.is_cancelled() {
                 return Err(DbError::Cancelled);
             }
-            driver
+            let started = Instant::now();
+            let mut qr = driver
                 .query_cancellable(sql, max_rows, namespace, guard.token.clone())
-                .await
+                .await?;
+            if qr.timing.is_none() {
+                let total_ms = started.elapsed().as_millis() as u64;
+                qr.timing = Some(crate::db::result::QueryTiming {
+                    total_ms,
+                    execute_ms: Some(total_ms),
+                    ..Default::default()
+                });
+            }
+            Ok(qr)
         }
         .await;
         let normalized = match result {

@@ -540,7 +540,9 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
                   querySessions={!!caps.querySessions} workbenchId={workbenchId} sessionOwnerId={workbenchId+':'+tb.id}
                   initialCode={queryInitialCode[tb.qid]} initialDefaultSchema={tb.defaultSchema} autoRun={autoRunByTab[tb.id]}
                   onFullscreenChange={(fs) => setFsByTab(m => (m[tb.id] === fs ? m : { ...m, [tb.id]: fs }))}
-                  active={shown && tb.id === activeId} engine={conn.engine} engineId={conn.engineId} connName={conn.name} profileId={conn.id} />
+                  active={shown && tb.id === activeId} engine={conn.engine} engineId={conn.engineId} connName={conn.name} profileId={conn.id}
+                  readOnly={conn.readOnly} isProduction={conn.prod} savePassword={conn.savePassword}
+                  onNavigateObject={(schemaName, tableName) => pickTable(schemaName || tb.defaultSchema || namespaces[0]?.name || '', tableName, true)} />
               )}
               {tb.kind === 'er' && (
                 <ERDiagram connId={connId ?? undefined} schema={tb.schema} onOpenTable={tname => pickTable(tb.schema, tname,true)} />

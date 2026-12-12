@@ -283,7 +283,7 @@ fn docs_to_result(mut docs: Vec<Document>, max_rows: u32) -> QueryResult {
             None => serde_json::Value::Null,
         }).collect()
     }).collect();
-    QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected: None, truncated }
+    QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected: None, truncated, ..Default::default() }
 }
 
 #[async_trait]
@@ -337,7 +337,7 @@ impl Driver for MongoDriver {
 
         // 写命令的统一回执:空表格 + rows_affected。
         fn affected(n: u64) -> QueryResult {
-            QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns: vec![], rows: vec![], rows_affected: Some(n), truncated: false }
+            QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns: vec![], rows: vec![], rows_affected: Some(n), truncated: false, ..Default::default() }
         }
 
         match cmd {
@@ -376,6 +376,7 @@ impl Driver for MongoDriver {
                     rows: vec![vec![safe_i64_to_json(n as i64)]],
                     rows_affected: None,
                     truncated: false,
+                    ..Default::default()
                 })
             }
             MongoCommand::Aggregate { collection, pipeline } => {

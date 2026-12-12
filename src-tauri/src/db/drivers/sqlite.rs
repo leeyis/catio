@@ -79,7 +79,10 @@ fn sqlite_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<Q
             }
             Authorization::Allow
         }));
+        let started_total = std::time::Instant::now();
+        let started_parse = std::time::Instant::now();
         let prepared = conn.prepare(sql);
+        let parse_ms = started_parse.elapsed().as_millis() as u64;
         // Clear on prepare errors as well as success. Never leave a callback on the connection.
         conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         let mut stmt = prepared.map_err(|e| DbError::QueryFailed(e.to_string()))?;
@@ -93,8 +96,10 @@ fn sqlite_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<Q
             // statement's direct change count when this execution changed total_changes.
             // Do not report the delta itself: it also includes trigger/FK side effects.
             let before = conn.total_changes();
+            let started_exec = std::time::Instant::now();
             let direct = stmt.execute([])
                 .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let execute_ms = started_exec.elapsed().as_millis() as u64;
             let affected = if dml.load(Ordering::Relaxed) && !command.load(Ordering::Relaxed) && conn.total_changes() != before { direct } else { 0 };
             return Ok(QueryResult {
                 binary_cells: Vec::new(),
@@ -103,6 +108,14 @@ fn sqlite_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<Q
                 rows: vec![],
                 rows_affected: Some(affected as u64),
                 truncated: false,
+                timing: Some(crate::db::result::QueryTiming {
+                    total_ms: started_total.elapsed().as_millis() as u64,
+                    connect_ms: Some(0),
+                    parse_ms: Some(parse_ms),
+                    execute_ms: Some(execute_ms),
+                    fetch_ms: Some(0),
+                }),
+                ..Default::default()
             });
         }
 
@@ -117,9 +130,12 @@ fn sqlite_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<Q
         let mut binary_cells = Vec::new();
         let mut truncated = false;
 
+        let started_exec = std::time::Instant::now();
         let mut query_rows = stmt.query([])
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let execute_ms = started_exec.elapsed().as_millis() as u64;
 
+        let started_fetch = std::time::Instant::now();
         while let Some(row) = query_rows.next()
             .map_err(|e| DbError::QueryFailed(e.to_string()))?
         {
@@ -136,8 +152,24 @@ fn sqlite_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<Q
             }
             rows.push(out);
         }
+        let fetch_ms = started_fetch.elapsed().as_millis() as u64;
 
-        Ok(QueryResult { binary_cells, large_values: Vec::new(), columns, rows, rows_affected: None, truncated })
+        Ok(QueryResult {
+            binary_cells,
+            large_values: Vec::new(),
+            columns,
+            rows,
+            rows_affected: None,
+            truncated,
+            timing: Some(crate::db::result::QueryTiming {
+                total_ms: started_total.elapsed().as_millis() as u64,
+                connect_ms: Some(0),
+                parse_ms: Some(parse_ms),
+                execute_ms: Some(execute_ms),
+                fetch_ms: Some(fetch_ms),
+            }),
+            ..Default::default()
+        })
 }
 
 #[async_trait]

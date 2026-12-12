@@ -6,6 +6,7 @@ import i18n from '../../i18n'
 import { SqlConsole } from './SqlConsole'
 import { EditorView } from '@codemirror/view'
 import type { DataGridProps } from './DataGrid'
+import { mergeMultiDbResults, mergedResultToCsv, mergedResultToJson } from './MultiDbExecuteDialog'
 
 const api = vi.hoisted(() => ({ runQuery: vi.fn(), splitQuery: vi.fn(), cancelQuery: vi.fn(), grid: null as DataGridProps | null }))
 vi.mock('../../services/db', async original => ({
@@ -111,5 +112,90 @@ describe('SQL execution truthfulness', () => {
     await screen.findByTestId('result-grid')
     expect(api.grid?.truncated).toBe(true)
     expect(api.grid?.engine).toBe('postgres')
+  })
+
+  it('prompts for unbound SQL parameters before executing and substitutes bound values', async () => {
+    api.runQuery.mockResolvedValue({ columns: [{ name: 'id', type: 'int' }], rows: [[42]] })
+    wrap('postgres', 'SELECT * FROM orders WHERE id = :order_id AND amount::numeric > 0')
+    expect(screen.getByTestId('sql-params-btn')).toHaveTextContent('Parameters (1)')
+    fireEvent.click(screen.getByTestId('sql-run'))
+    const dialog = await screen.findByTestId('sql-params-modal')
+    expect(api.runQuery).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByTestId('sql-param-input-order_id'), { target: { value: '42' } })
+    fireEvent.click(screen.getByTestId('sql-params-execute'))
+    await waitFor(() => expect(api.runQuery).toHaveBeenCalledTimes(1))
+    expect(api.runQuery.mock.calls[0][1]).toBe('SELECT * FROM orders WHERE id = 42 AND amount::numeric > 0')
+    expect(dialog).not.toBeInTheDocument()
+  })
+
+  it('renders multiple result sets, server messages, and timing breakdown tabs', async () => {
+    api.runQuery.mockResolvedValue({
+      columns: [{ name: 'a', type: 'int' }],
+      rows: [[1]],
+      resultSets: [
+        { name: 'Result 1', columns: [{ name: 'a', type: 'int' }], rows: [[1]] },
+        { name: 'Result 2', columns: [{ name: 'b', type: 'text' }], rows: [['two']] },
+      ],
+      messages: [{ severity: 'notice', message: 'pg notice: index used' }],
+      timing: { totalMs: 28, connectMs: 3, parseMs: 2, executeMs: 18, fetchMs: 5 },
+    })
+    wrap('postgres', 'SELECT 1; SELECT 2')
+    fireEvent.click(screen.getByTestId('sql-run'))
+    await screen.findByTestId('result-grid')
+    expect(screen.getByRole('button', { name: 'Result 1' })).toBeInTheDocument()
+    const rs2 = screen.getByRole('button', { name: 'Result 2' })
+    fireEvent.click(rs2)
+    expect(api.grid?.rows).toEqual([['two']])
+
+    fireEvent.click(screen.getByRole('button', { name: /Messages/ }))
+    expect(screen.getByTestId('sql-execution-log')).toHaveTextContent('pg notice: index used')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Timing' }))
+    expect(screen.getByTestId('sql-timing-panel')).toHaveTextContent('28 ms')
+    expect(screen.getByTestId('sql-timing-panel')).toHaveTextContent('18 ms')
+  })
+
+  it('merges multi-DB query results by column name (UNION) and serializes CSV/JSON', () => {
+    const merged = mergeMultiDbResults([
+      {
+        target: { connId: 'c1', name: 'db-east', engine: 'postgres' },
+        status: 'ok',
+        durationMs: 12,
+        result: {
+          columns: [{ name: 'id', type: 'int' }, { name: 'region', type: 'text' }],
+          rows: [[1, 'us-east']],
+        },
+      },
+      {
+        target: { connId: 'c2', name: 'db-west', engine: 'postgres' },
+        status: 'ok',
+        durationMs: 15,
+        result: {
+          columns: [{ name: 'region', type: 'text' }, { name: 'id', type: 'int' }, { name: 'extra', type: 'text' }],
+          rows: [['us-west', 2, 'ok']],
+        },
+      },
+    ])
+    expect(merged.sourceCount).toBe(2)
+    expect(merged.columns).toEqual(['__source_db', 'id', 'region', 'extra'])
+    expect(merged.rows).toEqual([
+      ['db-east', 1, 'us-east', null],
+      ['db-west', 2, 'us-west', 'ok'],
+    ])
+    expect(mergedResultToCsv(merged)).toContain('db-east,1,us-east,')
+    expect(JSON.parse(mergedResultToJson(merged))[1]).toEqual({
+      __source_db: 'db-west',
+      id: 2,
+      region: 'us-west',
+      extra: 'ok',
+    })
+  })
+
+  it('opens Multi-DB execution dialog from toolbar and renders target selection', async () => {
+    wrap('postgres', 'SELECT 1')
+    fireEvent.click(screen.getByTestId('sql-multidb-btn'))
+    const modal = await screen.findByTestId('sql-multidb-modal')
+    expect(modal).toBeVisible()
+    expect(modal).toHaveAttribute('id', 'modal-multidb')
   })
 })

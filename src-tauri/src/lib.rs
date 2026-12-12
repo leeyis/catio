@@ -318,7 +318,10 @@ pub fn run() {
             agent::commands::agent_cancel,
             // ── WU-05: DataGrid editability & conditional batch update ───────
             db::commands::db_analyze_query_editability,
-            db::commands::db_execute_conditional_update
+            db::commands::db_execute_conditional_update,
+            // ── WU-07: DML change preview & SELECT * wildcard expansion ──────
+            db::commands::db_preview_dml_changes,
+            db::commands::db_expand_wildcard
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

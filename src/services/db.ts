@@ -1206,3 +1206,55 @@ export async function executeConditionalUpdate(
   }
   return rpc<ConditionalUpdateResult>('db_execute_conditional_update', { connId, req })
 }
+
+// ---- WU-07: DML change preview & SELECT * wildcard expansion ----
+
+export interface DmlChangePreviewResult {
+  operation: 'UPDATE' | 'DELETE' | string
+  targetTable: string
+  previewSql: string
+  estimatedRows: number
+  sample: QueryResult
+  warnings: string[]
+}
+
+export interface ExpandWildcardResult {
+  schema?: string | null
+  table: string
+  columns: string[]
+  columnListSql: string
+}
+
+export async function previewDmlChanges(
+  connId: string,
+  sql: string,
+  defaultNamespace?: string,
+  maxRows = 100,
+): Promise<DmlChangePreviewResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('DML change preview requires an active backend')
+  }
+  return rpc<DmlChangePreviewResult>('db_preview_dml_changes', {
+    connId,
+    sql,
+    ...(defaultNamespace ? { defaultNamespace } : {}),
+    maxRows,
+  })
+}
+
+export async function expandWildcard(
+  connId: string,
+  schema: string | undefined,
+  table: string,
+  tableAlias?: string,
+): Promise<ExpandWildcardResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Expanding SELECT * requires an active backend')
+  }
+  return rpc<ExpandWildcardResult>('db_expand_wildcard', {
+    connId,
+    ...(schema ? { schema } : {}),
+    table,
+    ...(tableAlias ? { tableAlias } : {}),
+  })
+}

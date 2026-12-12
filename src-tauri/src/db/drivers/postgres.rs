@@ -10,15 +10,22 @@ use crate::db::dialect::quote_ident;
 use crate::db::driver::{ConnectArgs, Driver, TableInfo, TableStructure, ErRelation};
 use crate::db::result::QueryResult;
 
+struct PgConsoleConn {
+    client: tokio_postgres::Client,
+    notices: Arc<parking_lot::Mutex<Vec<crate::db::result::ServerMessage>>>,
+}
+
 pub struct PostgresDriver {
     pool: Pool,
+    pg_config: tokio_postgres::Config,
+    tls_server_name: Option<String>,
     is_query_session: bool,
     backend_pid: std::sync::atomic::AtomicI32,
     cancel_tls: Option<rustls::ClientConfig>,
     // Console statements share a pinned session per connection; metadata and atomic
     // grid/import jobs keep their independent pool leases. Temp tables and explicit
     // BEGIN/COMMIT/ROLLBACK must not vanish between console executions.
-    console: tokio::sync::Mutex<Option<deadpool_postgres::ClientWrapper>>,
+    console: tokio::sync::Mutex<Option<PgConsoleConn>>,
     console_poisoned: Arc<std::sync::atomic::AtomicBool>,
     // reserved for family dialect dispatch (cockroachdb/redshift/etc.)
     #[allow(dead_code)]
@@ -95,6 +102,8 @@ impl PostgresDriver {
         let cancel_tls = if pg_uses_tls(args) {
             Some(build_tls_config(args).map_err(DbError::ConnectFailed)?)
         } else { None };
+        let pg_config = cfg.clone();
+        let tls_server_name = args.tls_server_name.clone();
         // 仅 Disable 走纯 NoTls；其余(Require/Prefer)挂接 rustls connector。
         // Prefer 语义保持完整:cfg.ssl_mode 已设为 Prefer,tokio-postgres 会先尝试
         // TLS,若服务端拒绝 SSL 协商则自动以明文重连——挂接 connector 不会破坏这一
@@ -120,8 +129,92 @@ impl PostgresDriver {
         };
         // 立即取一个连接验证可达 + 认证
         let _client = pool.get().await.map_err(|e| map_pool_error(e))?;
-        Ok(Self { pool, is_query_session: false, backend_pid: std::sync::atomic::AtomicI32::new(0), profile: args.driver_profile.clone(), cancel_tls,
-            console: tokio::sync::Mutex::new(None), console_poisoned: Arc::new(std::sync::atomic::AtomicBool::new(false)) })
+        Ok(Self {
+            pool,
+            pg_config,
+            tls_server_name,
+            is_query_session: false,
+            backend_pid: std::sync::atomic::AtomicI32::new(0),
+            profile: args.driver_profile.clone(),
+            cancel_tls,
+            console: tokio::sync::Mutex::new(None),
+            console_poisoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Open a dedicated console/session PostgreSQL connection whose background driver
+    /// loop captures `AsyncMessage::Notice` (PG RAISE NOTICE / WARNING) in real time.
+    async fn connect_console(&self) -> Result<PgConsoleConn, DbError> {
+        let notices: Arc<parking_lot::Mutex<Vec<crate::db::result::ServerMessage>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let notices_bg = notices.clone();
+
+        fn push_notice(
+            buf: &Arc<parking_lot::Mutex<Vec<crate::db::result::ServerMessage>>>,
+            db_err: &tokio_postgres::error::DbError,
+        ) {
+            let mut list = buf.lock();
+            if list.len() >= 200 {
+                return;
+            }
+            let sev = db_err.severity().to_ascii_lowercase();
+            let severity = match sev.as_str() {
+                "warning" => "warning",
+                "error" | "fatal" | "panic" => "error",
+                "info" | "log" | "debug" => "info",
+                _ => "notice",
+            };
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .ok();
+            list.push(crate::db::result::ServerMessage {
+                severity: severity.to_string(),
+                message: db_err.message().to_string(),
+                code: Some(db_err.code().code().to_string()),
+                timestamp_ms: ts,
+            });
+        }
+
+        let client = if let Some(ref tls_cfg) = self.cancel_tls {
+            let connector = SniOverrideMakeTlsConnect {
+                inner: tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg.clone()),
+                server_name: self.tls_server_name.clone(),
+            };
+            let (client, mut connection) = self
+                .pg_config
+                .connect(connector)
+                .await
+                .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+            tokio::spawn(async move {
+                loop {
+                    match futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await {
+                        Some(Ok(tokio_postgres::AsyncMessage::Notice(n))) => push_notice(&notices_bg, &n),
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => break,
+                    }
+                }
+            });
+            client
+        } else {
+            let (client, mut connection) = self
+                .pg_config
+                .connect(NoTls)
+                .await
+                .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+            tokio::spawn(async move {
+                loop {
+                    match futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await {
+                        Some(Ok(tokio_postgres::AsyncMessage::Notice(n))) => push_notice(&notices_bg, &n),
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => break,
+                    }
+                }
+            });
+            client
+        };
+
+        Ok(PgConsoleConn { client, notices })
     }
 }
 
@@ -329,8 +422,18 @@ fn map_pool_error(e: PoolError) -> DbError {
 /// "foo" does not exist`) lives in `as_db_error()`. Append the server HINT when
 /// present (Postgres often suggests the right schema-qualified name there).
 fn pg_query_err(e: &tokio_postgres::Error) -> DbError {
+    pg_query_err_with_sql(e, None)
+}
+
+fn pg_query_err_with_sql(e: &tokio_postgres::Error, sql: Option<&str>) -> DbError {
     if let Some(db) = e.as_db_error() {
         let mut msg = db.message().to_string();
+        if let Some(sql_text) = sql {
+            if let Some(tokio_postgres::error::ErrorPosition::Original(pos)) = db.position() {
+                let ep = crate::db::result::offset_to_error_position(sql_text, *pos as usize);
+                msg.push_str(&format!(" (line {}, col {})", ep.line, ep.column));
+            }
+        }
         if let Some(hint) = db.hint() {
             msg.push_str(" (hint: ");
             msg.push_str(hint);
@@ -343,39 +446,207 @@ fn pg_query_err(e: &tokio_postgres::Error) -> DbError {
 }
 
 async fn pg_query_on_client(
-    client: &tokio_postgres::Client, sql: &str, max_rows: u32,
+    client: &tokio_postgres::Client,
+    sql: &str,
+    max_rows: u32,
 ) -> Result<QueryResult, DbError> {
-    use crate::db::result::ColumnInfo;
+    pg_query_on_client_timed(client, sql, max_rows, None).await
+}
+
+async fn pg_query_on_client_timed(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    max_rows: u32,
+    connect_ms: Option<u64>,
+) -> Result<QueryResult, DbError> {
+    use crate::db::result::{ColumnInfo, QueryTiming, ResultSetPage};
     use futures_util::{StreamExt, pin_mut};
     use tokio_postgres::SimpleQueryMessage;
-    // Prepare obtains metadata even for an empty result. Text protocol then preserves
-    // arbitrary NUMERIC precision, UUID, enum/domain/array, ctid and extension types
-    // without pretending an unsupported binary FromSql conversion was SQL NULL.
-    let stmt = client.prepare(sql).await.map_err(|e| pg_query_err(&e))?;
-    let columns: Vec<ColumnInfo> = stmt.columns().iter().map(|c| ColumnInfo {
-        name: c.name().to_string(), type_name: c.type_().name().to_string(), pk: false,
-    }).collect();
-    let stream = client.simple_query_raw(sql).await.map_err(|e| pg_query_err(&e))?;
-    pin_mut!(stream);
-    let mut rows = Vec::new();
-    let mut binary_cells = Vec::new();
-    let mut affected = None;
-    let mut truncated = false;
-    while let Some(message) = stream.next().await {
-        match message.map_err(|e| pg_query_err(&e))? {
-            SimpleQueryMessage::Row(row) => {
-                if rows.len() >= max_rows as usize { truncated = true; continue; }
-                for (i, col) in stmt.columns().iter().enumerate() {
-                    if pg_base_type(col.type_()) == &tokio_postgres::types::Type::BYTEA && row.get(i).is_some() { binary_cells.push([rows.len(),i]); }
-                }
-                rows.push(stmt.columns().iter().enumerate().map(|(i, col)|
-                    pg_text_value(row.get(i), col.type_())).collect::<Result<Vec<_>,_>>()?);
+
+    let started_total = std::time::Instant::now();
+    let started_parse = std::time::Instant::now();
+    // Prepare obtains rich type metadata even for an empty result. If the user sent a
+    // multi-command simple batch (`42601` / "cannot insert multiple commands into a prepared statement"),
+    // fall back to multi-result-set `simple_query_raw` without failing.
+    let prepared = match client.prepare(sql).await {
+        Ok(stmt) => Some(stmt),
+        Err(e) => {
+            let is_multi_cmd = e.as_db_error().is_some_and(|db| {
+                db.code() == &SqlState::SYNTAX_ERROR
+                    && db.message().to_ascii_lowercase().contains("multiple commands")
+            });
+            if is_multi_cmd {
+                None
+            } else {
+                return Err(pg_query_err_with_sql(&e, Some(sql)));
             }
-            SimpleQueryMessage::CommandComplete(count) if columns.is_empty() => affected = Some(count),
+        }
+    };
+    let parse_ms = started_parse.elapsed().as_millis() as u64;
+
+    let started_exec = std::time::Instant::now();
+    let stream = client
+        .simple_query_raw(sql)
+        .await
+        .map_err(|e| pg_query_err_with_sql(&e, Some(sql)))?;
+    let execute_ms = started_exec.elapsed().as_millis() as u64;
+
+    let started_fetch = std::time::Instant::now();
+    pin_mut!(stream);
+
+    if let Some(stmt) = prepared {
+        let columns: Vec<ColumnInfo> = stmt
+            .columns()
+            .iter()
+            .map(|c| ColumnInfo {
+                name: c.name().to_string(),
+                type_name: c.type_().name().to_string(),
+                pk: false,
+            })
+            .collect();
+        let mut rows = Vec::new();
+        let mut binary_cells = Vec::new();
+        let mut affected = None;
+        let mut truncated = false;
+        while let Some(message) = stream.next().await {
+            match message.map_err(|e| pg_query_err_with_sql(&e, Some(sql)))? {
+                SimpleQueryMessage::Row(row) => {
+                    if rows.len() >= max_rows as usize {
+                        truncated = true;
+                        continue;
+                    }
+                    for (i, col) in stmt.columns().iter().enumerate() {
+                        if pg_base_type(col.type_()) == &tokio_postgres::types::Type::BYTEA
+                            && row.get(i).is_some()
+                        {
+                            binary_cells.push([rows.len(), i]);
+                        }
+                    }
+                    rows.push(
+                        stmt.columns()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, col)| pg_text_value(row.get(i), col.type_()))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    );
+                }
+                SimpleQueryMessage::CommandComplete(count) if columns.is_empty() => {
+                    affected = Some(count);
+                }
+                _ => {}
+            }
+        }
+        let fetch_ms = started_fetch.elapsed().as_millis() as u64;
+        return Ok(QueryResult {
+            binary_cells,
+            large_values: Vec::new(),
+            columns,
+            rows,
+            rows_affected: affected,
+            truncated,
+            timing: Some(QueryTiming {
+                total_ms: started_total.elapsed().as_millis() as u64,
+                connect_ms,
+                parse_ms: Some(parse_ms),
+                execute_ms: Some(execute_ms),
+                fetch_ms: Some(fetch_ms),
+            }),
+            ..Default::default()
+        });
+    }
+
+    // Multi-command simple query path: capture every result set cleanly into `ResultSetPage`s.
+    let mut pages: Vec<ResultSetPage> = Vec::new();
+    let mut current_cols: Vec<ColumnInfo> = Vec::new();
+    let mut current_rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut current_truncated = false;
+    let mut saw_row_desc = false;
+
+    while let Some(message) = stream.next().await {
+        match message.map_err(|e| pg_query_err_with_sql(&e, Some(sql)))? {
+            SimpleQueryMessage::RowDescription(desc) => {
+                if saw_row_desc {
+                    pages.push(ResultSetPage {
+                        label: Some(format!("Result {}", pages.len() + 1)),
+                        columns: std::mem::take(&mut current_cols),
+                        rows: std::mem::take(&mut current_rows),
+                        truncated: std::mem::take(&mut current_truncated),
+                        ..Default::default()
+                    });
+                }
+                saw_row_desc = true;
+                current_cols = desc
+                    .iter()
+                    .map(|c| ColumnInfo {
+                        name: c.name().to_string(),
+                        type_name: "text".to_string(),
+                        pk: false,
+                    })
+                    .collect();
+            }
+            SimpleQueryMessage::Row(row) => {
+                if current_rows.len() >= max_rows as usize {
+                    current_truncated = true;
+                    continue;
+                }
+                let vals = (0..current_cols.len())
+                    .map(|i| match row.get(i) {
+                        Some(s) => serde_json::Value::String(s.to_string()),
+                        None => serde_json::Value::Null,
+                    })
+                    .collect();
+                current_rows.push(vals);
+            }
+            SimpleQueryMessage::CommandComplete(count) => {
+                if saw_row_desc {
+                    pages.push(ResultSetPage {
+                        label: Some(format!("Result {}", pages.len() + 1)),
+                        columns: std::mem::take(&mut current_cols),
+                        rows: std::mem::take(&mut current_rows),
+                        truncated: std::mem::take(&mut current_truncated),
+                        ..Default::default()
+                    });
+                    saw_row_desc = false;
+                } else {
+                    pages.push(ResultSetPage {
+                        label: Some(format!("Result {}", pages.len() + 1)),
+                        rows_affected: Some(count),
+                        ..Default::default()
+                    });
+                }
+            }
             _ => {}
         }
     }
-    Ok(QueryResult { binary_cells, large_values: Vec::new(), columns, rows, rows_affected: affected, truncated })
+    if saw_row_desc {
+        pages.push(ResultSetPage {
+            label: Some(format!("Result {}", pages.len() + 1)),
+            columns: current_cols,
+            rows: current_rows,
+            truncated: current_truncated,
+            ..Default::default()
+        });
+    }
+
+    let fetch_ms = started_fetch.elapsed().as_millis() as u64;
+    let first = pages.first().cloned().unwrap_or_default();
+    let multi = if pages.len() > 1 { Some(pages) } else { None };
+    Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
+        columns: first.columns,
+        rows: first.rows,
+        binary_cells: first.binary_cells,
+        rows_affected: first.rows_affected,
+        truncated: first.truncated,
+        result_sets: multi,
+        timing: Some(QueryTiming {
+            total_ms: started_total.elapsed().as_millis() as u64,
+            connect_ms,
+            parse_ms: Some(parse_ms),
+            execute_ms: Some(execute_ms),
+            fetch_ms: Some(fetch_ms),
+        }),
+        ..Default::default()
+    }))
 }
 
 /// 协议族默认库名（照搬 dbx models/connection.rs default_database）。
@@ -749,9 +1020,17 @@ impl Driver for PostgresDriver {
     fn supports_query_cancel(&self) -> bool { true }
     async fn fork_query_session(&self) -> Result<Arc<dyn Driver>,DbError> {
         if self.console_poisoned.load(std::sync::atomic::Ordering::SeqCst) {return Err(DbError::NotFound("closed connection".into()));}
-        let child=Self {pool:self.pool.clone(),is_query_session:true,backend_pid:std::sync::atomic::AtomicI32::new(0),
-            profile:self.profile.clone(),cancel_tls:self.cancel_tls.clone(),console:tokio::sync::Mutex::new(None),
-            console_poisoned:Arc::new(std::sync::atomic::AtomicBool::new(false))};
+        let child=Self {
+            pool:self.pool.clone(),
+            pg_config:self.pg_config.clone(),
+            tls_server_name:self.tls_server_name.clone(),
+            is_query_session:true,
+            backend_pid:std::sync::atomic::AtomicI32::new(0),
+            profile:self.profile.clone(),
+            cancel_tls:self.cancel_tls.clone(),
+            console:tokio::sync::Mutex::new(None),
+            console_poisoned:Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
         child.query("SELECT 1",1).await?;
         Ok(Arc::new(child))
     }
@@ -771,7 +1050,7 @@ impl Driver for PostgresDriver {
     }
     async fn close_query_session(&self) -> Result<(),DbError> {
         self.console_poisoned.store(true,std::sync::atomic::Ordering::SeqCst);
-        if let Some(client)=self.console.lock().await.take() { let _=client.batch_execute("ROLLBACK").await; }
+        if let Some(conn)=self.console.lock().await.take() { let _=conn.client.batch_execute("ROLLBACK").await; }
         if !self.is_query_session {self.pool.close();}
         Ok(())
     }
@@ -785,17 +1064,21 @@ impl Driver for PostgresDriver {
         if self.console_poisoned.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(DbError::ConnectFailed("SQL session was interrupted without confirmation; reconnect this database".into()));
         }
+        let started_conn = std::time::Instant::now();
         if console.is_none() {
-            let pooled = tokio::select! {
+            let conn = tokio::select! {
                 _ = cancel.cancelled() => return Err(DbError::Cancelled),
-                client = self.pool.get() => client.map_err(|e| DbError::ConnectFailed(e.to_string()))?,
+                c = self.connect_console() => c?,
             };
-            let detached=deadpool_postgres::Object::take(pooled);
-            let row=detached.query_one("SELECT pg_catalog.pg_backend_pid()",&[]).await.map_err(|e|pg_query_err(&e))?;
+            let row=conn.client.query_one("SELECT pg_catalog.pg_backend_pid()",&[]).await.map_err(|e|pg_query_err(&e))?;
             self.backend_pid.store(row.get(0),std::sync::atomic::Ordering::SeqCst);
-            *console = Some(detached);
+            *console = Some(conn);
         }
-        let client = console.as_ref().expect("console owns its client");
+        let connect_ms = started_conn.elapsed().as_millis() as u64;
+        let conn = console.as_ref().expect("console owns its client");
+        // Clear any prior notices before this statement starts.
+        conn.notices.lock().clear();
+        let client = &conn.client;
         let mut cleanup = PgCancelOnDrop { token: client.cancel_token(), tls: self.cancel_tls.clone(), armed: true, poisoned: self.console_poisoned.clone() };
         // In a failed manual transaction, SET would itself fail and block ROLLBACK.
         if !crate::db::pagination::transaction_control(DatabaseType::Postgres, sql) {
@@ -807,7 +1090,7 @@ impl Driver for PostgresDriver {
             }
         }
         if cancel.is_cancelled() { cleanup.armed = false; return Err(DbError::Cancelled); }
-        let mut operation = Box::pin(pg_query_on_client(&client, sql, max_rows));
+        let mut operation = Box::pin(pg_query_on_client_timed(client, sql, max_rows, Some(connect_ms)));
         let result = tokio::select! {
             result = &mut operation => result,
             _ = cancel.cancelled() => {
@@ -821,7 +1104,13 @@ impl Driver for PostgresDriver {
         };
         drop(operation);
         cleanup.armed = false;
-        result
+        let captured = std::mem::take(&mut *conn.notices.lock());
+        result.map(|mut qr| {
+            if !captured.is_empty() {
+                qr.messages.extend(captured);
+            }
+            qr
+        })
     }
 
     async fn exec_statement_batch(&self, statements: crate::db::driver::StatementBatch) -> Result<u64, DbError> {

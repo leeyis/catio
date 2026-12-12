@@ -51,6 +51,7 @@ impl Driver for StubNonSqlDriver {
             rows: vec![],
             rows_affected: Some(1),
             truncated: false,
+            ..Default::default()
         })
     }
     async fn list_schemas(&self) -> Result<Vec<String>, DbError> {

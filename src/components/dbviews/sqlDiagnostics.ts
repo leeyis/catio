@@ -4,6 +4,7 @@ import type {EditorView} from '@codemirror/view'
 import i18n from '../../i18n'
 import {dialectFor} from './sqlDialect'
 import {sqlIssuesAt,diagnosticNotice,SQL_DIAGNOSTIC_MAX_CHARS,type SqlIssue,type SqlDiagnosticSchema,type SqlDiagnosticCode} from './sqlDiagnosticAnalysis'
+import {closestIdentifier} from './sqlAnalysisCore'
 export type {SqlDiagnosticSchema} from './sqlDiagnosticAnalysis'
 
 export interface SqlDiagnostic extends SqlIssue {
@@ -67,6 +68,35 @@ export function sqlLinter(getSchema:()=>SqlDiagnosticSchema,options:SqlDiagnosti
           current.focus()
         },
       }]
+      else if((d.code==='unknownColumn'||d.code==='unknownTable')&&name) {
+        const schema = getSchema()
+        const candidates: string[] = []
+        if (d.code === 'unknownTable') {
+          if (schema.namespaces) {
+            for (const ns of schema.namespaces) {
+              for (const tb of ns.tables) candidates.push(tb.name)
+              for (const vw of ns.views) candidates.push(vw.name)
+            }
+          } else if (schema.tables) {
+            candidates.push(...schema.tables)
+          }
+        } else if (schema.columnCatalogs) {
+          for (const byTable of Object.values(schema.columnCatalogs)) {
+            for (const cols of Object.values(byTable)) candidates.push(...cols)
+          }
+        }
+        const suggestion = closestIdentifier(name, candidates)
+        if (suggestion) {
+          diagnostic.actions = [{
+            name: text('replacePunctuation', { name, replacement: suggestion }, options),
+            apply(current, from, to) {
+              if (current.state.readOnly || current.state.sliceDoc(from, to) !== name) return
+              current.dispatch({ changes: { from, to, insert: suggestion }, selection: { anchor: from + suggestion.length }, userEvent: 'input' })
+              current.focus()
+            },
+          }]
+        }
+      }
       return diagnostic
     })
   }

@@ -170,7 +170,7 @@ impl Driver for RqliteDriver {
                     }
                 }
             }
-            Ok(QueryResult { binary_cells, large_values: Vec::new(), columns, rows, rows_affected: None, truncated })
+            Ok(QueryResult { binary_cells, large_values: Vec::new(), columns, rows, rows_affected: None, truncated, ..Default::default() })
         } else {
             let result = rqlite_execute(&self.http, sql).await?;
             Ok(QueryResult {
@@ -180,6 +180,7 @@ impl Driver for RqliteDriver {
                 rows: vec![],
                 rows_affected: result.rows_affected,
                 truncated: false,
+                ..Default::default()
             })
         }
     }

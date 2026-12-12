@@ -1533,3 +1533,57 @@ pub async fn db_execute_conditional_update(
     let drv = mgr.get(&conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
     crate::db::write_ops::execute_conditional_update(drv.as_ref(), &req).await
 }
+
+// ── WU-07: DML change preview & SELECT * wildcard expansion ──────────────────
+
+/// Read-only DML change preview (`UPDATE` / `DELETE` -> bounded `SELECT`).
+/// Never executes any write statement; externalizes large cells in `sample` at UI RPC exit.
+#[tauri::command]
+pub async fn db_preview_dml_changes(
+    conn_id: String,
+    sql: String,
+    default_namespace: Option<String>,
+    max_rows: Option<u32>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::dml_preview::DmlChangePreviewResult, DbError> {
+    let drv = mgr
+        .get(&conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+    let mut preview = crate::db::dml_preview::preview_dml_changes_core(
+        drv.as_ref(),
+        &sql,
+        default_namespace.as_deref(),
+        max_rows.unwrap_or(100),
+    )
+    .await?;
+    mgr.externalize_large_values(
+        &conn_id,
+        None,
+        &mut preview.sample,
+        crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD,
+    );
+    Ok(preview)
+}
+
+/// Expand `SELECT *` into a dialect-safely escaped explicit column list for `schema.table`.
+#[tauri::command]
+pub async fn db_expand_wildcard(
+    conn_id: String,
+    schema: Option<String>,
+    table: String,
+    table_alias: Option<String>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::dml_preview::ExpandWildcardResult, DbError> {
+    let drv = mgr
+        .get(&conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+    crate::db::dml_preview::expand_wildcard_core(
+        drv.as_ref(),
+        schema.as_deref(),
+        &table,
+        table_alias.as_deref(),
+    )
+    .await
+}

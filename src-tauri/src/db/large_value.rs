@@ -368,8 +368,9 @@ impl LargeValueStore {
         }
     }
 
-    /// Inspect `result` and externalize cells exceeding `threshold_bytes` into this store,
-    /// replacing those cell values with bounded previews and populating `result.large_values`.
+    /// Inspect `result` (including any nested `result_sets` pages) and externalize cells
+    /// exceeding `threshold_bytes` into this store, replacing those cell values with bounded
+    /// previews and populating `large_values`.
     pub fn externalize_query_result(
         &self,
         conn_id: &str,
@@ -377,17 +378,50 @@ impl LargeValueStore {
         result: &mut QueryResult,
         threshold_bytes: usize,
     ) {
-        let binary_coords: HashSet<(usize, usize)> = result
-            .binary_cells
+        self.externalize_table_cells(
+            conn_id,
+            owner_id,
+            &result.columns,
+            &mut result.rows,
+            &result.binary_cells,
+            &mut result.large_values,
+            threshold_bytes,
+        );
+        if let Some(ref mut pages) = result.result_sets {
+            for page in pages.iter_mut() {
+                self.externalize_table_cells(
+                    conn_id,
+                    owner_id,
+                    &page.columns,
+                    &mut page.rows,
+                    &page.binary_cells,
+                    &mut page.large_values,
+                    threshold_bytes,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn externalize_table_cells(
+        &self,
+        conn_id: &str,
+        owner_id: Option<i64>,
+        columns: &[crate::db::result::ColumnInfo],
+        rows: &mut [Vec<Value>],
+        binary_cells: &[[usize; 2]],
+        large_values: &mut Vec<LargeValueCell>,
+        threshold_bytes: usize,
+    ) {
+        let binary_coords: HashSet<(usize, usize)> = binary_cells
             .iter()
             .map(|&[r, c]| (r, c))
             .collect();
 
-        for (r, row) in result.rows.iter_mut().enumerate() {
+        for (r, row) in rows.iter_mut().enumerate() {
             for (c, cell) in row.iter_mut().enumerate() {
                 let is_bin = binary_coords.contains(&(r, c));
-                let col_type = result
-                    .columns
+                let col_type = columns
                     .get(c)
                     .map(|col| col.type_name.as_str())
                     .unwrap_or("");
@@ -401,7 +435,7 @@ impl LargeValueStore {
                             let preview = binary_to_json(&raw[..raw.len().min(PREVIEW_BINARY_BYTES)]);
                             let value_ref = self.insert(conn_id, owner_id, raw, mime, true);
                             *cell = preview;
-                            result.large_values.push(LargeValueCell {
+                            large_values.push(LargeValueCell {
                                 row: r,
                                 column: c,
                                 value_ref,
@@ -418,7 +452,7 @@ impl LargeValueStore {
                         let raw = s.as_bytes().to_vec();
                         let value_ref = self.insert(conn_id, owner_id, raw, mime, false);
                         *cell = Value::String(preview);
-                        result.large_values.push(LargeValueCell {
+                        large_values.push(LargeValueCell {
                             row: r,
                             column: c,
                             value_ref,
@@ -437,7 +471,7 @@ impl LargeValueStore {
                                     false,
                                 );
                                 *cell = Value::String(preview);
-                                result.large_values.push(LargeValueCell {
+                                large_values.push(LargeValueCell {
                                     row: r,
                                     column: c,
                                     value_ref,
@@ -819,6 +853,7 @@ mod tests {
             large_values: vec![],
             rows_affected: None,
             truncated: false,
+            ..Default::default()
         };
 
         // Raw path (export/transfer/compare/MCP) keeps full payload untouched.
@@ -850,5 +885,40 @@ mod tests {
         let preview = truncate_utf8_preview(&s, 512);
         assert!(preview.ends_with('…'));
         assert!(preview.len() <= 515);
+    }
+
+    #[test]
+    fn externalizes_large_values_inside_multi_result_sets() {
+        use crate::db::result::ResultSetPage;
+        let store = LargeValueStore::new();
+        let big_text = "Z".repeat(DEFAULT_LARGE_VALUE_THRESHOLD + 256);
+        let mut qr = QueryResult {
+            columns: vec![ColumnInfo { name: "id".into(), type_name: "int".into(), pk: true }],
+            rows: vec![vec![json!(1)]],
+            result_sets: Some(vec![
+                ResultSetPage {
+                    label: Some("Set 1".into()),
+                    columns: vec![ColumnInfo { name: "id".into(), type_name: "int".into(), pk: true }],
+                    rows: vec![vec![json!(1)]],
+                    ..Default::default()
+                },
+                ResultSetPage {
+                    label: Some("Set 2".into()),
+                    columns: vec![ColumnInfo { name: "payload".into(), type_name: "text".into(), pk: false }],
+                    rows: vec![vec![json!(big_text.clone())]],
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        store.externalize_query_result("conn-multi", Some(7), &mut qr, DEFAULT_LARGE_VALUE_THRESHOLD);
+        assert!(qr.large_values.is_empty());
+        let sets = qr.result_sets.as_ref().unwrap();
+        assert!(sets[0].large_values.is_empty());
+        assert_eq!(sets[1].large_values.len(), 1);
+        let handle = &sets[1].large_values[0].value_ref.handle_id;
+        let chunk = store.read_chunk("conn-multi", Some(7), handle, 0, 1024).unwrap();
+        assert_eq!(chunk.total_bytes, big_text.len() as u64);
     }
 }

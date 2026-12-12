@@ -1941,6 +1941,40 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             to_json_val(crate::db::write_ops::execute_conditional_update(drv.as_ref(), &req).await?)
         }
 
+        // ── WU-07: Read-only DML change preview & SELECT * wildcard expansion ────
+        "db_preview_dml_changes" => {
+            let conn_id = require(&args, "connId")?;
+            let sql = require(&args, "sql")?;
+            let ns = opt_str(&args, "defaultNamespace");
+            let max_rows = u32_or(&args, "maxRows", 100);
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
+            let mut preview = crate::db::dml_preview::preview_dml_changes_core(
+                drv.as_ref(),
+                sql,
+                ns,
+                max_rows,
+            )
+            .await?;
+            conns.externalize_large_values(
+                conn_id,
+                Some(actor.id),
+                &mut preview.sample,
+                crate::db::large_value::DEFAULT_LARGE_VALUE_THRESHOLD,
+            );
+            to_json_val(preview)
+        }
+        "db_expand_wildcard" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema");
+            let table = require(&args, "table")?;
+            let alias = opt_str(&args, "tableAlias");
+            let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(
+                crate::db::dml_preview::expand_wildcard_core(drv.as_ref(), schema, table, alias)
+                    .await?,
+            )
+        }
+
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }

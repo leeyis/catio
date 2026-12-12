@@ -344,85 +344,188 @@ async fn mysql_query_on_conn(
     sql: &str,
     max_rows: u32,
 ) -> Result<QueryResult, DbError> {
-    use crate::db::result::ColumnInfo;
+    use crate::db::result::{ColumnInfo, QueryTiming, ResultSetPage, ServerMessage};
     use serde_json::Value;
 
-    // Use query_iter for both SELECT and DML
+    let started_total = std::time::Instant::now();
+    let started_exec = std::time::Instant::now();
     let mut result = conn.query_iter(sql).await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+    let execute_ms = started_exec.elapsed().as_millis() as u64;
 
-    // Build column list from the result set metadata
-    let col_names: Vec<String> = result
-        .columns()
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|c| c.name_str().to_string())
-        .collect();
+    let started_fetch = std::time::Instant::now();
+    let mut pages: Vec<ResultSetPage> = Vec::new();
+    let mut total_warnings: u16 = 0;
 
-    let col_types: Vec<String> = result
-        .columns()
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|c| {
-            let kind = c.column_type();
-            if matches!(kind, ColumnType::MYSQL_TYPE_BLOB | ColumnType::MYSQL_TYPE_LONG_BLOB | ColumnType::MYSQL_TYPE_MEDIUM_BLOB | ColumnType::MYSQL_TYPE_TINY_BLOB) {
-                if c.character_set() == 63 { "BLOB".into() } else { "TEXT".into() }
-            } else if c.character_set() == 63 && matches!(kind, ColumnType::MYSQL_TYPE_STRING | ColumnType::MYSQL_TYPE_VAR_STRING | ColumnType::MYSQL_TYPE_VARCHAR) {
-                "VARBINARY".into()
-            } else { format!("{kind:?}") }
-        })
-        .collect();
+    // Drain all result sets (supports CALL stored procedures returning multiple sets).
+    while !result.is_empty() {
+        total_warnings = total_warnings.saturating_add(result.warnings());
+        let columns: Vec<ColumnInfo> = result
+            .columns()
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| {
+                let kind = c.column_type();
+                let type_name = if matches!(
+                    kind,
+                    ColumnType::MYSQL_TYPE_BLOB
+                        | ColumnType::MYSQL_TYPE_LONG_BLOB
+                        | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+                        | ColumnType::MYSQL_TYPE_TINY_BLOB
+                ) {
+                    if c.character_set() == 63 { "BLOB".into() } else { "TEXT".into() }
+                } else if c.character_set() == 63
+                    && matches!(
+                        kind,
+                        ColumnType::MYSQL_TYPE_STRING
+                            | ColumnType::MYSQL_TYPE_VAR_STRING
+                            | ColumnType::MYSQL_TYPE_VARCHAR
+                    )
+                {
+                    "VARBINARY".into()
+                } else {
+                    format!("{kind:?}")
+                };
+                ColumnInfo {
+                    name: c.name_str().to_string(),
+                    type_name,
+                    pk: false,
+                }
+            })
+            .collect();
 
-    // No columns means this is a write statement
-    if col_names.is_empty() {
-        let affected = result.affected_rows();
-        result.drop_result().await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        if columns.is_empty() {
+            let affected = result.affected_rows();
+            // Advance past empty/OK packet (draining this set without dropping subsequent sets).
+            let _ = result
+                .stream::<mysql_async::Row>()
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            pages.push(ResultSetPage {
+                label: Some(format!("Result {}", pages.len() + 1)),
+                columns: vec![],
+                rows: vec![],
+                binary_cells: vec![],
+                large_values: vec![],
+                rows_affected: Some(affected),
+                truncated: false,
+            });
+            continue;
+        }
+
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut truncated = false;
+        if let Some(mut stream) = result
+            .stream::<mysql_async::Row>()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?
+        {
+            while let Some(row_result) = stream.next().await {
+                let row = row_result.map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                if rows.len() as u32 >= max_rows {
+                    truncated = true;
+                    continue;
+                }
+                let values: Vec<Value> = (0..row.len()).map(|i| mysql_value_to_json(&row, i)).collect();
+                rows.push(values);
+            }
+        }
+        pages.push(ResultSetPage {
+            label: Some(format!("Result {}", pages.len() + 1)),
+            columns,
+            rows,
+            binary_cells: Vec::new(),
+            large_values: Vec::new(),
+            rows_affected: None,
+            truncated,
+        });
+    }
+
+    let final_affected = result.affected_rows();
+    total_warnings = total_warnings.saturating_add(result.warnings());
+    result.drop_result().await.map_err(|e| DbError::QueryFailed(e.to_string()))?;
+    let fetch_ms = started_fetch.elapsed().as_millis() as u64;
+
+    // Capture MySQL server warnings via SHOW WARNINGS when warnings were reported
+    // (avoiding infinite recursion if the query itself was SHOW WARNINGS).
+    let mut messages: Vec<ServerMessage> = Vec::new();
+    let trimmed_upper = sql.trim_start().to_ascii_uppercase();
+    if total_warnings > 0 && !trimmed_upper.starts_with("SHOW WARNINGS") {
+        if let Ok(warn_rows) = conn.query::<mysql_async::Row, _>("SHOW WARNINGS LIMIT 50").await {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .ok();
+            for row in warn_rows {
+                let level = row_get::<String, _>(&row, 0).unwrap_or_else(|| "Warning".into());
+                let code = row_get::<u64, _>(&row, 1).map(|c| c.to_string());
+                let msg = row_get::<String, _>(&row, 2).unwrap_or_default();
+                let sev = match level.to_ascii_lowercase().as_str() {
+                    "error" => "error",
+                    "note" => "notice",
+                    _ => "warning",
+                };
+                if !msg.is_empty() {
+                    messages.push(ServerMessage {
+                        severity: sev.into(),
+                        message: msg,
+                        code,
+                        timestamp_ms: ts,
+                    });
+                }
+            }
+        }
+    }
+
+    let timing = Some(QueryTiming {
+        total_ms: started_total.elapsed().as_millis() as u64,
+        connect_ms: None,
+        parse_ms: None,
+        execute_ms: Some(execute_ms),
+        fetch_ms: Some(fetch_ms),
+    });
+
+    if pages.is_empty() {
         return Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
             binary_cells: Vec::new(),
             large_values: Vec::new(),
             columns: vec![],
             rows: vec![],
-            rows_affected: Some(affected),
+            rows_affected: Some(final_affected),
             truncated: false,
+            messages,
+            timing,
+            ..Default::default()
         }));
     }
 
-    let columns: Vec<ColumnInfo> = col_names.iter().zip(col_types.iter()).map(|(name, type_name)| {
-        ColumnInfo {
-            name: name.clone(),
-            type_name: type_name.clone(),
-            pk: false,
-        }
-    }).collect();
+    // Prefer the first row-returning page if multiple pages exist (e.g. CALL proc() emits a trailing OK packet).
+    let row_pages: Vec<ResultSetPage> = pages
+        .iter()
+        .filter(|p| !p.columns.is_empty())
+        .cloned()
+        .collect();
+    let effective_pages = if !row_pages.is_empty() { row_pages } else { pages };
+    let first = effective_pages[0].clone();
+    let multi = if effective_pages.len() > 1 {
+        Some(effective_pages)
+    } else {
+        None
+    };
 
-    // Stream rows
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut truncated = false;
-    {
-    let stream = result
-        .stream::<mysql_async::Row>()
-        .await
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
-    // stream() returns None if no result set (DML); treat as 0 rows
-    if let Some(mut stream) = stream {
-        while let Some(row_result) = stream.next().await {
-            let row = row_result.map_err(|e| DbError::QueryFailed(e.to_string()))?;
-            if rows.len() as u32 >= max_rows {
-                truncated = true;
-                continue;
-            }
-            let values: Vec<Value> = (0..row.len()).map(|i| mysql_value_to_json(&row, i)).collect();
-            rows.push(values);
-        }
-    }
-
-    }
-    result.drop_result().await.map_err(|e| DbError::QueryFailed(e.to_string()))?;
-    Ok(crate::db::typed_value::mark_binary_columns(QueryResult { binary_cells: Vec::new(), large_values: Vec::new(), columns, rows, rows_affected: None, truncated }))
+    Ok(crate::db::typed_value::mark_binary_columns(QueryResult {
+        binary_cells: Vec::new(),
+        large_values: Vec::new(),
+        columns: first.columns,
+        rows: first.rows,
+        rows_affected: first.rows_affected,
+        truncated: first.truncated,
+        result_sets: multi,
+        messages,
+        timing,
+        ..Default::default()
+    }))
 }
 
 fn quote_mysql_ident(s: &str) -> String {

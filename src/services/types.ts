@@ -151,6 +151,33 @@ export interface LargeValueCell extends LargeValueRef {
   row: number
   column: number
 }
+export interface ResultSetPage {
+  label?: string
+  columns: ResultColumn[]
+  rows: unknown[][]
+  binaryCells?: BinaryCell[]
+  largeValues?: LargeValueCell[]
+  rowsAffected?: number
+  truncated?: boolean
+}
+export interface ServerMessage {
+  severity: 'info' | 'notice' | 'warning' | 'error' | string
+  message: string
+  code?: string
+  timestampMs?: number
+}
+export interface QueryTiming {
+  totalMs: number
+  connectMs?: number
+  parseMs?: number
+  executeMs?: number
+  fetchMs?: number
+}
+export interface ErrorPosition {
+  line: number
+  column: number
+  offset: number
+}
 export interface QueryResult {
   /** Actual storage metadata; undefined means a legacy/untyped result. */
   binaryCells?: BinaryCell[]
@@ -160,6 +187,14 @@ export interface QueryResult {
   rows: unknown[][]
   rowsAffected?: number
   truncated?: boolean
+  /** Multi-result sets from a single statement or stored procedure (WU-07). */
+  resultSets?: ResultSetPage[]
+  /** Server-emitted NOTICE / PRINT / WARNING messages (WU-07). */
+  messages?: ServerMessage[]
+  /** Execution phase timing breakdown (WU-07). */
+  timing?: QueryTiming
+  /** Optional server-reported SQL error line/column/offset (WU-07). */
+  errorPosition?: ErrorPosition
 }
 
 export interface OrderRow {

@@ -291,3 +291,95 @@ async fn web_conditional_update_and_query_editability_enforce_owner_and_readonly
     assert_eq!(applied["affectedRows"], 2);
     assert_eq!(rig.sql(&admin, &conn, "SELECT COUNT(*) FROM orders WHERE status = 'shipped'").await["rows"][0][0], 2);
 }
+
+#[tokio::test]
+async fn http_dml_preview_wildcard_and_multi_db_owner_and_readonly_gates() {
+    let (rig, admin) = Rig::start().await;
+
+    // 1. Two connections owned by admin: one writable, one read-only.
+    let rw_conn = rig.connection(&admin).await;
+    rig.sql(&admin, &rw_conn, "CREATE TABLE orders(id INTEGER PRIMARY KEY, region TEXT, amount INTEGER)").await;
+    rig.sql(&admin, &rw_conn, "INSERT INTO orders VALUES (1,'east',100),(2,'west',200)").await;
+
+    let (st_ro, ro_val) = rig
+        .call(
+            &admin,
+            "db_connect",
+            json!({"args":{"dbType":"sqlite","host":":memory:","port":0,"user":"","readOnly":true}}),
+        )
+        .await;
+    assert_eq!(st_ro, 200, "{ro_val}");
+    let ro_conn = ro_val["connId"].as_str().unwrap().to_string();
+
+    // 2. DML change preview is strictly read-only and leaves table untouched.
+    let (st_prev, prev) = rig
+        .call(
+            &admin,
+            "db_preview_dml_changes",
+            json!({"connId":rw_conn,"sql":"UPDATE orders SET amount = 999 WHERE region = 'east'","maxRows":50}),
+        )
+        .await;
+    assert_eq!(st_prev, 200, "{prev}");
+    assert_eq!(prev["operation"], "UPDATE");
+    assert_eq!(prev["estimatedRows"], 1);
+    assert_eq!(prev["sample"]["rows"], json!([[1, "east", 100]]));
+    assert_eq!(
+        rig.sql(&admin, &rw_conn, "SELECT amount FROM orders WHERE id = 1").await["rows"],
+        json!([[100]])
+    );
+
+    // Complex CTE UPDATE is explicitly rejected without executing.
+    let (st_cte, _) = rig
+        .call(
+            &admin,
+            "db_preview_dml_changes",
+            json!({"connId":rw_conn,"sql":"WITH c AS (SELECT 1) UPDATE orders SET amount = 0"}),
+        )
+        .await;
+    assert_eq!(st_cte, 400);
+
+    // 3. SELECT * wildcard expansion returns dialect-safely quoted columns.
+    let (st_exp, exp) = rig
+        .call(
+            &admin,
+            "db_expand_wildcard",
+            json!({"connId":rw_conn,"schema":"main","table":"orders"}),
+        )
+        .await;
+    assert_eq!(st_exp, 200, "{exp}");
+    assert_eq!(exp["columns"], json!(["id", "region", "amount"]));
+    assert_eq!(exp["columnListSql"], r#""id", "region", "amount""#);
+
+    // 4. Multi-DB per-connection read-only gate:
+    //    - Read query succeeds on both rw_conn and ro_conn (and includes timing breakdown).
+    let (s1, r1) = rig.call(&admin, "db_query", json!({"connId":rw_conn,"sql":"SELECT 1 AS v"})).await;
+    let (s2, r2) = rig.call(&admin, "db_query", json!({"connId":ro_conn,"sql":"SELECT 2 AS v"})).await;
+    assert_eq!(s1, 200, "{r1}");
+    assert_eq!(s2, 200, "{r2}");
+    assert!(r1["timing"]["totalMs"].is_number());
+    //    - Write query succeeds on rw_conn, MUST be blocked with ReadOnlyBlocked on ro_conn.
+    let (sw1, rw1) = rig.call(&admin, "db_query", json!({"connId":rw_conn,"sql":"UPDATE orders SET amount = 150 WHERE id = 1"})).await;
+    let (sw2, rw2) = rig.call(&admin, "db_query", json!({"connId":ro_conn,"sql":"CREATE TABLE blocked_tbl(id INT)"})).await;
+    assert_eq!(sw1, 200, "{rw1}");
+    assert_eq!(sw2, 400, "{rw2}");
+    assert_eq!(rw2["kind"], "ReadOnlyBlocked");
+
+    // 5. Multi-DB per-connection ownership gate: Bob cannot query, preview, or expand admin's connections.
+    let bob = Rig::client();
+    assert_eq!(
+        rig.call(&bob, "auth_register", json!({"username":"multi-bob","password":"fixture-only-123"})).await.0,
+        200
+    );
+    let bob_conn = rig.connection(&bob).await;
+    let (sb_own, _) = rig.call(&bob, "db_query", json!({"connId":bob_conn,"sql":"SELECT 1"})).await;
+    assert_eq!(sb_own, 200);
+    for (cmd, payload) in [
+        ("db_query", json!({"connId":rw_conn,"sql":"SELECT * FROM orders"})),
+        ("db_preview_dml_changes", json!({"connId":rw_conn,"sql":"DELETE FROM orders WHERE id = 1"})),
+        ("db_expand_wildcard", json!({"connId":rw_conn,"schema":"main","table":"orders"})),
+    ] {
+        let (st, body) = rig.call(&bob, cmd, payload).await;
+        assert_eq!(st, 400, "{cmd}: {body}");
+        assert_eq!(body["error"], "connection not found", "{cmd}: {body}");
+    }
+}
