@@ -37,7 +37,7 @@ pub enum TransferMode {
 
 /// 源列 → 目标列映射（目标为空串表示跳过该源列，不迁移）。
 /// 与 table_import::ImportColumnMapping 同构,但语义是「源表列名 → 目标表列名」。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferColumnMapping {
     pub source_column: String,
@@ -296,6 +296,169 @@ pub fn supports_native_upsert(db: DatabaseType) -> bool {
             | DatabaseType::Mysql
             | DatabaseType::Sqlserver
     )
+}
+
+/// 同实例高速通道：同连接且支持 `INSERT INTO ... SELECT ...` 时直接在引擎内完成搬运，
+/// 避免行数据往返客户端序列化。`where_clause` 必须已由调用方经 `pagination` 防注入校验。
+#[allow(clippy::too_many_arguments)]
+pub fn build_same_instance_insert_select_sql(
+    db: DatabaseType,
+    has_schemas: bool,
+    source_schema: Option<&str>,
+    source_table: &str,
+    target_schema: Option<&str>,
+    target_table: &str,
+    mappings: &[TransferColumnMapping],
+    where_clause: Option<&str>,
+) -> Result<String, crate::db::DbError> {
+    let active: Vec<&TransferColumnMapping> = mappings
+        .iter()
+        .filter(|m| !m.target_column.trim().is_empty())
+        .collect();
+    if active.is_empty() {
+        return Err(crate::db::DbError::QueryFailed(
+            "No mapped columns available for same-instance transfer".into(),
+        ));
+    }
+    let src_tbl = qualified_table(db, has_schemas, source_schema, source_table);
+    let tgt_tbl = qualified_table(db, has_schemas, target_schema, target_table);
+    let tgt_cols = active
+        .iter()
+        .map(|m| quote_ident(db, &m.target_column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let src_cols = active
+        .iter()
+        .map(|m| quote_ident(db, &m.source_column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut sql = format!("INSERT INTO {tgt_tbl} ({tgt_cols}) SELECT {src_cols} FROM {src_tbl}");
+    if let Some(w) = where_clause.map(str::trim).filter(|s| !s.is_empty()) {
+        // Defense-in-depth re-validation before embedding WHERE.
+        let safe_w = crate::db::pagination::validate_read_where_clause(db, w)?;
+        sql.push_str(&format!(" WHERE ({safe_w})"));
+    }
+    Ok(sql)
+}
+
+/// 根据查询结果集的声明类型（可选）或样本行值推断目标引擎的 SQL 列类型（供 `db_transfer_query_result` 建表）。
+pub fn infer_column_sql_type(
+    target_db: DatabaseType,
+    declared_type: Option<&str>,
+    col_idx: usize,
+    rows: &[Vec<Value>],
+    binary_cells: &[[usize; 2]],
+) -> String {
+    if let Some(raw) = declared_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown") && !s.eq_ignore_ascii_case("any"))
+    {
+        return crate::db::transfer_structure_plan::map_column_type(target_db, target_db, raw)
+            .target_type;
+    }
+
+    let is_binary = binary_cells.iter().any(|[_, c]| *c == col_idx);
+    if is_binary {
+        return crate::db::transfer_structure_plan::map_column_type(
+            DatabaseType::Postgres,
+            target_db,
+            "bytea",
+        )
+        .target_type;
+    }
+
+    let mut saw_value = false;
+    let mut all_bool = true;
+    let mut all_int = true;
+    let mut all_num = true;
+    let mut all_json = true;
+
+    for row in rows.iter().take(200) {
+        let Some(val) = row.get(col_idx) else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+        saw_value = true;
+        match val {
+            Value::Bool(_) => {
+                all_int = false;
+                all_num = false;
+                all_json = false;
+            }
+            Value::Number(n) => {
+                all_bool = false;
+                all_json = false;
+                if !(n.is_i64() || n.is_u64()) {
+                    all_int = false;
+                }
+            }
+            Value::Object(_) | Value::Array(_) => {
+                all_bool = false;
+                all_int = false;
+                all_num = false;
+            }
+            Value::String(_) => {
+                all_bool = false;
+                all_int = false;
+                all_num = false;
+                all_json = false;
+            }
+            Value::Null => {}
+        }
+    }
+
+    let canonical = if !saw_value {
+        "text"
+    } else if all_bool {
+        "boolean"
+    } else if all_int {
+        "bigint"
+    } else if all_num {
+        "double precision"
+    } else if all_json {
+        "jsonb"
+    } else {
+        "text"
+    };
+
+    crate::db::transfer_structure_plan::map_column_type(
+        DatabaseType::Postgres,
+        target_db,
+        canonical,
+    )
+    .target_type
+}
+
+/// 构建 `db_transfer_query_result` 建表 SQL。
+pub fn build_create_table_from_result_sql(
+    db: DatabaseType,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[(String, String, bool)],
+) -> Result<String, crate::db::DbError> {
+    if table.trim().is_empty() {
+        return Err(crate::db::DbError::QueryFailed(
+            "Target table name must not be empty".into(),
+        ));
+    }
+    if columns.is_empty() {
+        return Err(crate::db::DbError::QueryFailed(
+            "At least one column is required to create a target table".into(),
+        ));
+    }
+    let tbl = qualified_table(db, has_schemas, schema, table);
+    let defs = columns
+        .iter()
+        .map(|(name, ty, nullable)| {
+            let null_clause = if *nullable { "" } else { " NOT NULL" };
+            format!("  {} {}{}", quote_ident(db, name), ty, null_clause)
+        })
+        .collect::<Vec<_>>()
+        .join(",\n");
+    Ok(format!("CREATE TABLE {tbl} (\n{defs}\n);"))
 }
 
 #[cfg(test)]

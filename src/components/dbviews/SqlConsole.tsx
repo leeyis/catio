@@ -57,6 +57,7 @@ import { buildJoinTables } from './sqlJoinCatalog'
 import { ExplainPlanViewer } from './ExplainPlanViewer'
 import { DatabaseStructurePeek } from './DatabaseStructurePeek'
 import { SqlFileDialog } from './SqlFileDialog'
+import { QueryResultTransferModal } from './QueryResultTransferModal'
 import { parseExplainResult, supportsExplainPlan, type ParsedExplainPlan, type ExplainDatabaseType } from './explainPlan'
 import { readHiddenSchemas, HIDDEN_SCHEMAS_EVENT } from '../../state/schemaFilter'
 import type { DbType } from '../../services/db'
@@ -465,6 +466,7 @@ export function SqlConsole({
   const splitContainerRef = useRef<HTMLDivElement>(null)
   const [splitHot, setSplitHot] = useState(false)
   const [sqlFileOpen, setSqlFileOpen] = useState(false)
+  const [transferResultOpen, setTransferResultOpen] = useState(false)
   const [savedCode, setSavedCode] = useState('')
   const [savingQuery, setSavingQuery] = useState(false)
   useReportDatabaseWork('sql', code !== savedCode, phase === 'running' || session.actionBusy || !!explain?.loading || savingQuery)
@@ -1912,6 +1914,21 @@ export function SqlConsole({
                     <span />
                   </MetadataNodeActions>
                 )}
+                {outputView === 'result' && !plain && (
+                  (activeGridResult && activeGridResult.columns.length > 0 && activeGridResult.rowsAffected == null) ||
+                  (!connId && phase === 'done')
+                ) && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost sm"
+                    data-testid="sql-transfer-result-btn"
+                    title={t('transferPane.queryResultBtn')}
+                    onClick={() => setTransferResultOpen(true)}
+                  >
+                    <Icon name="arrow-right" size={13} />
+                    <span className="db-action-label">{t('transferPane.queryResultBtn')}</span>
+                  </button>
+                )}
                 <button
                   className="icon-btn bare"
                   title={t(paneMode === 'maxResults' ? 'dbviews.restorePane' : 'dbviews.maximizeResults')}
@@ -2112,6 +2129,26 @@ export function SqlConsole({
           connId={connId}
           connName={connName}
           onClose={() => setSqlFileOpen(false)}
+        />
+      )}
+      {transferResultOpen && active !== false && (
+        <QueryResultTransferModal
+          sourceConnId={connId}
+          sourceConnName={connName}
+          sourceEngine={engine}
+          defaultSchema={defaultNamespace || completionNamespace}
+          columns={
+            activeGridResult?.columns.length
+              ? activeGridResult.columns
+              : D.ordersColumns.map(c => ({ name: c.name, type: c.type, pk: c.pk, fk: c.fk, icon: c.icon }))
+          }
+          rows={
+            activeGridResult?.columns.length
+              ? activeGridResult.rows
+              : D.ordersRows.map(r => D.ordersColumns.map(c => (r as unknown as Record<string, unknown>)[c.name]))
+          }
+          binaryCells={activeGridResult?.binaryCells}
+          onClose={() => setTransferResultOpen(false)}
         />
       )}
       {clearConfirm && (

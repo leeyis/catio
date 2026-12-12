@@ -3012,3 +3012,58 @@ pub async fn db_apply_data_compare_sync(
     )
     .await
 }
+
+// ── WU-15: Multi-object structure + data cross-DB transfer & query-result direct transfer ──
+
+#[tauri::command]
+pub async fn db_plan_transfer(
+    req: crate::db::transfer_structure_plan::MultiObjectTransferPlanRequest,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::transfer_structure_plan::TransferPlanSummary, DbError> {
+    crate::db::transfer_runner::plan_transfer_core(&mgr, None, req).await
+}
+
+#[tauri::command]
+pub async fn db_start_transfer(
+    plan_id: String,
+    expected_target_fingerprint: String,
+    operation_id: Option<String>,
+    app: tauri::AppHandle,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::transfer_runner::MultiObjectTransferResult, DbError> {
+    let history_dir = app_data_dir(&app).ok();
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app));
+    crate::db::transfer_runner::start_transfer_core(
+        &mgr,
+        None,
+        true,
+        &plan_id,
+        &expected_target_fingerprint,
+        operation_id,
+        history_dir,
+        Some(sink),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn db_transfer_query_result(
+    req: crate::db::transfer_runner::QueryResultTransferRequest,
+    operation_id: Option<String>,
+    app: tauri::AppHandle,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::transfer_runner::QueryResultTransferReceipt, DbError> {
+    let history_dir = app_data_dir(&app).ok();
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app));
+    crate::db::transfer_runner::transfer_query_result_core(
+        &mgr,
+        None,
+        req,
+        operation_id,
+        history_dir,
+        Some(sink),
+    )
+    .await
+}

@@ -367,7 +367,11 @@ pub fn run() {
             // ── WU-12: Batch multi-table streaming Data Compare ──────────────
             db::commands::db_data_compare_batch,
             db::commands::db_build_data_compare_sync_sql,
-            db::commands::db_apply_data_compare_sync
+            db::commands::db_apply_data_compare_sync,
+            // ── WU-15: Multi-object transfer & query-result transfer ─────────
+            db::commands::db_plan_transfer,
+            db::commands::db_start_transfer,
+            db::commands::db_transfer_query_result
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

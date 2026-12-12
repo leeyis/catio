@@ -1539,3 +1539,160 @@ async fn sqlite_data_compare_batch_five_tables_20k_rows_sync_zero_diff_truncatio
         "task history must record cancelled compare op"
     );
 }
+
+// ── WU-15: SQLite multi-object transfer (self-FK, Overwrite gate, same-instance, query result) ──
+
+#[tokio::test]
+async fn wu15_sqlite_multi_table_transfer_self_fk_overwrite_and_query_result() {
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::transfer::TransferMode;
+    use catio_lib::db::transfer_runner::{
+        plan_transfer_core, start_transfer_core, transfer_query_result_core,
+        QueryResultTransferColumn, QueryResultTransferRequest,
+    };
+    use catio_lib::db::transfer_structure_plan::{
+        CaseConversion, MultiObjectTransferPlanRequest, TransferObjectKind,
+        TransferObjectSelection, TransferObjectStrategy,
+    };
+    use serde_json::json;
+
+    let src = connect(&mem_args()).await.expect("connect sqlite src");
+    let dst = connect(&mem_args()).await.expect("connect sqlite dst");
+
+    // Self-referencing FK table + child table
+    src.query(
+        "CREATE TABLE employees (id INTEGER PRIMARY KEY, manager_id INTEGER REFERENCES employees(id), name TEXT NOT NULL)",
+        0,
+    )
+    .await
+    .unwrap();
+    src.query(
+        "INSERT INTO employees VALUES (1, NULL, 'CEO'), (2, 1, 'VP')",
+        0,
+    )
+    .await
+    .unwrap();
+
+    // Target already has an existing table with stale data to test Overwrite mode
+    dst.query(
+        "CREATE TABLE employees (id INTEGER PRIMARY KEY, manager_id INTEGER REFERENCES employees(id), name TEXT NOT NULL)",
+        0,
+    )
+    .await
+    .unwrap();
+    dst.query("INSERT INTO employees VALUES (99, NULL, 'Stale')", 0)
+        .await
+        .unwrap();
+
+    let mgr = ConnManager::default();
+    mgr.insert("wu15-sq-src".into(), std::sync::Arc::from(src)).await;
+    mgr.insert("wu15-sq-dst".into(), std::sync::Arc::from(dst)).await;
+
+    // 1. Overwrite WITHOUT allow_destructive=true MUST fail!
+    let bad_overwrite = plan_transfer_core(
+        &mgr,
+        None,
+        MultiObjectTransferPlanRequest {
+            source_conn_id: "wu15-sq-src".into(),
+            source_schema: Some("main".into()),
+            target_conn_id: "wu15-sq-dst".into(),
+            target_schema: Some("main".into()),
+            objects: vec![TransferObjectSelection {
+                name: "employees".into(),
+                kind: TransferObjectKind::Table,
+                target_name: None,
+                strategy: TransferObjectStrategy::StructureAndData,
+                where_clause: None,
+                column_mappings: None,
+            }],
+            mode: TransferMode::Overwrite,
+            allow_destructive: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(bad_overwrite.is_err(), "Overwrite without allow_destructive must be rejected");
+
+    // 2. Overwrite WITH allow_destructive=true succeeds and replaces stale row
+    let ok_plan = plan_transfer_core(
+        &mgr,
+        None,
+        MultiObjectTransferPlanRequest {
+            source_conn_id: "wu15-sq-src".into(),
+            source_schema: Some("main".into()),
+            target_conn_id: "wu15-sq-dst".into(),
+            target_schema: Some("main".into()),
+            objects: vec![TransferObjectSelection {
+                name: "employees".into(),
+                kind: TransferObjectKind::Table,
+                target_name: None,
+                strategy: TransferObjectStrategy::StructureAndData,
+                where_clause: None,
+                column_mappings: None,
+            }],
+            mode: TransferMode::Overwrite,
+            case_conversion: CaseConversion::Keep,
+            allow_destructive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("plan overwrite with allow_destructive=true");
+
+    let res = start_transfer_core(
+        &mgr,
+        None,
+        true,
+        &ok_plan.plan_id,
+        &ok_plan.target_fingerprint,
+        Some("op-wu15-sq-overwrite".into()),
+        None,
+        None,
+    )
+    .await
+    .expect("execute overwrite");
+    assert_eq!(res.rows_transferred, 2);
+
+    let after = mgr
+        .query("wu15-sq-dst", "SELECT id, name FROM employees ORDER BY id", 10, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(after.rows, vec![vec![json!(1), json!("CEO")], vec![json!(2), json!("VP")]]);
+
+    // 3. Query result transfer with inferred types (no declared type_name) -> creates table & writes rows!
+    let qr = transfer_query_result_core(
+        &mgr,
+        None,
+        QueryResultTransferRequest {
+            target_conn_id: "wu15-sq-dst".into(),
+            target_schema: Some("main".into()),
+            target_table: "ad_hoc_summary".into(),
+            create_table: true,
+            mode: TransferMode::Append,
+            columns: vec![
+                QueryResultTransferColumn { name: "region".into(), type_name: None, nullable: None },
+                QueryResultTransferColumn { name: "total".into(), type_name: None, nullable: None },
+                QueryResultTransferColumn { name: "active".into(), type_name: None, nullable: None },
+            ],
+            rows: vec![
+                vec![json!("us-east"), json!(120.5), json!(true)],
+                vec![json!("eu-west"), json!(88.0), json!(false)],
+            ],
+            ..Default::default()
+        },
+        Some("op-wu15-qr-infer".into()),
+        None,
+        None,
+    )
+    .await
+    .expect("transfer query result");
+    assert!(qr.table_created);
+    assert_eq!(qr.rows_transferred, 2);
+
+    let qr_rows = mgr
+        .query("wu15-sq-dst", "SELECT region, total FROM ad_hoc_summary ORDER BY region", 10, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(qr_rows.rows.len(), 2);
+    assert_eq!(qr_rows.rows[0][0], json!("eu-west"));
+}

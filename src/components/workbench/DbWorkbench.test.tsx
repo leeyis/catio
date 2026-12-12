@@ -18,8 +18,53 @@ const h = vi.hoisted(() => ({
   exportDatabaseSql: vi.fn(() => Promise.resolve('-- sql --')),
   exportFile: vi.fn(() => Promise.resolve(undefined)),
   save: vi.fn((..._a: unknown[]) => Promise.resolve<string | null>('/tmp/out.sql')),
-  // D3 跨库迁移:DataTransferDialog 提交时调用,默认 resolve 一个行数。
+  // WU-15 跨库迁移:TransferPane 规划与启动时调用
   transferTable: vi.fn(() => Promise.resolve({ rowsTransferred: 5 })),
+  planTransfer: vi.fn(() => Promise.resolve({
+    planId: 'tplan_wb_test_01',
+    sourceConnId: 'conn-src',
+    sourceSchema: 'public',
+    sourceDialect: 'postgres',
+    targetConnId: 'conn-dst',
+    targetSchema: 'public',
+    targetDialect: 'postgres',
+    mode: 'append',
+    caseConversion: 'keep',
+    sameInstanceFastPath: false,
+    orderedObjects: [{
+      order: 1,
+      sourceName: 'orders',
+      targetName: 'orders',
+      kind: 'table',
+      strategy: 'structureAndData',
+      columnMappings: [{ sourceColumn: 'id', targetColumn: 'id' }],
+      upsertKeys: [],
+      estimatedRows: 5,
+      typeMappingSummary: 'Same-dialect passthrough',
+      needsReview: false,
+      reviewReasons: [],
+      targetExists: false,
+      ddlStatements: ['CREATE TABLE "public"."orders" ("id" INTEGER);'],
+      indexStatements: [],
+      sameInstanceFastPath: false,
+    }],
+    typeMappings: [],
+    ddlPreview: [],
+    warnings: [],
+    targetFingerprint: 'fp-wb-test',
+  })),
+  startTransfer: vi.fn(() => Promise.resolve({
+    operationId: 'op-wb-test',
+    planId: 'tplan_wb_test_01',
+    status: 'done',
+    objectsCompleted: 1,
+    totalObjects: 1,
+    rowsTransferred: 5,
+    usedSameInstanceFastPath: false,
+    perObject: [],
+    durationMs: 20,
+    warnings: [],
+  })),
 }))
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ save: (...a: unknown[]) => h.save(...a) }))
@@ -35,7 +80,7 @@ vi.mock('../../services/db', async (importOriginal) => {
   return {
     ...mod, tablePreview: h.tablePreview, getSchema: h.getSchema, loadSchemaNamespace:(...args:Parameters<typeof mod.loadSchemaNamespace>)=>h.loadNamespace(...args) ?? mod.loadSchemaNamespace(...args), runQuery: h.runQuery, objectSource: h.objectSource,
     tableStructure: h.tableStructure, exportDatabaseSql: h.exportDatabaseSql, exportFile: h.exportFile,
-    transferTable: h.transferTable,
+    transferTable: h.transferTable, planTransfer: h.planTransfer, startTransfer: h.startTransfer,
   }
 })
 
@@ -745,7 +790,7 @@ describe('DbWorkbench D3 跨库迁移 UI 接入', () => {
 
   beforeEach(() => {
     h.list.mockReset(); h.tablePreview.mockReset(); h.getSchema.mockReset(); h.runQuery.mockReset(); h.objectSource.mockReset()
-    h.tableStructure.mockReset(); h.transferTable.mockReset()
+    h.tableStructure.mockReset(); h.transferTable.mockReset(); h.planTransfer.mockClear(); h.startTransfer.mockClear()
     h.list.mockReturnValue([ACTIVE, TARGET])
     // 候选列表读真实 store → 同步灌入,使迁移对话框能看到目标连接。
     seedActiveStore([ACTIVE, TARGET])
@@ -760,43 +805,38 @@ describe('DbWorkbench D3 跨库迁移 UI 接入', () => {
     h.transferTable.mockResolvedValue({ rowsTransferred: 5 })
   })
 
-  it('表叶节点「迁移数据」入口打开对话框,带入源连接/表,提交调用 transferTable', async () => {
+  it('表叶节点「迁移数据」与 Schema「跨库迁移」均打开统一 TransferPane 文档页签（零双入口）并提交执行', async () => {
     wrap(<DbWorkbench conn={DATA.byId['d-orders']} />)
     // 展开 schema 露出 orders 表叶。
     fireEvent.click(await screen.findByTestId('schema-node:public'))
     await screen.findByTestId('schema-tbl:public.orders')
     // 打开该表的「...」对象管理菜单。
     fireEvent.click(screen.getByTestId('leaf-admin-btn:TABLE:orders'))
-    // 点击「迁移数据」入口 → 打开 DataTransferDialog。
+    // 点击「迁移数据」入口 → 打开统一 TransferPane 文档标签页（无独立旧模态弹窗）。
     fireEvent.click(await screen.findByTestId('leaf-transfer:TABLE:orders'))
-    // 对话框出现(标题 = "迁移数据" / "Migrate data")+ 源连接显示。
-    expect(await screen.findByText(/迁移数据|Migrate data/)).toBeInTheDocument()
+    expect(await screen.findByTestId('wbtab-transfer')).toBeInTheDocument()
+    expect(await screen.findByTestId('transfer-pane')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 
-    // 选目标连接 → 目标表下拉从 getSchema(目标) 异步填充(public.orders),选中后自动映射 id→id。
+    // orders 应已被预选；选目标连接并走 Step 1 -> Step 2 -> Step 3 -> 执行。
+    expect(screen.getByTestId('transfer-obj-check-orders')).toBeChecked()
     fireEvent.change(screen.getByLabelText('transfer-target-conn'), { target: { value: 'conn-dst' } })
-    const tableSel = screen.getByLabelText('transfer-target-table')
-    await waitFor(() => expect(within(tableSel as HTMLElement).queryByRole('option', { name: 'orders' })).toBeInTheDocument())
-    fireEvent.change(tableSel, { target: { value: 'orders' } })
-    const next = await screen.findByRole('button', { name: /下一步|Next/i })
-    await waitFor(() => expect(next).toBeEnabled())
-    fireEvent.click(next)
-    expect(h.transferTable).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByRole('button', { name: /下一步|Next/i }))
-    expect(screen.getByTestId('dbtransfer-review')).toHaveTextContent('staging-pg')
-    const apply = await screen.findByRole('button', { name: /迁移 \d+ 列|Migrate \d+ column/i })
-    await waitFor(() => expect(apply).not.toBeDisabled())
-    fireEvent.click(apply)
-
-    await waitFor(() => expect(h.transferTable).toHaveBeenCalledTimes(1))
-    const arg = (h.transferTable.mock.calls[0] as unknown[])[0] as {
-      sourceConnId: string; sourceSchema?: string; sourceTable: string; targetConnId: string; targetTable: string
+    fireEvent.click(screen.getByTestId('transfer-step1-next'))
+    await waitFor(() => expect(h.planTransfer).toHaveBeenCalledTimes(1))
+    const planReq = (h.planTransfer.mock.calls[0] as unknown[])[0] as {
+      sourceConnId: string; sourceSchema?: string; targetConnId: string; objects: { name: string }[]
     }
-    // 源连接来自当前 live connId,源表来自被右键的表叶。
-    expect(arg.sourceConnId).toBe('conn-src')
-    expect(arg.sourceSchema).toBe('public')
-    expect(arg.sourceTable).toBe('orders')
-    expect(arg.targetConnId).toBe('conn-dst')
-    expect(arg.targetTable).toBe('orders')
+    expect(planReq.sourceConnId).toBe('conn-src')
+    expect(planReq.sourceSchema).toBe('public')
+    expect(planReq.targetConnId).toBe('conn-dst')
+    expect(planReq.objects.map(o => o.name)).toContain('orders')
+
+    fireEvent.click(await screen.findByTestId('transfer-step2-next'))
+    fireEvent.click(await screen.findByTestId('transfer-execute-btn'))
+    await waitFor(() => expect(h.startTransfer).toHaveBeenCalledTimes(1))
+    const startArgs = h.startTransfer.mock.calls[0] as unknown[]
+    expect(startArgs[0]).toBe('tplan_wb_test_01')
+    expect(startArgs[1]).toBe('fp-wb-test')
   })
 
   it('无 live 连接(mock 路径)不渲染迁移入口', async () => {
@@ -812,9 +852,8 @@ describe('DbWorkbench D3 跨库迁移 UI 接入', () => {
   })
 
   // 回归(codex P2):源 workbench 已挂载后,用户「之后」才连上目标库时,目标必须
-  // 出现在迁移对话框的连接选择器里(此前 transferConnections memo 只依赖 connId,
-  // 新连接不会触发重算 → 跨库迁移核心场景静默失效)。
-  it('源 workbench 挂载后才连上的目标库,出现在迁移对话框的连接选择器中', async () => {
+  // 出现在 TransferPane 的目标连接选择器里。
+  it('源 workbench 挂载后才连上的目标库,出现在 TransferPane 的连接选择器中', async () => {
     // 起始:仅源连接 ACTIVE 是活动的(目标尚未连接)。
     h.list.mockReturnValue([ACTIVE])
     seedActiveStore([ACTIVE])
@@ -823,7 +862,7 @@ describe('DbWorkbench D3 跨库迁移 UI 接入', () => {
     await screen.findByTestId('schema-tbl:public.orders')
     fireEvent.click(screen.getByTestId('leaf-admin-btn:TABLE:orders'))
     fireEvent.click(await screen.findByTestId('leaf-transfer:TABLE:orders'))
-    await screen.findByText(/迁移数据|Migrate data/)
+    await screen.findByTestId('transfer-pane')
 
     // 此刻目标连接还不存在于选择器(只有占位 + 源)。
     const targetSelect = screen.getByLabelText('transfer-target-conn') as HTMLSelectElement
@@ -835,5 +874,14 @@ describe('DbWorkbench D3 跨库迁移 UI 接入', () => {
     await waitFor(() =>
       expect(Array.from((screen.getByLabelText('transfer-target-conn') as HTMLSelectElement).options).map(o => o.value)).toContain('conn-dst'),
     )
+  })
+
+  it('Schema 右键菜单「跨库迁移」打开统一 TransferPane 文档页签', async () => {
+    wrap(<DbWorkbench conn={DATA.byId['d-orders']} />)
+    const schemaNode = await screen.findByTestId('schema-node:public')
+    fireEvent.contextMenu(schemaNode)
+    fireEvent.click(await screen.findByTestId('wb-transfer'))
+    expect(await screen.findByTestId('wbtab-transfer')).toBeInTheDocument()
+    expect(await screen.findByTestId('transfer-pane')).toBeInTheDocument()
   })
 })

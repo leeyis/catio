@@ -40,6 +40,8 @@ pub mod task_history;
 pub mod streaming_export;
 pub mod sqlite_rebuild;
 pub mod data_compare;
+pub mod transfer_structure_plan;
+pub mod transfer_runner;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

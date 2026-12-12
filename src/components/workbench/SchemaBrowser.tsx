@@ -37,6 +37,8 @@ export interface SchemaBrowserProps {
   onOpenCompare?: () => void
   /** WU-11: Open the Schema Diff workbench tab scoped to `schema`. */
   onOpenSchemaDiff?: (schema: string) => void
+  /** WU-15: Open the unified Cross-DB Transfer workbench tab scoped to `schema`. */
+  onOpenTransfer?: (schema: string) => void
   onOpenCommands?: () => void
   /** Open a fresh query tab seeded with a CREATE TABLE/VIEW template for the given schema. */
   onNewObjectTemplate?: (schema: string, kind: 'table' | 'view') => void
@@ -83,6 +85,8 @@ export interface SchemaBrowserProps {
   canDataCompare?: boolean
   /** WU-11: Engine supports Schema Diff — defaults true to preserve mock/test callers. */
   canSchemaDiff?: boolean
+  /** WU-15: Engine supports Cross-DB Structure/Data Transfer — defaults true to preserve mock/test callers. */
+  canStructureTransfer?: boolean
   /** WU-09: Engine supports schema namespace DDL (CREATE/DROP SCHEMA). */
   canSchemas?: boolean
   /** WU-09: Engine supports materialized views. */
@@ -123,7 +127,7 @@ export interface SchemaBrowserProps {
   onOpenDbSearch?: (schema: string) => void
 }
 
-export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespace, onPick, onPickObject, onPin, onPinObject, active, onNewQuery, onOpenER, onOpenCompare, onOpenSchemaDiff, onOpenCommands, onNewObjectTemplate, onRefresh, onObjectAdmin, onRefreshMaterializedView, onSchemaAdmin, onInspectObject, onExecuteProcedure, onTransferData, onExportDatabase, schemas, conn, live, refreshing, loading, collapsed, onToggleCollapse, onEditConnection, explorerMode: controlledMode, onExplorerModeChange, onOpenSqlFile, onSqlFilesLoaded, onOpenDbSearch, sqlActive, canSqlConsole = true, canEr = true, canStructureEdit = true, canViews = true, canFunctions = true, canDataCompare = true, canSchemaDiff = true, canSchemas = false, canMaterializedViews = false, canSequences = false, isFileDb = false }: SchemaBrowserProps) {
+export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespace, onPick, onPickObject, onPin, onPinObject, active, onNewQuery, onOpenER, onOpenCompare, onOpenSchemaDiff, onOpenTransfer, onOpenCommands, onNewObjectTemplate, onRefresh, onObjectAdmin, onRefreshMaterializedView, onSchemaAdmin, onInspectObject, onExecuteProcedure, onTransferData, onExportDatabase, schemas, conn, live, refreshing, loading, collapsed, onToggleCollapse, onEditConnection, explorerMode: controlledMode, onExplorerModeChange, onOpenSqlFile, onSqlFilesLoaded, onOpenDbSearch, sqlActive, canSqlConsole = true, canEr = true, canStructureEdit = true, canViews = true, canFunctions = true, canDataCompare = true, canSchemaDiff = true, canStructureTransfer = true, canSchemas = false, canMaterializedViews = false, canSequences = false, isFileDb = false }: SchemaBrowserProps) {
   const { t } = useTranslation()
   const D = useData()
   const guard = useWriteGuard()
@@ -385,9 +389,9 @@ export function SchemaBrowser({ visible = true, width=216, connId, onLoadNamespa
           </div>
         ) : visibleNamespaces.map(ns => (
           <SchemaNode key={ns.name} connId={connId} engine={conn?.engineId??conn?.engine} ownerKey={JSON.stringify([connId ?? connKey,visible,!globalSearch])} ns={ns} query={query} active={active} onPick={onPick} onPickObject={onPickObject} onPin={onPin} onPinObject={onPinObject} live={!!live}
-            onNewQuery={onNewQuery} onOpenER={onOpenER} onOpenCompare={onOpenCompare} onOpenSchemaDiff={onOpenSchemaDiff} onOpenDbSearch={onOpenDbSearch} onNewObjectTemplate={onNewObjectTemplate} onRefresh={onRefresh} onObjectAdmin={onObjectAdmin} onRefreshMaterializedView={onRefreshMaterializedView} onSchemaAdmin={onSchemaAdmin} onInspectObject={onInspectObject} onExecuteProcedure={onExecuteProcedure} onTransferData={onTransferData} onExportDatabase={onExportDatabase}
+            onNewQuery={onNewQuery} onOpenER={onOpenER} onOpenCompare={onOpenCompare} onOpenSchemaDiff={onOpenSchemaDiff} onOpenTransfer={onOpenTransfer} onOpenDbSearch={onOpenDbSearch} onNewObjectTemplate={onNewObjectTemplate} onRefresh={onRefresh} onObjectAdmin={onObjectAdmin} onRefreshMaterializedView={onRefreshMaterializedView} onSchemaAdmin={onSchemaAdmin} onInspectObject={onInspectObject} onExecuteProcedure={onExecuteProcedure} onTransferData={onTransferData} onExportDatabase={onExportDatabase}
             sqlActive={sqlActive} canSqlConsole={canSqlConsole} canEr={canEr} canStructureEdit={canStructureEdit}
-            canViews={canViews} canFunctions={canFunctions} canDataCompare={canDataCompare} canSchemaDiff={canSchemaDiff}
+            canViews={canViews} canFunctions={canFunctions} canDataCompare={canDataCompare} canSchemaDiff={canSchemaDiff} canStructureTransfer={canStructureTransfer}
             canSchemas={canSchemas} canMaterializedViews={canMaterializedViews} canSequences={canSequences} isFileDb={isFileDb}
             onLoadNamespace={onLoadNamespace} />
         ))}
@@ -432,6 +436,7 @@ interface SchemaNodeProps {
   onOpenER: (schema?: string) => void
   onOpenCompare?: () => void
   onOpenSchemaDiff?: (schema: string) => void
+  onOpenTransfer?: (schema: string) => void
   onOpenDbSearch?: (schema: string) => void
   onNewObjectTemplate?: (schema: string, kind: 'table' | 'view') => void
   onRefresh?: () => void
@@ -450,6 +455,7 @@ interface SchemaNodeProps {
   canFunctions: boolean
   canDataCompare: boolean
   canSchemaDiff: boolean
+  canStructureTransfer: boolean
   canSchemas: boolean
   canMaterializedViews: boolean
   canSequences: boolean
@@ -457,7 +463,7 @@ interface SchemaNodeProps {
 }
 
 /** One schema namespace rendered as a collapsible DB tree node (Tables / Views / Functions / Extended objects). */
-function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active, onPick, onPickObject, onPin, onPinObject, live, onNewQuery, onOpenER, onOpenCompare, onOpenSchemaDiff, onOpenDbSearch, onNewObjectTemplate, onRefresh, onObjectAdmin, onRefreshMaterializedView, onSchemaAdmin, onInspectObject, onExecuteProcedure, onTransferData, onExportDatabase, sqlActive, canSqlConsole, canEr, canStructureEdit, canViews, canFunctions, canDataCompare, canSchemaDiff, canSchemas, canMaterializedViews, canSequences, isFileDb }: SchemaNodeProps) {
+function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active, onPick, onPickObject, onPin, onPinObject, live, onNewQuery, onOpenER, onOpenCompare, onOpenSchemaDiff, onOpenTransfer, onOpenDbSearch, onNewObjectTemplate, onRefresh, onObjectAdmin, onRefreshMaterializedView, onSchemaAdmin, onInspectObject, onExecuteProcedure, onTransferData, onExportDatabase, sqlActive, canSqlConsole, canEr, canStructureEdit, canViews, canFunctions, canDataCompare, canSchemaDiff, canStructureTransfer, canSchemas, canMaterializedViews, canSequences, isFileDb }: SchemaNodeProps) {
   const { t } = useTranslation()
   const D = useData()
   // Schemas start COLLAPSED — a freshly-connected DB shows nothing expanded until the
@@ -506,6 +512,7 @@ function SchemaNode({ connId,engine,ownerKey, onLoadNamespace, ns, query, active
     ...(canEr ? [{ icon: 'network', label: t('workbench.erDiagram'), action: () => onOpenER(ns.name) }] : []),
     ...(live && canSqlConsole && canSchemaDiff && onOpenSchemaDiff ? [{ icon: 'git-compare', label: t('schemaDiff.title'), testId: 'wb-schema-diff', action: () => onOpenSchemaDiff(ns.name) }] : []),
     ...(live&&canSqlConsole&&canDataCompare&&onOpenCompare ? [{ icon:'git-compare', label:t('compare.title'), testId:'wb-compare', action:onOpenCompare }] : []),
+    ...(live&&canSqlConsole&&canStructureTransfer&&onOpenTransfer ? [{ icon:'arrow-right', label:t('transferPane.title'), testId:'wb-transfer', action:()=>onOpenTransfer(ns.name) }] : []),
     ...(live&&onOpenDbSearch ? [{ icon: 'search', label: t('dbSearch.menuEntry'), testId: 'wb-db-search', action: () => onOpenDbSearch(ns.name) }] : []),
     ...(canStructureEdit && onNewObjectTemplate ? [
       { icon: 'table-2', label: t('workbench.newTable'), action: () => onNewObjectTemplate(ns.name, 'table') },

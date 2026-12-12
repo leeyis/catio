@@ -8,6 +8,8 @@ import { render, screen, fireEvent, within, waitFor } from '@testing-library/rea
 import { LanguageProvider } from '../../state/LanguageContext'
 import { DataProvider } from '../../state/DataContext'
 import i18n from '../../i18n'
+import { WriteGuardProvider } from './WriteUnlockModal'
+import { setActiveDbConnection, removeActiveDbConnection } from '../../state/dbConnections'
 import { SqlConsole } from './SqlConsole'
 import { writeHiddenSchemas } from '../../state/schemaFilter'
 
@@ -53,9 +55,13 @@ const runExplainMock = vi.fn(() =>
 type StubNs = { name: string; tables: unknown[]; views: unknown[]; functions: unknown[] }
 const getSchemaMock = vi.fn((): Promise<{schemas:StubNs[];defaultNamespace?:string}> => Promise.resolve({ schemas: [] }))
 
+const runQueryMock = vi.fn()
+const transferQueryResultMock = vi.fn()
+
 vi.mock('../../services/db', async original => ({
   ...await original<typeof import('../../services/db')>(),
-  runQuery: vi.fn(),
+  runQuery: (...args: unknown[]) => runQueryMock(...(args as [])),
+  transferQueryResult: (...args: unknown[]) => transferQueryResultMock(...(args as [])),
   splitQuery: vi.fn((_id: string, sql: string) => Promise.resolve([sql])),
   cancelQuery: vi.fn(() => Promise.resolve()),
   runExplain: (...args: unknown[]) => runExplainMock(...(args as [])),
@@ -248,5 +254,74 @@ describe('SqlConsole 库/Schema 下拉联动漏斗筛选', () => {
       expect(values).toContain('eastmoney')
       expect(values).not.toContain('esales')
     })
+  })
+})
+
+describe('SqlConsole 输出栏「传至目标表」(WU-15)', () => {
+  beforeAll(async () => { await i18n.changeLanguage('en') })
+
+  beforeEach(() => {
+    runQueryMock.mockReset()
+    transferQueryResultMock.mockReset()
+    getSchemaMock.mockResolvedValue({
+      schemas: [{ name: 'public', tables: [{ name: 'existing_summary', kind: 'table' }], views: [], functions: [] }],
+    })
+    setActiveDbConnection(
+      { connId: 'c1', capabilities: { sql: true, schema: true, tables: true, explain: true, transactions: true, cancel: true } } as never,
+      { id: 'prof-1', name: 'prod-pg', dbType: 'postgres' },
+    )
+  })
+
+  it('opens QueryResultTransferModal with prefilled columns from result set and submits transfer', async () => {
+    runQueryMock.mockResolvedValue({
+      columns: [
+        { name: 'customer_id', type: 'int4' },
+        { name: 'total_amount', type: 'numeric' },
+      ],
+      rows: [
+        [101, 240.5],
+        [102, 88.0],
+      ],
+      durationMs: 12,
+    })
+    transferQueryResultMock.mockResolvedValue({
+      operationId: 'op-qr-1',
+      status: 'done',
+      rowsTransferred: 2,
+      tableCreated: true,
+      targetTable: 'daily_summary',
+      durationMs: 15,
+    })
+
+    render(
+      <LanguageProvider>
+        <DataProvider>
+          <WriteGuardProvider>
+            <SqlConsole connId="c1" profileId="prof-1" engine="postgres" initialCode="SELECT customer_id, total_amount FROM orders" />
+          </WriteGuardProvider>
+        </DataProvider>
+      </LanguageProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('sql-selection-run-stub'))
+    const transferBtn = await screen.findByTestId('sql-transfer-result-btn')
+    fireEvent.click(transferBtn)
+
+    const modal = await screen.findByTestId('query-result-transfer-modal')
+    expect(modal).toBeInTheDocument()
+    const colsTable = within(modal).getByTestId('qr-columns-table')
+    expect(within(colsTable).getByDisplayValue('customer_id')).toBeInTheDocument()
+    expect(within(colsTable).getByDisplayValue('total_amount')).toBeInTheDocument()
+
+    fireEvent.change(within(modal).getByTestId('qr-target-table-input'), { target: { value: 'daily_summary' } })
+    fireEvent.click(within(modal).getByTestId('qr-execute-btn'))
+
+    await waitFor(() => expect(transferQueryResultMock).toHaveBeenCalledTimes(1))
+    const reqArg = transferQueryResultMock.mock.calls[0][0]
+    expect(reqArg.targetConnId).toBe('c1')
+    expect(reqArg.targetTable).toBe('daily_summary')
+    expect(reqArg.columns).toHaveLength(2)
+    expect(reqArg.rows).toHaveLength(2)
+    removeActiveDbConnection('c1')
   })
 })

@@ -2696,6 +2696,70 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             to_json_val(res)
         }
 
+        // ── WU-15: Multi-object structure + data transfer & query result transfer ─
+        "db_plan_transfer" => {
+            let req: crate::db::transfer_structure_plan::MultiObjectTransferPlanRequest =
+                from_arg(&args, "req")?;
+            if !owns_resource(&st.conn_owners, &req.source_conn_id, actor)
+                || !owns_resource(&st.conn_owners, &req.target_conn_id, actor)
+            {
+                return Err(InvokeError::not_found());
+            }
+            let summary =
+                crate::db::transfer_runner::plan_transfer_core(conns, Some(actor.id), req).await?;
+            to_json_val(summary)
+        }
+        "db_start_transfer" => {
+            let plan_id = require(&args, "planId")?;
+            let (src_cid, tgt_cid) = crate::db::transfer_runner::transfer_plans()
+                .plan_connections(plan_id, Some(actor.id), actor.is_admin)?;
+            if !owns_resource(&st.conn_owners, &src_cid, actor)
+                || !owns_resource(&st.conn_owners, &tgt_cid, actor)
+            {
+                return Err(InvokeError::not_found());
+            }
+            let expected_target_fingerprint = require(&args, "expectedTargetFingerprint")?;
+            let op_id = opt_str(&args, "operationId").map(str::to_string);
+            let user_dir = user_data_dir(st, actor);
+            let sink: Arc<dyn crate::events::EventSink> = Arc::new(
+                crate::server_ws::OwnedWsEventSink::new(st.ws.clone(), actor.id.to_string()),
+            );
+            let res = crate::db::transfer_runner::start_transfer_core(
+                conns,
+                Some(actor.id),
+                actor.is_admin,
+                plan_id,
+                expected_target_fingerprint,
+                op_id,
+                Some(user_dir),
+                Some(sink),
+            )
+            .await?;
+            to_json_val(res)
+        }
+        "db_transfer_query_result" => {
+            let req: crate::db::transfer_runner::QueryResultTransferRequest =
+                from_arg(&args, "req")?;
+            if !owns_resource(&st.conn_owners, &req.target_conn_id, actor) {
+                return Err(InvokeError::not_found());
+            }
+            let op_id = opt_str(&args, "operationId").map(str::to_string);
+            let user_dir = user_data_dir(st, actor);
+            let sink: Arc<dyn crate::events::EventSink> = Arc::new(
+                crate::server_ws::OwnedWsEventSink::new(st.ws.clone(), actor.id.to_string()),
+            );
+            let res = crate::db::transfer_runner::transfer_query_result_core(
+                conns,
+                Some(actor.id),
+                req,
+                op_id,
+                Some(user_dir),
+                Some(sink),
+            )
+            .await?;
+            to_json_val(res)
+        }
+
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }

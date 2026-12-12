@@ -2246,3 +2246,184 @@ export async function applyDataCompareSync(
     ...(operationId ? { operationId } : {}),
   })
 }
+
+// ---- WU-15: Multi-object structure + data cross-DB transfer & query result transfer ----
+
+export type TransferCaseConversion = 'keep' | 'lower' | 'upper'
+export type TransferObjectKind = 'table' | 'view'
+export type TransferObjectStrategy = 'structureAndData' | 'structureOnly' | 'dataOnly'
+
+export interface TransferObjectSelection {
+  name: string
+  kind?: TransferObjectKind
+  targetName?: string
+  strategy?: TransferObjectStrategy
+  whereClause?: string
+  columnMappings?: TransferColumnMapping[]
+}
+
+export interface MultiObjectTransferPlanRequest {
+  sourceConnId: string
+  sourceSchema?: string
+  targetConnId: string
+  targetSchema?: string
+  objects: TransferObjectSelection[]
+  tableFilters?: Record<string, string>
+  mode?: TransferMode
+  upsertKeys?: Record<string, string[]>
+  caseConversion?: TransferCaseConversion
+  includeIndexes?: boolean
+  includeForeignKeys?: boolean
+  includeViews?: boolean
+  batchSize?: number
+  allowDestructive?: boolean
+  typeOverrides?: Record<string, string>
+}
+
+export interface ColumnTypeMappingPreview {
+  sourceTable: string
+  sourceColumn: string
+  targetColumn: string
+  sourceType: string
+  targetType: string
+  lossy: boolean
+  note?: string | null
+}
+
+export interface TransferDdlPreviewItem {
+  sourceName: string
+  targetName: string
+  objectKind: TransferObjectKind
+  strategy: TransferObjectStrategy
+  ddlStatements: string[]
+  needsReview: boolean
+  reviewReasons: string[]
+}
+
+export interface PlannedTransferObject {
+  order: number
+  sourceName: string
+  targetName: string
+  kind: TransferObjectKind
+  strategy: TransferObjectStrategy
+  whereClause?: string | null
+  columnMappings: TransferColumnMapping[]
+  upsertKeys: string[]
+  estimatedRows?: number | null
+  typeMappingSummary: string
+  needsReview: boolean
+  reviewReasons: string[]
+  targetExists: boolean
+  ddlStatements: string[]
+  indexStatements: string[]
+  sameInstanceFastPath: boolean
+}
+
+export interface TransferPlanSummary {
+  planId: string
+  sourceConnId: string
+  sourceSchema: string
+  sourceDialect: string
+  targetConnId: string
+  targetSchema: string
+  targetDialect: string
+  mode: TransferMode
+  caseConversion: TransferCaseConversion
+  sameInstanceFastPath: boolean
+  orderedObjects: PlannedTransferObject[]
+  typeMappings: ColumnTypeMappingPreview[]
+  ddlPreview: TransferDdlPreviewItem[]
+  warnings: string[]
+  targetFingerprint: string
+}
+
+export interface TransferObjectReceipt {
+  sourceName: string
+  targetName: string
+  kind: TransferObjectKind
+  ddlExecuted: number
+  rowsTransferred: number
+  usedFastPath: boolean
+}
+
+export interface MultiObjectTransferResult {
+  operationId: string
+  planId: string
+  status: 'running' | 'done' | 'cancelled' | 'failed'
+  objectsCompleted: number
+  totalObjects: number
+  rowsTransferred: number
+  usedSameInstanceFastPath: boolean
+  perObject: TransferObjectReceipt[]
+  durationMs: number
+  warnings: string[]
+}
+
+export interface QueryResultTransferColumn {
+  name: string
+  typeName?: string
+  nullable?: boolean
+}
+
+export interface QueryResultTransferRequest {
+  targetConnId: string
+  targetSchema?: string
+  targetTable: string
+  createTable: boolean
+  mode?: TransferMode
+  upsertKeys?: string[]
+  allowDestructive?: boolean
+  columns: QueryResultTransferColumn[]
+  rows: unknown[][]
+  binaryCells?: [number, number][]
+  batchSize?: number
+}
+
+export interface QueryResultTransferReceipt {
+  operationId: string
+  targetSchema: string
+  targetTable: string
+  tableCreated: boolean
+  rowsTransferred: number
+  ddlExecuted: number
+  durationMs: number
+}
+
+export async function planTransfer(
+  req: MultiObjectTransferPlanRequest,
+): Promise<TransferPlanSummary> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Planning cross-database transfer requires an active backend')
+  }
+  return rpc<TransferPlanSummary>('db_plan_transfer', { req })
+}
+
+export async function startTransfer(
+  planId: string,
+  expectedTargetFingerprint: string,
+  operationId?: string,
+): Promise<MultiObjectTransferResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Starting cross-database transfer requires an active backend')
+  }
+  return rpc<MultiObjectTransferResult>('db_start_transfer', {
+    planId,
+    expectedTargetFingerprint,
+    ...(operationId ? { operationId } : {}),
+  })
+}
+
+export async function transferQueryResult(
+  req: QueryResultTransferRequest,
+  operationId?: string,
+): Promise<QueryResultTransferReceipt> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Transferring query results requires an active backend')
+  }
+  const res = await rpc<QueryResultTransferReceipt>('db_transfer_query_result', {
+    req,
+    ...(operationId ? { operationId } : {}),
+  })
+  invalidateSchemaCache(req.targetConnId, req.targetSchema ? { schema: req.targetSchema } : {})
+  return res
+}

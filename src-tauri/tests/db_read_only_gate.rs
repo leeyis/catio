@@ -395,6 +395,27 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
     let diff_plan_id = diff_plan["planId"].as_str().unwrap().to_string();
     let diff_fp = diff_plan["targetFingerprint"].as_str().unwrap().to_string();
 
+    // WU-15: Plan a multi-object transfer into read-only target (planning is read-only -> 200 OK)
+    let (st, tr_plan) = invoke(
+        &admin,
+        &base,
+        "db_plan_transfer",
+        json!({
+            "req": {
+                "sourceConnId": src_conn,
+                "sourceSchema": "main",
+                "targetConnId": ro_conn,
+                "targetSchema": "main",
+                "objects": [{ "name": "orders", "kind": "table", "strategy": "dataOnly" }],
+                "mode": "append"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "db_plan_transfer against read-only target should succeed: {tr_plan}");
+    let tr_plan_id = tr_plan["planId"].as_str().unwrap().to_string();
+    let tr_fp = tr_plan["targetFingerprint"].as_str().unwrap().to_string();
+
     // Preview CSV & SQL files first so fingerprint checks pass and only ReadOnlyBlocked triggers
     let csv_b64 = B64.encode("id,status\n2,paid\n");
     let (st, imp_prev) = invoke(
@@ -602,6 +623,30 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
                     "addColumns": [{ "name": "note", "dataType": "TEXT", "nullable": true }]
                 },
                 "expectedFingerprint": "any-fp-blocked-before-write"
+            }),
+        ),
+        // WU-15: Multi-object transfer & query-result transfer MUST enforce the WU-02 read-only gate!
+        (
+            "db_start_transfer",
+            json!({
+                "planId": tr_plan_id,
+                "expectedTargetFingerprint": tr_fp,
+                "operationId": "op-ro-transfer-1"
+            }),
+        ),
+        (
+            "db_transfer_query_result",
+            json!({
+                "req": {
+                    "targetConnId": ro_conn,
+                    "targetSchema": "main",
+                    "targetTable": "ro_qr_out",
+                    "createTable": true,
+                    "mode": "append",
+                    "columns": [{ "name": "id", "typeName": "integer" }],
+                    "rows": [[1]]
+                },
+                "operationId": "op-ro-qr-1"
             }),
         ),
     ];

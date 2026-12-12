@@ -926,3 +926,103 @@ async fn web_data_compare_nested_conn_id_compare_id_and_operation_id_isolation()
     })).await;
     assert_eq!(chk2["rows"][0][0], json!(500));
 }
+
+// ── WU-15: Multi-object transfer & query-result transfer cross-user isolation ──
+
+#[tokio::test]
+async fn wu15_transfer_enforces_cross_user_isolation_for_nested_conns_plan_id_and_operation_id() {
+    let base = start().await;
+    let (alice, bob) = alice_and_bob(&base).await;
+
+    let (st, a_src_b) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{a_src_b}");
+    let alice_src = a_src_b["connId"].as_str().unwrap().to_string();
+
+    let (st, a_tgt_b) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{a_tgt_b}");
+    let alice_tgt = a_tgt_b["connId"].as_str().unwrap().to_string();
+
+    let (st, b_conn_b) = invoke(&bob, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{b_conn_b}");
+    let bob_conn = b_conn_b["connId"].as_str().unwrap().to_string();
+
+    let (st, _) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_src,
+        "sql": "CREATE TABLE alice_orders (id INTEGER PRIMARY KEY, note TEXT)"
+    })).await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_src,
+        "sql": "INSERT INTO alice_orders VALUES (1, 'private')"
+    })).await;
+    assert_eq!(st, 200);
+
+    // 1. Bob MUST NOT plan a transfer referencing Alice's nested sourceConnId or targetConnId!
+    for req_payload in [
+        json!({ "sourceConnId": alice_src, "targetConnId": bob_conn, "objects": [{ "name": "alice_orders" }] }),
+        json!({ "sourceConnId": bob_conn, "targetConnId": alice_tgt, "objects": [{ "name": "alice_orders" }] }),
+        json!({ "sourceConnId": alice_src, "targetConnId": alice_tgt, "objects": [{ "name": "alice_orders" }] }),
+    ] {
+        let (st, body) = invoke(&bob, &base, "db_plan_transfer", json!({ "req": req_payload })).await;
+        assert_eq!(st, 400, "bob must be denied db_plan_transfer on alice's conn: {body}");
+        assert_eq!(body["kind"], "NotFound", "{body}");
+    }
+
+    // 2. Alice plans transfer -> gets CSPRNG planId bound to Alice.
+    let (st, plan) = invoke(&alice, &base, "db_plan_transfer", json!({
+        "req": {
+            "sourceConnId": alice_src,
+            "sourceSchema": "main",
+            "targetConnId": alice_tgt,
+            "targetSchema": "main",
+            "objects": [{ "name": "alice_orders", "kind": "table", "strategy": "structureAndData" }],
+            "mode": "append"
+        }
+    })).await;
+    assert_eq!(st, 200, "{plan}");
+    let alice_plan_id = plan["planId"].as_str().unwrap().to_string();
+    let alice_fp = plan["targetFingerprint"].as_str().unwrap().to_string();
+
+    // 3. Bob MUST NOT start Alice's planId!
+    let (st, bob_start_err) = invoke(&bob, &base, "db_start_transfer", json!({
+        "planId": alice_plan_id,
+        "expectedTargetFingerprint": alice_fp,
+        "operationId": "op-bob-hijack"
+    })).await;
+    assert_eq!(st, 400, "bob must not start alice's planId: {bob_start_err}");
+    assert_eq!(bob_start_err["kind"], "NotFound", "{bob_start_err}");
+
+    // 4. Bob MUST NOT call db_transfer_query_result targeting Alice's nested req.targetConnId!
+    let (st, bob_qr_err) = invoke(&bob, &base, "db_transfer_query_result", json!({
+        "req": {
+            "targetConnId": alice_tgt,
+            "targetSchema": "main",
+            "targetTable": "pwned",
+            "createTable": true,
+            "columns": [{ "name": "id", "typeName": "integer" }],
+            "rows": [[1]]
+        }
+    })).await;
+    assert_eq!(st, 400, "bob must not transfer query result into alice's conn: {bob_qr_err}");
+    assert_eq!(bob_qr_err["kind"], "NotFound", "{bob_qr_err}");
+
+    // 5. Alice executes her own transfer with an operationId -> succeeds, and Bob gets 403 cancelling it!
+    let (st, ok_res) = invoke(&alice, &base, "db_start_transfer", json!({
+        "planId": alice_plan_id,
+        "expectedTargetFingerprint": alice_fp,
+        "operationId": "op-alice-transfer-priv"
+    })).await;
+    assert_eq!(st, 200, "alice must execute her own transfer: {ok_res}");
+    assert_eq!(ok_res["rowsTransferred"], 1);
+
+    let (st, bob_cancel) = invoke(&bob, &base, "db_task_cancel", json!({
+        "operationId": "op-alice-transfer-priv"
+    })).await;
+    assert_eq!(st, 403, "bob must get 403 cancelling alice's transfer operationId: {bob_cancel}");
+}

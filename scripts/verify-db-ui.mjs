@@ -1283,6 +1283,102 @@ function createRpcHandler() {
           selectedTables: ['orders'],
           durationMs: 14,
         }
+      // ---- WU-15: Multi-object structure + data transfer & query result direct transfer ----
+      case 'db_plan_transfer': {
+        const req = args.req || {}
+        const conv = req.caseConversion || 'keep'
+        const convert = (s) => (conv === 'upper' ? s.toUpperCase() : conv === 'lower' ? s.toLowerCase() : s)
+        const srcSchema = req.sourceSchema || 'public'
+        const tgtSchema = req.targetSchema || 'reporting'
+        const filters = req.tableFilters || {}
+        const reqObjs = Array.isArray(req.objects) && req.objects.length > 0
+          ? req.objects
+          : [
+              { name: 'customers', kind: 'table', strategy: 'structureAndData' },
+              { name: 'orders', kind: 'table', strategy: 'structureAndData' },
+              { name: 'v_daily_revenue', kind: 'view', strategy: 'structureOnly' },
+            ]
+        const orderRank = (o) => (o.kind === 'view' ? 2 : o.name === 'customers' ? 0 : 1)
+        const sorted = [...reqObjs].sort((a, b) => orderRank(a) - orderRank(b))
+        const orderedObjects = sorted.map((o, idx) => {
+          const tgtName = convert(o.targetName || o.name)
+          const isView = o.kind === 'view'
+          const whereClause = filters[o.name] || null
+          const ddlStmt = isView
+            ? `CREATE OR REPLACE VIEW "${tgtSchema}"."${tgtName}" AS\nSELECT date_trunc('day', created_at) AS day, SUM(amount) AS revenue\nFROM "${tgtSchema}"."${convert('orders')}"\nGROUP BY 1;`
+            : `CREATE TABLE "${tgtSchema}"."${tgtName}" (\n  "${convert('id')}" bigint NOT NULL PRIMARY KEY,\n  "${convert('status')}" text NOT NULL\n);`
+          return {
+            order: idx + 1,
+            sourceName: o.name,
+            targetName: tgtName,
+            kind: o.kind || 'table',
+            strategy: o.strategy || (isView ? 'structureOnly' : 'structureAndData'),
+            estimatedRows: isView ? null : o.name === 'customers' ? 24180 : 128420,
+            whereClause,
+            dependsOn: o.name === 'orders' ? ['customers'] : isView ? ['orders'] : [],
+            needsReview: isView,
+            reviewReasons: isView ? ['View definition SQL may require target dialect adjustment'] : [],
+            typeMappingSummary: isView ? 'View DDL (manual review)' : 'bigint → bigint · text → text',
+            ddlStatements: [ddlStmt],
+            indexStatements: o.name === 'orders' ? [`CREATE INDEX "${convert('idx_orders_status')}" ON "${tgtSchema}"."${tgtName}" ("${convert('status')}");`] : [],
+            columnMappings: isView
+              ? []
+              : [
+                  { sourceColumn: 'id', targetColumn: convert('id'), sourceType: 'bigint', targetType: 'bigint', lossy: false, note: null },
+                  { sourceColumn: 'status', targetColumn: convert('status'), sourceType: 'text', targetType: 'text', lossy: false, note: null },
+                ],
+          }
+        })
+        return {
+          planId: 'tplan_verify_0123456789abcdef01234567',
+          sourceConnId: req.sourceConnId || 'conn-pg-1',
+          targetConnId: req.targetConnId || 'conn-pg-1',
+          sourceDialect: 'postgres',
+          targetDialect: 'postgres',
+          sourceSchema: srcSchema,
+          targetSchema: tgtSchema,
+          caseConversion: conv,
+          mode: req.mode || 'append',
+          sameInstanceFastPath: (req.sourceConnId || 'conn-pg-1') === (req.targetConnId || 'conn-pg-1'),
+          orderedObjects,
+          typeMappings: [
+            { sourceType: 'bigint', targetType: 'bigint', lossy: false, note: null },
+            { sourceType: 'numeric(12,2)', targetType: 'numeric(12,2)', lossy: false, note: null },
+            { sourceType: 'bytea', targetType: 'bytea', lossy: false, note: null },
+          ],
+          ddlPreview: orderedObjects.flatMap(o => o.ddlStatements),
+          warnings: [],
+          targetFingerprint: 'fp_tr_verify_0123456789abcdef',
+        }
+      }
+      case 'db_start_transfer':
+        return {
+          operationId: args.operationId || 'op_tr_verify_01',
+          planId: args.planId || 'tplan_verify_0123456789abcdef01234567',
+          status: 'done',
+          objectsCompleted: 3,
+          totalObjects: 3,
+          rowsTransferred: 152600,
+          usedSameInstanceFastPath: true,
+          perObject: [
+            { sourceName: 'customers', targetName: 'customers', kind: 'table', ddlApplied: true, rowsTransferred: 24180, status: 'done', error: null },
+            { sourceName: 'orders', targetName: 'orders', kind: 'table', ddlApplied: true, rowsTransferred: 128420, status: 'done', error: null },
+            { sourceName: 'v_daily_revenue', targetName: 'v_daily_revenue', kind: 'view', ddlApplied: true, rowsTransferred: 0, status: 'done', error: null },
+          ],
+          durationMs: 420,
+          warnings: [],
+        }
+      case 'db_transfer_query_result': {
+        const req = args.req || {}
+        return {
+          operationId: args.operationId || 'op_qr_verify_01',
+          status: 'done',
+          rowsTransferred: Array.isArray(req.rows) ? req.rows.length : 12,
+          tableCreated: Boolean(req.createTable),
+          targetTable: req.targetTable || 'query_result_export',
+          durationMs: 85,
+        }
+      }
       default:
         return null
     }
@@ -3878,6 +3974,232 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
         fs.mkdirSync(screenshotsDir, { recursive: true })
         await page.screenshot({ path: path.join(screenshotsDir, `wu12-${mode}-${theme}-compare-truncated.png`), animations: 'disabled' })
       }
+    }
+
+    // Step 3j (wave2-transfer · WU-15): Verify unified TransferPane (#docpane-transfer 3-step wizard,
+    // left saved task tree with zero secrets persisted, case-conversion <select> arrow, per-table WHERE
+    // modal, DDL review modal, exact Overwrite re-entry gate, read-only top-layer #modal-unlock,
+    // #pop-jobs live progress linkage, and SqlConsole output「传至目标表」QueryResultTransferModal).
+    const runWave2Transfer = suite === 'wave2-transfer' || suite === 'wave2' || suite === 'all'
+    if (runWave2Transfer) {
+      // ① Open TransferPane from Schema `public` context menu (zero dual-entry modal!)
+      await page.locator('[data-testid="schema-node:public"]').click({ button: 'right' })
+      await page.waitForSelector('[data-testid="wb-transfer"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="wb-transfer"]').click()
+      await page.waitForSelector('#docpane-transfer', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('[data-testid="wbtab-transfer"]', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('#transfer-saved-list', { state: 'visible', timeout: 5000 })
+
+      // Save task in left TransferTaskTree and verify zero secrets are written to localStorage
+      await page.locator('[data-testid="transfer-save-task-btn"]').click()
+      await page.waitForSelector('[data-testid="transfer-save-name-input"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="transfer-save-name-input"]').fill('Nightly PG Reporting Sync')
+      await page.locator('[data-testid="transfer-save-confirm-btn"]').click()
+      await page.locator('#transfer-saved-list', { hasText: 'Nightly PG Reporting Sync' }).waitFor({ state: 'visible', timeout: 5000 })
+      const savedTasksRaw = await page.evaluate(() => localStorage.getItem('catio-transfer-tasks') || '')
+      if (/password|secret|passphrase|privateKey|mock-demo-secret/i.test(savedTasksRaw)) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:secrets] saved transfer task leaked secret field: ${savedTasksRaw}`)
+      }
+
+      // Step 1 invariants (select arrows, checkboxes, zero fallback icons, zero left stripes)
+      const step1Inv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...step1Inv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:step1] ${f}`))
+      agg.selectArrowsMissing += step1Inv.metrics.selectArrowsMissing
+      agg.fallbackIcons += step1Inv.metrics.fallbackIcons
+      agg.leftStripes += step1Inv.metrics.leftStripes
+      agg.wcagFailures += step1Inv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu15-${mode}-${theme}-transfer-step1.png`), animations: 'disabled' })
+      }
+
+      // ② Step 2: Topological plan, case-conversion <select> arrow, per-table WHERE modal, DDL review modal
+      await page.locator('[data-testid="transfer-step1-next"]').click()
+      await page.waitForSelector('[data-testid="transfer-step2-body"]', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('[data-testid="transfer-case-select"]', { state: 'visible', timeout: 5000 })
+
+      const step2Inv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...step2Inv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:step2] ${f}`))
+      agg.selectArrowsMissing += step2Inv.metrics.selectArrowsMissing
+      agg.fallbackIcons += step2Inv.metrics.fallbackIcons
+      agg.leftStripes += step2Inv.metrics.leftStripes
+      agg.wcagFailures += step2Inv.metrics.wcagFailures
+
+      // Switch case conversion to UPPER -> verify target table names transform, then switch back to keep
+      await page.locator('[data-testid="transfer-case-select"]').selectOption('upper')
+      await page.locator('[data-testid="transfer-plan-row-orders"]', { hasText: 'ORDERS' }).waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="transfer-case-select"]').selectOption('keep')
+      await page.locator('[data-testid="transfer-plan-row-orders"]', { hasText: 'orders' }).waitFor({ state: 'visible', timeout: 5000 })
+
+      // Per-table WHERE modal
+      await page.locator('[data-testid="transfer-where-btn-orders"]').click()
+      await page.waitForSelector('[data-testid="transfer-where-modal"]', { state: 'visible', timeout: 5000 })
+      const whereInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...whereInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:where-modal] ${f}`))
+      agg.selectArrowsMissing += whereInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += whereInv.metrics.fallbackIcons
+      agg.leftStripes += whereInv.metrics.leftStripes
+      agg.wcagFailures += whereInv.metrics.wcagFailures
+      await page.locator('[data-testid="transfer-where-input"]').fill("status = 'paid'")
+      await page.locator('[data-testid="transfer-where-save"]').click()
+      await page.waitForSelector('[data-testid="transfer-where-modal"]', { state: 'hidden', timeout: 5000 })
+      await page.locator('[data-testid="transfer-plan-row-orders"]', { hasText: "status = 'paid'" }).waitFor({ state: 'visible', timeout: 5000 })
+
+      // Needs-review DDL modal
+      await page.locator('[data-testid="transfer-review-ddl-v_daily_revenue"]').click()
+      await page.waitForSelector('[data-testid="transfer-ddl-review-modal"]', { state: 'visible', timeout: 5000 })
+      const ddlInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...ddlInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:ddl-modal] ${f}`))
+      agg.selectArrowsMissing += ddlInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += ddlInv.metrics.fallbackIcons
+      agg.leftStripes += ddlInv.metrics.leftStripes
+      agg.wcagFailures += ddlInv.metrics.wcagFailures
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu15-${mode}-${theme}-ddl-review.png`), animations: 'disabled' })
+      }
+      await page.locator('[data-testid="transfer-ddl-confirm"]').click()
+      await page.waitForSelector('[data-testid="transfer-ddl-review-modal"]', { state: 'hidden', timeout: 5000 })
+
+      // ③ Step 3: Exact Overwrite confirmation gate + read-only #modal-unlock + #pop-jobs WS linkage
+      await page.locator('[data-testid="transfer-step2-next"]').click()
+      await page.waitForSelector('[data-testid="transfer-step3-body"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="transfer-mode-overwrite"]').click()
+      const execBtn = page.locator('[data-testid="transfer-execute-btn"]')
+      if (!(await execBtn.isDisabled())) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:overwrite] execute button must be disabled before exact target name re-entry`)
+      }
+      await page.locator('[data-testid="transfer-overwrite-confirm"]').fill('reporting ')
+      if (!(await execBtn.isDisabled())) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:overwrite] execute button must stay disabled on trailing-space mismatch`)
+      }
+      await page.locator('[data-testid="transfer-overwrite-confirm"]').fill('reporting')
+      if (await execBtn.isDisabled()) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:overwrite] execute button must enable once exact target schema is typed`)
+      }
+
+      const step3Inv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...step3Inv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:step3] ${f}`))
+      agg.selectArrowsMissing += step3Inv.metrics.selectArrowsMissing
+      agg.fallbackIcons += step3Inv.metrics.fallbackIcons
+      agg.leftStripes += step3Inv.metrics.leftStripes
+      agg.wcagFailures += step3Inv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu15-${mode}-${theme}-transfer-step3.png`), animations: 'disabled' })
+      }
+
+      // Clicking Execute on read-only target pops top-layer #modal-unlock without unmounting #docpane-transfer
+      await execBtn.click()
+      await page.waitForSelector('#modal-unlock', { state: 'visible', timeout: 5000 })
+      if (!(await page.locator('#docpane-transfer').isVisible())) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:ro-unlock] #docpane-transfer unmounted when #modal-unlock opened`)
+      }
+      await page.locator('[data-testid="unlock-confirm-btn"]').click()
+      await page.waitForSelector('#modal-unlock', { state: 'hidden', timeout: 5000 })
+      // High-risk unlock requires explicit re-click to execute
+      await execBtn.click()
+      await page.waitForSelector('[data-testid="transfer-progress-card"]', { state: 'visible', timeout: 5000 })
+
+      // Verify /ws db://task-progress linkage with #btn-jobs & #pop-jobs
+      if (mode === 'server' && wsSockets.length > 0) {
+        const trJobPayload = {
+          operationId: 'op_ws_transfer_verify_01',
+          kind: 'transfer',
+          status: 'running',
+          title: 'Transfer public → reporting (3 objects)',
+          phase: 'transferring:orders',
+          processedRows: 64200,
+          totalRows: 152600,
+          startedAt: Date.now() - 800,
+          updatedAt: Date.now(),
+        }
+        for (const ws of wsSockets) {
+          ws.send(JSON.stringify({ type: 'event', topic: 'db://task-progress', payload: trJobPayload }))
+        }
+        await page.waitForSelector('#btn-jobs', { state: 'visible', timeout: 5000 })
+        await page.waitForSelector('#jobs-dot', { state: 'visible', timeout: 5000 })
+        for (const ws of wsSockets) {
+          ws.send(JSON.stringify({ type: 'event', topic: 'db://task-progress', payload: { ...trJobPayload, status: 'done', processedRows: 152600, updatedAt: Date.now() + 200 } }))
+        }
+        await page.waitForSelector('#jobs-dot', { state: 'hidden', timeout: 5000 })
+        await page.locator('#btn-jobs').click()
+        await page.waitForSelector('#pop-jobs', { state: 'visible', timeout: 5000 })
+        await page.locator('[data-testid="jobs-clear-recent"]').click()
+        await page.waitForSelector('#btn-jobs', { state: 'hidden', timeout: 5000 })
+      }
+
+      // ④ SqlConsole output toolbar「传至目标表」-> QueryResultTransferModal
+      await page.locator('[data-testid="wbtab-sql:1"]').click()
+      await page.waitForSelector('.db-sql-console .cm-content', { state: 'visible', timeout: 5000 })
+      const cmContent = page.locator('.db-sql-console .cm-content').first()
+      await cmContent.click()
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A')
+      await page.keyboard.insertText('SELECT id, customer_id, status, amount FROM public.orders LIMIT 10;')
+      await page.locator('[data-testid="sql-run"]').click()
+      await page.waitForSelector('[data-testid="sql-transfer-result-btn"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="sql-transfer-result-btn"]').click()
+      await page.waitForSelector('[data-testid="query-result-transfer-modal"]', { state: 'visible', timeout: 5000 })
+      const qrColsCount = await page.locator('[data-testid="qr-columns-table"] tbody tr').count()
+      if (qrColsCount < 2) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:query-result] expected >= 2 prefilled result columns, got ${qrColsCount}`)
+      }
+      const qrModalInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...qrModalInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-transfer:query-result] ${f}`))
+      agg.selectArrowsMissing += qrModalInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += qrModalInv.metrics.fallbackIcons
+      agg.leftStripes += qrModalInv.metrics.leftStripes
+      agg.wcagFailures += qrModalInv.metrics.wcagFailures
+      if (screenshotsDir && viewport.width === 1440 && theme === 'dawn') {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu15-${mode}-${theme}-query-result-transfer.png`), animations: 'disabled' })
+      }
+      await page.locator('[data-testid="query-result-transfer-modal"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="query-result-transfer-modal"]', { state: 'hidden', timeout: 5000 })
     }
 
     // Assertion #9 base hook: TitleBar never contains a search input

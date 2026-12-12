@@ -15,12 +15,12 @@ import { useWriteGuard } from '../dbviews/WriteUnlockModal'
 import { DatabaseExportDialog, type DatabaseExportRequest, type DatabaseExportOutcome } from '../dbviews/DatabaseExportDialog'
 import { executeStreamingExport } from '../dbviews/streamingExportRunner'
 import { isServer } from '../../services/transport'
-import { DataTransferDialog, type TransferConnectionOption } from '../dbviews/DataTransferDialog'
 import { buildCreateTableDDL, dialectFor, qualifiedTable, supportsDdlExport } from '../dbviews/structureDdl'
 import { SchemaBrowser } from './SchemaBrowser'
 import { useMetadataTree } from './useMetadataTree'
 import { ComparePane } from './ComparePane'
 import { SchemaDiffPane } from './SchemaDiffPane'
+import { TransferPane } from './TransferPane'
 import { TablePane } from './TablePane'
 import { ObjectPane } from './ObjectPane'
 import './databaseWorkspace.css'
@@ -35,7 +35,7 @@ import {
   popClosedWorkbenchTab,
   type PersistedWorkbenchTab,
 } from '../../state/dbWorkspacePersistence'
-import { listActiveDbConnections, useActiveDbConnections } from '../../state/dbConnections'
+import { listActiveDbConnections } from '../../state/dbConnections'
 import {
   runQuery,
   dropObject,
@@ -118,7 +118,8 @@ export type WorkbenchTab = (
   | { id: string; kind: 'sql'; qid: number; defaultSchema?: string; title?: string; filePath?: string }
   | { id: string; kind: 'er'; schema: string }
   | { id: string; kind: 'compare' }
-  | { id: string; kind: 'schema_diff'; schema?: string }) & { preview?:boolean }
+  | { id: string; kind: 'schema_diff'; schema?: string }
+  | { id: string; kind: 'transfer'; initialSourceSchema?: string; initialSourceTable?: string; seedSeq?: number }) & { preview?:boolean }
 
 const identityPart=(name:string)=>encodeURIComponent(name).replace(/\./g, '%2E')
 export const tabIdOf = {
@@ -128,6 +129,7 @@ export const tabIdOf = {
   er: (schema: string) => `er:${identityPart(schema)}`,
   compare: () => 'compare',
   schemaDiff: () => 'schema_diff',
+  transfer: () => 'transfer',
 }
 
 export function DbWorkbench({ conn, density, active: shown = true, workspaceTabId, onEditConnection, onNewConnection }: DbWorkbenchProps) {
@@ -167,16 +169,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`
   }, [prodWatermarkLabel])
 
-  // 跨库迁移的连接候选(源+目标都从这里选):全部当前活动连接,以 connId 为标识。
-  // engine=dbType 用于判定目标是否支持原生 upsert(DataTransferDialog 内部用)。
-  // 用响应式 useActiveDbConnections 订阅活动连接store:用户在本 workbench 挂载之后
-  // 才连上目标库时,候选列表会随之刷新(否则目标会从迁移对话框的连接选择器里消失,
-  // 让跨库迁移这个核心场景静默失效)。
-  const activeConns = useActiveDbConnections()
-  const transferConnections: TransferConnectionOption[] = useMemo(
-    () => activeConns.map(c => ({ id: c.connId, name: c.name, engine: c.dbType })),
-    [activeConns],
-  )
+  const transferSeedSeq = useRef(0)
 
   // ---- Unified tab state + per-connection workspace restore (WU-08) ----
   const initialWorkspace = useMemo(() => {
@@ -290,8 +283,6 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
   const [adminMsg, setAdminMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
   // 整库导出对话框的目标 schema(null → 关闭)。
   const [exportSchema, setExportSchema] = useState<string | null>(null)
-  // D3 跨库迁移对话框的迁移源(schema.table;null → 关闭)。源连接固定为当前 live connId。
-  const [transferSource, setTransferSource] = useState<{ schema: string; table: string } | null>(null)
   // Error surfaced when a CREATE statement fails to run.
   const [createErr, setCreateErr] = useState<string | null>(null)
   // 标签右键菜单(需求1):{tabId,x,y} 定位;全局 click / Escape 关闭。
@@ -392,6 +383,24 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
   function openSchemaDiff(schema?: string) {
     openTab({ id: tabIdOf.schemaDiff(), kind: 'schema_diff', schema: schema ?? namespace?.name })
   }
+  /** WU-15: Open the unified Cross-DB Transfer workbench tab (multi-object or single-table preselected). */
+  function openTransfer(schema?: string, table?: string) {
+    const seq = ++transferSeedSeq.current
+    const id = tabIdOf.transfer()
+    const nextTab: WorkbenchTab = {
+      id,
+      kind: 'transfer',
+      initialSourceSchema: schema ?? namespace?.name,
+      ...(table ? { initialSourceTable: table } : {}),
+      seedSeq: seq,
+      preview: false,
+    }
+    setTabs(prev => {
+      const exists = prev.some(x => x.id === id)
+      return exists ? prev.map(x => (x.id === id ? nextTab : x)) : [...prev, nextTab]
+    })
+    setActiveId(id)
+  }
   /** Open the CREATE TABLE/VIEW form modal for `schema`. No-op without a live connection. */
   function onNewObjectTemplate(schema: string, kind: 'table' | 'view') {
     if (!connId) return
@@ -487,6 +496,15 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     openTab({ id: tabIdOf.er(s), kind: 'er', schema: s })
   }
   function serializeTabForPersist(tb: WorkbenchTab): PersistedWorkbenchTab {
+    if (tb.kind === 'transfer') {
+      return {
+        id: tb.id,
+        kind: 'transfer',
+        ...(tb.initialSourceSchema ? { initialSourceSchema: tb.initialSourceSchema } : {}),
+        ...(tb.initialSourceTable ? { initialSourceTable: tb.initialSourceTable } : {}),
+        ...(tb.preview ? { preview: true } : {}),
+      }
+    }
     if (tb.kind !== 'sql') return { ...tb }
     return {
       id: tb.id,
@@ -698,6 +716,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
 
   const canDataCompare = caps.dataCompare ?? caps.sqlConsole
   const canSchemaDiff = caps.schemaDiff ?? caps.sqlConsole
+  const canStructureTransfer = caps.structureTransfer ?? caps.sqlConsole
   const canExportDatabase = caps.streamingExport ?? caps.nativeDdl ?? supportsDdlExport(conn.engine)
   const hasRelationalDdl = caps.nativeDdl ?? !['mongodb', 'redis', 'elasticsearch'].includes((conn.engine ?? '').toLowerCase())
 
@@ -728,6 +747,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     ...(caps.er?[{id:'er',category:catTools,label:t('workbench.erDiagram'),icon:'network',run:()=>openER()}]:[]),
     ...(connId&&canSchemaDiff?[{id:'schema-diff',category:catTools,label:t('schemaDiff.title'),detail:namespace?.name,icon:'git-compare',run:()=>openSchemaDiff(namespace?.name)}]:[]),
     ...(connId&&canDataCompare?[{id:'compare',category:catTools,label:t('compare.title'),icon:'git-compare',run:openCompare}]:[]),
+    ...(connId&&canStructureTransfer?[{id:'transfer',category:catTools,label:t('transferPane.title'),detail:namespace?.name,icon:'arrow-right',run:()=>openTransfer(namespace?.name)}]:[]),
     {id:'restore-tab',category:catTools,label:t('cmdk.restoreClosedTab'),detail:'⌘⇧T',icon:'rotate-ccw',run:restoreClosedTab},
     {id:'refresh',category:catTools,label:t('workbench.refresh'),icon:'refresh-cw',run:refreshSchema},
     ...sqlLibraryFiles.map(file => ({
@@ -748,7 +768,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     <DatabaseWorkProvider owner={{ownerId:workbenchId+':tasks',workbenchId,profileId:conn.id}}><div className="db-workbench" onKeyDown={event=>{if(shown&&!event.defaultPrevented&&!event.nativeEvent.isComposing&&event.nativeEvent.keyCode!==229&&(event.ctrlKey||event.metaKey)){const key=event.key.toLowerCase();if((!event.shiftKey&&key==='k')||(event.shiftKey&&key==='p')){event.preventDefault();event.stopPropagation();setCommandsOpen(true)}else if(event.shiftKey&&key==='t'){event.preventDefault();event.stopPropagation();restoreClosedTab()}}}} style={{ display: 'flex', alignItems: 'stretch', height: '100%', width: '100%', flex: 1, minHeight: 0, minWidth: 0, overflow: 'hidden' }}>
       <SchemaBrowser width={sidebarWidth} visible={shown} onPick={pickTable} onPickObject={pickObject} onPin={(schema,name)=>pickTable(schema,name,true)} onPinObject={(schema,name,kind)=>pickObject(schema,name,kind,true)}
         active={activeTab?.kind === 'table' ? { schema: activeTab.schema, table: activeTab.table } : null}
-        onNewQuery={(schema) => newQuery(undefined, schema ?? namespace?.name)} onOpenER={openER} onOpenCompare={connId && canDataCompare ? openCompare : undefined} onOpenSchemaDiff={connId && canSchemaDiff ? openSchemaDiff : undefined} onOpenCommands={()=>setCommandsOpen(true)} onNewObjectTemplate={onNewObjectTemplate} onRefresh={refreshSchema}
+        onNewQuery={(schema) => newQuery(undefined, schema ?? namespace?.name)} onOpenER={openER} onOpenCompare={connId && canDataCompare ? openCompare : undefined} onOpenSchemaDiff={connId && canSchemaDiff ? openSchemaDiff : undefined} onOpenTransfer={connId && canStructureTransfer ? (schema) => openTransfer(schema) : undefined} onOpenCommands={()=>setCommandsOpen(true)} onNewObjectTemplate={onNewObjectTemplate} onRefresh={refreshSchema}
         onObjectAdmin={connId ? (op, objectType, schema, name) => setAdminObj({ op, objectType, schema, name }) : undefined}
         onSchemaAdmin={connId ? (op, schema) => setAdminObj({ op, objectType: 'TABLE', schema, name: schema }) : undefined}
         onRefreshMaterializedView={connId ? async (schema, name) => {
@@ -773,7 +793,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
         } : undefined}
         onInspectObject={connId ? (schema, name, objectType, initialTab = 'deps') => setInspectObj({ schema, name, objectType, initialTab }) : undefined}
         onExecuteProcedure={connId ? (schema, name, kind) => setExecProc({ schema, name, kind }) : undefined}
-        onTransferData={connId ? (schema, table) => setTransferSource({ schema, table }) : undefined}
+        onTransferData={connId && canStructureTransfer ? (schema, table) => openTransfer(schema, table) : undefined}
         onExportDatabase={connId && canExportDatabase ? (schema) => setExportSchema(schema) : undefined}
         onOpenDbSearch={connId ? (schema) => setSearchModalSchema(schema) : undefined}
         explorerMode={explorerMode}
@@ -784,7 +804,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
         erActive={activeTab?.kind === 'er'} sqlActive={activeTab?.kind === 'sql'}
         disabledSql={!caps.sqlConsole} disabledEr={!caps.er}
         canSqlConsole={caps.sqlConsole} canEr={caps.er} canStructureEdit={caps.structureEdit}
-        canViews={caps.views} canFunctions={caps.functions} canDataCompare={canDataCompare} canSchemaDiff={canSchemaDiff}
+        canViews={caps.views} canFunctions={caps.functions} canDataCompare={canDataCompare} canSchemaDiff={canSchemaDiff} canStructureTransfer={canStructureTransfer}
         canSchemas={caps.schemas} canMaterializedViews={!!caps.materializedViews} canSequences={!!caps.sequences}
         isFileDb={['sqlite', 'duckdb'].includes((conn.engine ?? '').toLowerCase())}
         collapsed={effectiveCollapsed}
@@ -828,12 +848,14 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
                   : tb.kind === 'sql' ? 'file-code'
                   : tb.kind === 'er' ? 'network'
                   : tb.kind === 'compare' || tb.kind === 'schema_diff' ? 'git-compare'
+                  : tb.kind === 'transfer' ? 'arrow-right'
                   : tb.objKind === 'view' ? 'eye' : 'function-square'
                 const label = tb.kind === 'table' ? tb.table
                   : tb.kind === 'sql' ? (tb.title ?? `query-${tb.qid}.sql`)
                   : tb.kind === 'er' ? `ER · ${tb.schema}`
                   : tb.kind === 'compare' ? t('compare.title')
                   : tb.kind === 'schema_diff' ? t('schemaDiff.title')
+                  : tb.kind === 'transfer' ? t('transferPane.title')
                   : tb.name
                 return (
                   <div key={tb.id} role="tab" aria-selected={isActive} tabIndex={isActive?0:-1} data-active={isActive} data-testid={`wbtab-${tb.id}`} onClick={() => setActiveId(tb.id)}
@@ -924,6 +946,20 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
                   schemas={namespaces}
                   initialSchema={tb.schema}
                   onDeployed={refreshSchema}
+                />
+              )}
+              {tb.kind === 'transfer' && (
+                <TransferPane
+                  connId={connId ?? ''}
+                  conn={conn}
+                  schemas={namespaces}
+                  initialSourceSchema={tb.initialSourceSchema}
+                  initialSourceTable={tb.initialSourceTable}
+                  seedSeq={tb.seedSeq}
+                  onTransferred={count => {
+                    setAdminMsg({ kind: 'ok', text: t('dbviews.transferDone', { count }) })
+                    refreshSchema()
+                  }}
                 />
               )}
               </DatabaseWorkProvider>
@@ -1089,17 +1125,6 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
             onReloadTables={()=>void metadata.loadNamespace(exportSchema,true)}
             onClose={() => setExportSchema(null)}
             onExport={req => runDatabaseExport(exportSchema, req)}
-          />
-        )}
-        {/* D3 跨库/跨表数据迁移对话框 — 仅 live 连接;源固定为当前连接的被选表。 */}
-        {transferSource && connId && (
-          <DataTransferDialog
-            connections={transferConnections}
-            initialSourceConnId={connId}
-            initialSourceSchema={transferSource.schema || undefined}
-            initialSourceTable={transferSource.table}
-            onClose={() => setTransferSource(null)}
-            onTransferred={count => setAdminMsg({ kind: 'ok', text: t('dbviews.transferDone', { count }) })}
           />
         )}
         {guard.notice && (
