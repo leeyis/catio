@@ -67,9 +67,14 @@ pub struct ConnectionTestInfo {
     pub server_info: Vec<ConnectionTestInfoEntry>,
 }
 
-/// Execute optional user-configured `init_script` right after connecting, BEFORE wrapping
-/// in `GuardedDriver` (so session settings like `SET statement_timeout` work even when `read_only=true`).
-pub(crate) async fn run_init_script(drv: &dyn Driver, args: &ConnectArgs) -> Result<(), DbError> {
+/// Execute optional user-configured `init_script` right after connecting.
+/// When the connection is read-only protected (`read_only` or matching `production_databases`),
+/// every statement/command is strictly validated BEFORE executing ANY statement:
+/// - Non-SQL engines (Redis/MongoDB/Elasticsearch): strictly read-only commands only.
+/// - SQL engines: only safe session-configuration statements (`SET`, `USE`, read-only `PRAGMA`,
+///   pure `SELECT`). Any DML/DDL/mutating PRAGMA immediately fails with `DbError::ReadOnlyBlocked`
+///   and executes nothing.
+pub async fn run_init_script(drv: &dyn Driver, args: &ConnectArgs) -> Result<(), DbError> {
     let Some(script) = args
         .init_script
         .as_deref()
@@ -78,16 +83,72 @@ pub(crate) async fn run_init_script(drv: &dyn Driver, args: &ConnectArgs) -> Res
     else {
         return Ok(());
     };
+    let safety_cfg = crate::db::safety::ConnectionSafetyConfig::from_connect_args(args);
+    let safety = crate::db::safety::ConnectionSafetyState::new("init_script".into(), safety_cfg);
+    let is_protected = safety.is_read_only_effective(None);
+
     if matches!(
         drv.db_type(),
         crate::db::DatabaseType::Redis
             | crate::db::DatabaseType::Mongodb
             | crate::db::DatabaseType::Elasticsearch
     ) {
+        if is_protected {
+            if drv.db_type() == crate::db::DatabaseType::Redis {
+                for line in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    safety.assert_operation_allowed(drv.db_type(), line, None)?;
+                }
+            } else {
+                safety.assert_operation_allowed(drv.db_type(), script, None)?;
+            }
+        }
         drv.query(script, 0).await?;
         return Ok(());
     }
-    let stmts = crate::db::sql_file::split_sql_statements_for_database(script, drv.db_type());
+
+    let dialect = crate::db::sql::types::SqlDialect::from_database_type(
+        drv.db_type(),
+        args.driver_profile.as_deref(),
+    );
+    let options = crate::db::sql::types::SqlParsingOptions::for_dialect(dialect);
+    let mut splitter = crate::db::sql::splitter::SqlStatementSplitter::with_options(options);
+    let mut stmts = splitter.push_chunk(script);
+    let (tail, unclosed) = splitter.finish_with_status();
+    stmts.extend(tail);
+
+    if is_protected {
+        if unclosed {
+            return Err(DbError::ReadOnlyBlocked {
+                conn_id: "init_script".into(),
+                reason: "unclosed SQL literal or comment in init_script".into(),
+            });
+        }
+        if stmts.is_empty() {
+            let check = crate::db::sql::risk::classify_sql_risk_for_dialect(dialect, script);
+            if !check.is_read_only {
+                return Err(DbError::ReadOnlyBlocked {
+                    conn_id: "init_script".into(),
+                    reason: check.reason,
+                });
+            }
+        }
+        // Validate EVERY statement upfront before executing ANY statement.
+        for stmt in &stmts {
+            let trimmed = stmt.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Err(reason) =
+                crate::db::sql::risk::validate_read_only_init_statement(dialect, trimmed)
+            {
+                return Err(DbError::ReadOnlyBlocked {
+                    conn_id: "init_script".into(),
+                    reason,
+                });
+            }
+        }
+    }
+
     for stmt in stmts {
         if !stmt.trim().is_empty() {
             drv.query(&stmt, 0).await?;
@@ -106,7 +167,11 @@ pub async fn db_connect(
     let drv: std::sync::Arc<dyn driver::Driver> =
         std::sync::Arc::new(driver::connect_managed(&args, Some(kh_dir.as_path())).await?);
     let version = drv.test().await?;
-    run_init_script(drv.as_ref(), &args).await?;
+    if let Err(err) = run_init_script(drv.as_ref(), &args).await {
+        drv.close();
+        drop(drv);
+        return Err(err);
+    }
     let caps = drv.capabilities();
     let id = CONN_IDS.next();
     let sink: std::sync::Arc<dyn crate::events::EventSink> =
@@ -217,9 +282,11 @@ pub async fn db_unlock_writes(
     conn_id: String,
     duration_secs: u64,
     reason: Option<String>,
+    password: Option<String>,
     mgr: tauri::State<'_, ConnManager>,
 ) -> Result<crate::db::safety::WriteUnlockState, DbError> {
-    mgr.unlock_writes(&conn_id, duration_secs, reason).await
+    mgr.unlock_writes_with_password(&conn_id, duration_secs, reason, password)
+        .await
 }
 
 #[tauri::command]
@@ -673,11 +740,44 @@ pub async fn db_preview_dml(conn_id: String, req: EditRequest,
     build_sql(drv.db_type(), &req)
 }
 
+/// Verify write permission across EVERY deduplicated target schema in `reqs` (including `None`),
+/// so multi-schema edit batches cannot bypass `production_databases` by putting a non-prod schema first.
+pub(crate) async fn assert_edits_write_allowed(
+    mgr: &ConnManager,
+    conn_id: &str,
+    reqs: &[EditRequest],
+) -> Result<(), DbError> {
+    if reqs.is_empty() {
+        return mgr
+            .assert_write_allowed(conn_id, "apply grid edits", None)
+            .await;
+    }
+    let mut seen_none = false;
+    let mut seen_schemas = std::collections::HashSet::new();
+    for req in reqs {
+        match req.schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                if !seen_none {
+                    seen_none = true;
+                    mgr.assert_write_allowed(conn_id, "apply grid edits", None)
+                        .await?;
+                }
+            }
+            Some(schema) => {
+                if seen_schemas.insert(schema.to_ascii_lowercase()) {
+                    mgr.assert_write_allowed(conn_id, "apply grid edits", Some(schema))
+                        .await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn db_apply_edits(conn_id: String, reqs: Vec<EditRequest>,
     mgr: tauri::State<'_, ConnManager>, app: tauri::AppHandle) -> Result<u64, DbError> {
-    let target_schema = reqs.first().and_then(|r| r.schema.as_deref());
-    mgr.assert_write_allowed(&conn_id, "apply grid edits", target_schema).await?;
+    assert_edits_write_allowed(&mgr, &conn_id, &reqs).await?;
     let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id.clone()))?;
     let started = Instant::now();
     let affected = crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await?;

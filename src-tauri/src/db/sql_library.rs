@@ -225,10 +225,9 @@ fn open_sandbox_root(root: &Path, create_if_missing: bool) -> Result<Dir, DbErro
     } else if create_if_missing {
         std::fs::create_dir_all(root).map_err(|e| DbError::Io(e.to_string()))?;
     } else {
-        return Err(DbError::NotFound(format!(
-            "SQL library directory does not exist: {}",
-            root.display()
-        )));
+        return Err(DbError::NotFound(
+            "SQL library directory does not exist".into(),
+        ));
     }
     Dir::open_ambient_dir(root, cap_std::ambient_authority())
         .map_err(|e| DbError::Io(format!("failed to open SQL library sandbox: {e}")))
@@ -355,6 +354,15 @@ fn walk_sql_entries(
 
 /// List all sandboxed `.sql` files and folders inside `root`.
 pub fn list_library(root: &Path) -> Result<SqlLibraryListing, DbError> {
+    list_library_with_label(root, None)
+}
+
+/// List all sandboxed `.sql` files and folders inside `root`, replacing the returned `root`
+/// display string with `display_root` when provided (used in Web mode to hide host paths).
+pub fn list_library_with_label(
+    root: &Path,
+    display_root: Option<&str>,
+) -> Result<SqlLibraryListing, DbError> {
     let dir = open_sandbox_root(root, true)?;
     let meta_index = load_meta_index(&dir);
 
@@ -408,7 +416,9 @@ pub fn list_library(root: &Path) -> Result<SqlLibraryListing, DbError> {
         .collect();
 
     Ok(SqlLibraryListing {
-        root: root.to_string_lossy().into_owned(),
+        root: display_root
+            .map(str::to_string)
+            .unwrap_or_else(|| root.to_string_lossy().into_owned()),
         files,
         folders,
     })
@@ -661,11 +671,22 @@ impl SqlLibraryWatcherRegistry {
         sink: Arc<dyn EventSink>,
         interval: Duration,
     ) -> Result<SqlLibraryWatchStatus, DbError> {
+        self.watch_with_label(scope_key, root, None, sink, interval)
+    }
+
+    pub fn watch_with_label(
+        &self,
+        scope_key: String,
+        root: PathBuf,
+        display_label: Option<String>,
+        sink: Arc<dyn EventSink>,
+        interval: Duration,
+    ) -> Result<SqlLibraryWatchStatus, DbError> {
         // Validate root immediately via cap-std sandbox.
         let _dir = open_sandbox_root(&root, true)?;
         let initial = snapshot_sql_files(&root).unwrap_or_default();
         let snapshot = Arc::new(parking_lot::Mutex::new(initial));
-        let root_label = root.to_string_lossy().into_owned();
+        let root_label = display_label.unwrap_or_else(|| root.to_string_lossy().into_owned());
 
         let poll_root = root.clone();
         let poll_sink = sink.clone();

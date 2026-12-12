@@ -1292,6 +1292,19 @@ pub fn build_transfer_plan(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                if ov.contains(';')
+                    || ov.contains("--")
+                    || ov.contains("/*")
+                    || ov.contains("*/")
+                    || ov.contains('\0')
+                    || ov.contains('\r')
+                    || ov.contains('\n')
+                {
+                    return Err(DbError::QueryFailed(format!(
+                        "Invalid SQL column type override for '{tbl}.{}'",
+                        col.name
+                    )));
+                }
                 MappedType {
                     target_type: ov.to_string(),
                     lossy: false,
@@ -1851,5 +1864,58 @@ mod tests {
         )
         .expect_err("mutual FK cycle A <-> B must return an explicit error");
         assert!(cyc_err.to_string().to_lowercase().contains("cycl"), "{cyc_err}");
+    }
+
+    #[test]
+    fn type_overrides_reject_sql_injection_delimiters() {
+        let mut snaps = BTreeMap::new();
+        snaps.insert(
+            "users".into(),
+            table_snap(
+                "users",
+                vec![col("id", "integer", true), col("name", "varchar(64)", false)],
+                vec![],
+                vec![],
+            ),
+        );
+        for bad_type in [
+            "TEXT; DROP TABLE users",
+            "TEXT -- comment",
+            "TEXT /* comment",
+            "TEXT */",
+        ] {
+            let mut overrides = BTreeMap::new();
+            overrides.insert("users.name".into(), bad_type.into());
+            let req = MultiObjectTransferPlanRequest {
+                source_conn_id: "src".into(),
+                target_conn_id: "dst".into(),
+                objects: vec![TransferObjectSelection {
+                    name: "users".into(),
+                    kind: TransferObjectKind::Table,
+                    target_name: None,
+                    strategy: TransferObjectStrategy::StructureOnly,
+                    where_clause: None,
+                    column_mappings: None,
+                }],
+                type_overrides: overrides,
+                ..Default::default()
+            };
+            let err = build_transfer_plan(
+                "tplan_bad_type".into(),
+                &req,
+                DatabaseType::Postgres,
+                "public",
+                DatabaseType::Postgres,
+                "public",
+                &snaps,
+                &HashSet::new(),
+                "fp".into(),
+            )
+            .expect_err(&format!("type override `{bad_type}` must be rejected"));
+            assert!(
+                err.to_string().to_lowercase().contains("type"),
+                "expected invalid type error for `{bad_type}`, got {err}"
+            );
+        }
     }
 }

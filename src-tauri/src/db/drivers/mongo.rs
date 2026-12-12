@@ -55,6 +55,9 @@ fn mongo_tls_enabled(args: &ConnectArgs) -> bool {
 
 impl MongoDriver {
     pub async fn connect(args: &ConnectArgs) -> Result<Self, DbError> {
+        if args.web_sandbox {
+            crate::db::driver::validate_web_sandbox_options(args.options.as_deref())?;
+        }
         // Build the URI: mongodb://[user:pw@]host:port
         let uri = build_uri(args);
 

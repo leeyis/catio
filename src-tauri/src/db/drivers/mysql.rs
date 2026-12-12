@@ -113,6 +113,9 @@ fn build_mysql_query(options: Option<&str>, ssl: bool, insecure: bool) -> String
 /// 该根证书(URL 查询串无法表达自定义 CA,只能经 `SslOpts::with_root_certs`)。
 /// 对齐 dbx 的 ssl + ca_cert_path 能力;无 CA / 无 TLS 时行为与原 URL 路径一致。
 fn build_mysql_opts(args: &ConnectArgs) -> Result<Opts, DbError> {
+    if args.web_sandbox {
+        crate::db::driver::validate_web_sandbox_options(args.options.as_deref())?;
+    }
     let ssl_enabled = match args.ssl_mode.as_deref().map(|m| m.trim().to_ascii_lowercase()) {
         Some(ref m) if m == "disable" || m == "disabled" => false,
         Some(ref m) if !m.is_empty() => true,

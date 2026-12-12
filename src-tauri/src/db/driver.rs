@@ -172,6 +172,235 @@ impl ConnectArgs {
     }
 }
 
+fn percent_decode_option(raw: &str) -> Result<String, DbError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(DbError::Unsupported(
+                    "Malformed percent-encoding in connection options".into(),
+                ));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    let decoded = ((h << 4) | l) as u8;
+                    if decoded == 0 || decoded == b'\r' || decoded == b'\n' {
+                        return Err(DbError::Unsupported(
+                            "Control characters are not allowed in connection options".into(),
+                        ));
+                    }
+                    out.push(decoded);
+                    i += 3;
+                }
+                _ => {
+                    return Err(DbError::Unsupported(
+                        "Malformed percent-encoding in connection options".into(),
+                    ));
+                }
+            }
+        } else {
+            if b == 0 || b == b'\r' || b == b'\n' {
+                return Err(DbError::Unsupported(
+                    "Control characters are not allowed in connection options".into(),
+                ));
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| DbError::Unsupported("Invalid UTF-8 in connection options".into()))
+}
+
+/// Web sandbox guard for `ConnectArgs.options`: rejects host filesystem paths, TLS file keys,
+/// local sockets, local_infile, init commands, and dangerous driver/JDBC parameters.
+pub fn validate_web_sandbox_options(options: Option<&str>) -> Result<(), DbError> {
+    let Some(raw) = options.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(DbError::Unsupported(
+            "Control characters are not allowed in connection options".into(),
+        ));
+    }
+    const FORBIDDEN_NORMALIZED_KEYS: &[&str] = &[
+        "tlscafile",
+        "tlscertificatekeyfile",
+        "tlscertificatefile",
+        "tlscrlfile",
+        "tlscapem",
+        "tlscertificatekeyfilepassword",
+        "sslca",
+        "sslcert",
+        "sslkey",
+        "sslrootcert",
+        "sslcrl",
+        "sslcrldir",
+        "sslcapath",
+        "sslcafile",
+        "sslcertfile",
+        "sslkeyfile",
+        "sslfactory",
+        "sslfactoryarg",
+        "sslpasswordcallback",
+        "socket",
+        "unixsocket",
+        "localinfile",
+        "allowloadlocalinfile",
+        "allowurlinlocalinfile",
+        "initcommand",
+        "init",
+        "runscript",
+        "script",
+        "socketfactory",
+        "autodeserialize",
+        "queryinterceptors",
+        "statementinterceptors",
+        "clientcertificatekeystoreurl",
+        "trustcertificatekeystoreurl",
+        "keystore",
+        "truststore",
+        "servicefile",
+        "passfile",
+        "pgpassfile",
+        "loggerfile",
+        "tracefile",
+        "logfile",
+        "loadextension",
+        "allowunsignedextensions",
+        "externalaccess",
+    ];
+    let body = raw.trim_start_matches(['?', '&', ';']);
+    for part in body.split(['&', ';']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = trimmed.split_once('=').unwrap_or((trimmed, ""));
+        let decoded_k = percent_decode_option(raw_k)?;
+        let decoded_v = percent_decode_option(raw_v)?;
+        let lower_k = decoded_k.trim().to_ascii_lowercase();
+        let norm_k: String = lower_k
+            .chars()
+            .filter(|c| *c != '_' && *c != '-' && !c.is_whitespace())
+            .collect();
+        if FORBIDDEN_NORMALIZED_KEYS.contains(&norm_k.as_str()) {
+            return Err(DbError::Unsupported(format!(
+                "Connection option '{}' is disabled in web server mode",
+                decoded_k.trim()
+            )));
+        }
+        if norm_k == "authmechanismproperties" {
+            let lv = decoded_v.to_ascii_lowercase();
+            let has_drive = decoded_v.as_bytes().windows(2).any(|w| {
+                w[0].is_ascii_alphabetic() && w[1] == b':'
+            });
+            if decoded_v.contains('/')
+                || decoded_v.contains('\\')
+                || decoded_v.contains("..")
+                || lv.contains("file:")
+                || lv.contains("keytab")
+                || lv.contains("path")
+                || has_drive
+            {
+                return Err(DbError::Unsupported(
+                    "Host filesystem paths in authMechanismProperties are disabled in web server mode"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Web sandbox guard for JDBC connections: blocks custom JDBC URLs/JARs, blocks embedded/local
+/// profiles (`h2`, `access`, `ucanaccess`, `sqlite`, `duckdb`, `derby`, `hsqldb`, etc.), and
+/// blocks URL parameter injection in `host` / `database` for allowed remote JDBC profiles.
+pub fn validate_web_sandbox_jdbc(args: &ConnectArgs) -> Result<(), DbError> {
+    if !args.custom_jdbc_jars.is_empty()
+        || args.custom_jdbc_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        || args.custom_jdbc_class.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        || args
+            .driver_profile
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("custom_jdbc"))
+    {
+        return Err(DbError::Unsupported(
+            "Custom JDBC URLs and server JAR paths are disabled in web server mode".into(),
+        ));
+    }
+    if args.db_type != DatabaseType::Jdbc {
+        return Ok(());
+    }
+    let profile = args
+        .driver_profile
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let lower_profile = profile.to_ascii_lowercase();
+    const FORBIDDEN_JDBC_PROFILES: &[&str] = &[
+        "",
+        "h2",
+        "access",
+        "ucanaccess",
+        "sqlite",
+        "duckdb",
+        "derby",
+        "hsqldb",
+        "hsql",
+        "custom_jdbc",
+    ];
+    if FORBIDDEN_JDBC_PROFILES.contains(&lower_profile.as_str())
+        || lower_profile.contains(':')
+        || lower_profile.contains('/')
+        || lower_profile.contains('\\')
+    {
+        return Err(DbError::Unsupported(format!(
+            "Embedded or local JDBC profile '{}' is disabled in web server mode",
+            if profile.is_empty() { "<empty>" } else { profile }
+        )));
+    }
+    let check_jdbc_field = |label: &str, val: &str, forbid_slash: bool| -> Result<(), DbError> {
+        let lower = val.to_ascii_lowercase();
+        let bad_char = val.contains(';')
+            || val.contains('?')
+            || val.contains('&')
+            || val.contains('\0')
+            || val.contains('\r')
+            || val.contains('\n')
+            || val.contains("..")
+            || val.contains("//")
+            || (forbid_slash && (val.contains('/') || val.contains('\\') || val.chars().any(char::is_whitespace)));
+        let bad_token = lower.contains("init=")
+            || lower.contains("runscript")
+            || lower.contains("file:")
+            || lower.contains("jndi:")
+            || lower.contains("ldap:")
+            || lower.contains("rmi:")
+            || lower.contains("socketfactory")
+            || lower.contains("allowloadlocalinfile")
+            || lower.contains("autodeserialize")
+            || lower.contains("queryinterceptors")
+            || lower.contains("statementinterceptors");
+        if bad_char || bad_token {
+            return Err(DbError::Unsupported(format!(
+                "Unsafe JDBC parameter injection in '{label}' is blocked in web server mode"
+            )));
+        }
+        Ok(())
+    };
+    check_jdbc_field("host", &args.host, true)?;
+    if let Some(db) = args.database.as_deref() {
+        check_jdbc_field("database", db, false)?;
+    }
+    Ok(())
+}
+
 // Hand-written Debug that redacts secrets (mirrors ssh/conn.rs ConnectArgs),
 // so a password or client key can never leak via {:?} / trace / panic payloads.
 impl std::fmt::Debug for ConnectArgs {

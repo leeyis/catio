@@ -147,6 +147,10 @@ fn enrich_connect_message(msg: &str) -> String {
 
 impl JdbcDriver {
     pub async fn connect(args: &ConnectArgs) -> Result<Self, DbError> {
+        if args.web_sandbox {
+            crate::db::driver::validate_web_sandbox_jdbc(args)?;
+            crate::db::driver::validate_web_sandbox_options(args.options.as_deref())?;
+        }
         let profile = args.driver_profile.as_deref().unwrap_or("");
         let database = args.database.clone().unwrap_or_default();
         let custom_url = args

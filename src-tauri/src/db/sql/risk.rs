@@ -148,11 +148,23 @@ pub fn is_read_only_single_statement(db: DatabaseType, sql: &str) -> bool {
     assessment.is_read_only && assessment.statement_count == 1
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    Word,
+    QuotedIdent,
+    LParen,
+    RParen,
+    Assign,
+    Dot,
+    Comma,
+    OtherPunct,
+}
+
 #[derive(Debug, Clone)]
 struct LexToken {
     upper: String,
     depth: usize,
-    is_assignment: bool,
+    kind: TokenKind,
 }
 
 fn contains_executable_comment(sql: &str, options: SqlParsingOptions) -> bool {
@@ -198,7 +210,8 @@ fn tokenize_sql_keywords(sql: &str, options: SqlParsingOptions) -> Result<Vec<Le
             continue;
         }
 
-        // Block comments (reject MySQL executable comments `/*!` and `/*M!` fail-closed)
+        // Block comments (reject MySQL executable comments `/*!` and `/*M!` fail-closed;
+        // nest only on dialects supporting nested block comments, i.e. PostgreSQL).
         if ch == '/' && next == Some('*') {
             let third = chars.get(i + 2).copied();
             let fourth = chars.get(i + 3).copied();
@@ -208,7 +221,10 @@ fn tokenize_sql_keywords(sql: &str, options: SqlParsingOptions) -> Result<Vec<Le
             i += 2;
             let mut nesting = 1usize;
             while i < chars.len() && nesting > 0 {
-                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                if options.supports_nested_block_comments
+                    && chars[i] == '/'
+                    && chars.get(i + 1) == Some(&'*')
+                {
                     nesting += 1;
                     i += 2;
                 } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
@@ -298,34 +314,60 @@ fn tokenize_sql_keywords(sql: &str, options: SqlParsingOptions) -> Result<Vec<Le
         if matches!(ch, '\'' | '"' | '`') || (options.supports_bracket_identifiers && ch == '[') {
             let quote = ch;
             let close = if quote == '[' { ']' } else { quote };
-            let escapes = options.supports_backslash_escapes
-                || (quote == '\'' && matches!(prev, Some('e' | 'E')));
+            let is_pg_escape_prefix = options.supports_pg_escape_strings
+                && quote == '\''
+                && i >= 1
+                && matches!(chars[i - 1], 'e' | 'E')
+                && (i < 2
+                    || !(chars[i - 2].is_ascii_alphanumeric()
+                        || chars[i - 2] == '_'
+                        || chars[i - 2] == '$'));
+            let escapes = (options.supports_backslash_escapes && matches!(quote, '\'' | '"'))
+                || is_pg_escape_prefix;
             i += 1;
+            let mut content = String::new();
             let mut closed = false;
             while i < chars.len() {
                 if escapes && chars[i] == '\\' {
+                    if let Some(&escaped) = chars.get(i + 1) {
+                        content.push(escaped);
+                    }
                     i = (i + 2).min(chars.len());
                     continue;
                 }
                 if chars[i] == close {
                     i += 1;
                     if i < chars.len() && chars[i] == close {
+                        content.push(close);
                         i += 1;
                         continue;
                     }
                     closed = true;
                     break;
                 }
+                content.push(chars[i]);
                 i += 1;
             }
             if !closed {
                 return Err("unclosed quoted literal or identifier (fail-closed)");
+            }
+            if quote != '\'' {
+                tokens.push(LexToken {
+                    upper: content.to_ascii_uppercase(),
+                    depth,
+                    kind: TokenKind::QuotedIdent,
+                });
             }
             prev = Some(close);
             continue;
         }
 
         if ch == '(' {
+            tokens.push(LexToken {
+                upper: "(".to_string(),
+                depth,
+                kind: TokenKind::LParen,
+            });
             depth += 1;
             prev = Some(ch);
             i += 1;
@@ -333,6 +375,11 @@ fn tokenize_sql_keywords(sql: &str, options: SqlParsingOptions) -> Result<Vec<Le
         }
         if ch == ')' {
             depth = depth.checked_sub(1).ok_or("unbalanced parentheses (fail-closed)")?;
+            tokens.push(LexToken {
+                upper: ")".to_string(),
+                depth,
+                kind: TokenKind::RParen,
+            });
             prev = Some(ch);
             i += 1;
             continue;
@@ -341,7 +388,27 @@ fn tokenize_sql_keywords(sql: &str, options: SqlParsingOptions) -> Result<Vec<Le
             tokens.push(LexToken {
                 upper: "=".to_string(),
                 depth,
-                is_assignment: true,
+                kind: TokenKind::Assign,
+            });
+            prev = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '.' {
+            tokens.push(LexToken {
+                upper: ".".to_string(),
+                depth,
+                kind: TokenKind::Dot,
+            });
+            prev = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            tokens.push(LexToken {
+                upper: ",".to_string(),
+                depth,
+                kind: TokenKind::Comma,
             });
             prev = Some(ch);
             i += 1;
@@ -360,11 +427,16 @@ fn tokenize_sql_keywords(sql: &str, options: SqlParsingOptions) -> Result<Vec<Le
             tokens.push(LexToken {
                 upper: word.to_ascii_uppercase(),
                 depth,
-                is_assignment: false,
+                kind: TokenKind::Word,
             });
             continue;
         }
 
+        tokens.push(LexToken {
+            upper: ch.to_string(),
+            depth,
+            kind: TokenKind::OtherPunct,
+        });
         prev = Some(ch);
         i += 1;
     }
@@ -410,12 +482,350 @@ const WRITE_KEYWORDS: &[&str] = &[
     "INTO",
 ];
 
+/// Pure scalar functions whose names collide with SQL write keywords when followed by `(`.
+/// Never includes `EXEC`/`EXECUTE`/`CALL`/`DO`/`LOAD`/`COPY`/`ATTACH`/`VACUUM`.
+const SAFE_SCALAR_FUNCTIONS: &[&str] = &["REPLACE", "TRUNCATE"];
+
+/// SQLite PRAGMAs that are strictly read-only even when invoked with arguments `PRAGMA x(arg)`.
+const SQLITE_READ_ONLY_ARG_PRAGMAS: &[&str] = &[
+    "TABLE_INFO",
+    "TABLE_XINFO",
+    "TABLE_LIST",
+    "INDEX_LIST",
+    "INDEX_INFO",
+    "INDEX_XINFO",
+    "FOREIGN_KEY_LIST",
+    "FOREIGN_KEY_CHECK",
+    "DATABASE_LIST",
+    "COMPILE_OPTIONS",
+    "COLLATION_LIST",
+    "FUNCTION_LIST",
+    "MODULE_LIST",
+    "PRAGMA_LIST",
+    "INTEGRITY_CHECK",
+    "QUICK_CHECK",
+    "SCHEMA_VERSION",
+    "DATA_VERSION",
+];
+
+/// SQLite PRAGMAs that are strictly read-only ONLY when invoked bare (no `=` and no `(...)`).
+const SQLITE_READ_ONLY_NOARG_PRAGMAS: &[&str] = &[
+    "FOREIGN_KEYS",
+    "JOURNAL_MODE",
+    "USER_VERSION",
+    "APPLICATION_ID",
+    "AUTO_VACUUM",
+    "AUTOMATIC_INDEX",
+    "BUSY_TIMEOUT",
+    "CACHE_SIZE",
+    "CACHE_SPILL",
+    "CELL_SIZE_CHECK",
+    "CHECKPOINT_FULLFSYNC",
+    "DEFER_FOREIGN_KEYS",
+    "ENCODING",
+    "FREELIST_COUNT",
+    "FULLFSYNC",
+    "HARD_HEAP_LIMIT",
+    "IGNORE_CHECK_CONSTRAINTS",
+    "JOURNAL_SIZE_LIMIT",
+    "LEGACY_ALTER_TABLE",
+    "LOCKING_MODE",
+    "MAX_PAGE_COUNT",
+    "MMAP_SIZE",
+    "PAGE_COUNT",
+    "PAGE_SIZE",
+    "QUERY_ONLY",
+    "READ_UNCOMMITTED",
+    "RECURSIVE_TRIGGERS",
+    "REVERSE_UNORDERED_SELECTS",
+    "SECURE_DELETE",
+    "SOFT_HEAP_LIMIT",
+    "SYNCHRONOUS",
+    "TEMP_STORE",
+    "THREADS",
+    "TRUSTED_SCHEMA",
+    "WAL_AUTOCHECKPOINT",
+    "ANALYSIS_LIMIT",
+];
+
+/// Context-aware scan for mutating clauses inside `SELECT`/`WITH`/`TABLE`/`VALUES`/`EXPLAIN`.
+/// Ignores scalar function calls (`REPLACE(...)`, `TRUNCATE(...)`), `CHARACTER SET` / `CHAR SET`
+/// clauses, and qualified/aliased column identifiers (`.col`, `AS alias`), while still catching
+/// `SELECT ... INTO`, writable CTEs `(DELETE/UPDATE/INSERT/MERGE ...)`, and locking reads
+/// (`FOR UPDATE` / `FOR SHARE` / `LOCK IN SHARE MODE`).
+fn find_mutating_assessment_in_query(
+    tokens: &[LexToken],
+    start: usize,
+) -> Option<SqlRiskAssessment> {
+    let slice = &tokens[start..];
+    let words: Vec<&LexToken> = slice.iter().filter(|t| t.kind == TokenKind::Word).collect();
+
+    for (idx, tok) in slice.iter().enumerate() {
+        if tok.kind != TokenKind::Word {
+            continue;
+        }
+        let m = tok.upper.as_str();
+        if !WRITE_KEYWORDS.contains(&m) {
+            continue;
+        }
+        let prev = idx.checked_sub(1).and_then(|p| slice.get(p));
+        let next = slice.get(idx + 1);
+
+        // 1. Qualified identifier (`t.update`, `t.replace`, `t.set`) or alias (`AS replace`).
+        if matches!(prev.map(|t| t.kind), Some(TokenKind::Dot)) {
+            continue;
+        }
+        if prev.is_some_and(|t| t.kind == TokenKind::Word && t.upper == "AS") {
+            continue;
+        }
+
+        // 2. Scalar function call (`SELECT REPLACE(name, 'a', 'b')`, `SELECT TRUNCATE(x, 2)`).
+        if SAFE_SCALAR_FUNCTIONS.contains(&m)
+            && matches!(next.map(|t| t.kind), Some(TokenKind::LParen))
+        {
+            continue;
+        }
+
+        // 3. `CHARACTER SET <charset>` / `CHAR SET <charset>` type/cast syntax.
+        if m == "SET"
+            && prev.is_some_and(|t| {
+                t.kind == TokenKind::Word && matches!(t.upper.as_str(), "CHARACTER" | "CHAR")
+            })
+        {
+            continue;
+        }
+
+        // 4. Locking read `FOR [NO KEY] UPDATE` / `LOCK IN SHARE MODE` (handled as SafeWrite below).
+        if m == "UPDATE"
+            && (prev.is_some_and(|t| t.kind == TokenKind::Word && t.upper == "FOR")
+                || (idx >= 3
+                    && slice[idx - 3].kind == TokenKind::Word
+                    && slice[idx - 3].upper == "FOR"
+                    && slice[idx - 2].kind == TokenKind::Word
+                    && slice[idx - 2].upper == "NO"
+                    && slice[idx - 1].kind == TokenKind::Word
+                    && slice[idx - 1].upper == "KEY"))
+        {
+            return Some(SqlRiskAssessment::safe_write(
+                1,
+                "locking SELECT ... FOR UPDATE/SHARE",
+            ));
+        }
+        if m == "LOCK"
+            && next.is_some_and(|t| t.kind == TokenKind::Word && t.upper == "IN")
+        {
+            return Some(SqlRiskAssessment::safe_write(
+                1,
+                "locking SELECT ... LOCK IN SHARE MODE",
+            ));
+        }
+
+        return Some(match m {
+            "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" => SqlRiskAssessment::high_risk(
+                1,
+                matches!(m, "DROP" | "TRUNCATE"),
+                format!("statement contains high-risk keyword {m}"),
+            ),
+            "CREATE" | "ALTER" | "RENAME" => {
+                SqlRiskAssessment::ddl(1, false, format!("statement contains DDL keyword {m}"))
+            }
+            "DELETE" | "UPDATE" => {
+                let has_where = words.iter().any(|t| t.upper == "WHERE");
+                if has_where {
+                    SqlRiskAssessment::safe_write(
+                        1,
+                        format!("writable CTE / statement with {m} ... WHERE"),
+                    )
+                } else {
+                    SqlRiskAssessment::high_risk(
+                        1,
+                        false,
+                        format!("writable CTE / statement with unguarded {m} (missing WHERE)"),
+                    )
+                }
+            }
+            "INSERT" | "MERGE" | "REPLACE" | "UPSERT" => SqlRiskAssessment::safe_write(
+                1,
+                format!("writable CTE / statement contains {m}"),
+            ),
+            _ => SqlRiskAssessment::high_risk(
+                1,
+                false,
+                format!("mutating or side-effect keyword {m} in query"),
+            ),
+        });
+    }
+
+    // Reject locking reads (`SELECT ... FOR UPDATE` / `FOR SHARE` / `FOR KEY SHARE` / `FOR NO KEY UPDATE`).
+    for pair in words.windows(2) {
+        if pair[0].upper == "FOR"
+            && matches!(pair[1].upper.as_str(), "UPDATE" | "SHARE" | "NO" | "KEY")
+        {
+            return Some(SqlRiskAssessment::safe_write(
+                1,
+                "locking SELECT ... FOR UPDATE/SHARE",
+            ));
+        }
+    }
+    None
+}
+
+fn classify_sqlite_pragma(tokens: &[LexToken]) -> SqlRiskAssessment {
+    if tokens.iter().any(|t| t.kind == TokenKind::Assign) {
+        return SqlRiskAssessment::safe_write(1, "PRAGMA assignment mutates database/session state");
+    }
+    // Expect `PRAGMA [schema.]name [(...)]`
+    let rest = &tokens[1..];
+    if rest.is_empty() {
+        return SqlRiskAssessment::safe_write(1, "incomplete PRAGMA statement (fail-closed)");
+    }
+    let (name_tok, tail) = if rest.len() >= 3
+        && matches!(rest[0].kind, TokenKind::Word | TokenKind::QuotedIdent)
+        && rest[1].kind == TokenKind::Dot
+        && matches!(rest[2].kind, TokenKind::Word | TokenKind::QuotedIdent)
+    {
+        (&rest[2], &rest[3..])
+    } else if matches!(rest[0].kind, TokenKind::Word | TokenKind::QuotedIdent) {
+        (&rest[0], &rest[1..])
+    } else {
+        return SqlRiskAssessment::safe_write(1, "unrecognized PRAGMA syntax (fail-closed)");
+    };
+
+    let name = name_tok.upper.as_str();
+    if tail.is_empty() {
+        if SQLITE_READ_ONLY_ARG_PRAGMAS.contains(&name)
+            || SQLITE_READ_ONLY_NOARG_PRAGMAS.contains(&name)
+        {
+            SqlRiskAssessment::read_only(1, format!("read-only PRAGMA {name}"))
+        } else {
+            SqlRiskAssessment::safe_write(1, format!("mutating or non-allowlisted PRAGMA {name}"))
+        }
+    } else if tail.first().is_some_and(|t| t.kind == TokenKind::LParen)
+        && tail.last().is_some_and(|t| t.kind == TokenKind::RParen)
+    {
+        if SQLITE_READ_ONLY_ARG_PRAGMAS.contains(&name) {
+            SqlRiskAssessment::read_only(1, format!("read-only PRAGMA {name}(...)"))
+        } else {
+            SqlRiskAssessment::safe_write(
+                1,
+                format!("parameterized PRAGMA {name}(...) mutates database/session state"),
+            )
+        }
+    } else {
+        SqlRiskAssessment::safe_write(1, format!("PRAGMA {name} with arguments mutates state"))
+    }
+}
+
+/// Validates a single SQL statement inside `ConnectArgs.init_script` on a read-only protected
+/// connection. Permits ONLY:
+/// - strictly read-only queries (`SELECT`, read-only `PRAGMA`, `SHOW`, `VALUES`),
+/// - session-scoped `USE <ident>`,
+/// - session-scoped `SET ...` (blocking `GLOBAL`/`PERSIST`/`SYSTEM`, write keywords, and
+///   disabling read-only mode via `READ WRITE` / `default_transaction_read_only = off`).
+pub fn validate_read_only_init_statement(dialect: SqlDialect, stmt: &str) -> Result<(), String> {
+    let options = SqlParsingOptions::for_dialect(dialect);
+    let tokens = tokenize_sql_keywords(stmt, options).map_err(|e| e.to_string())?;
+    let first = match tokens.first() {
+        Some(t) if t.kind == TokenKind::Word => t,
+        Some(_) => return Err("unexpected leading token in init_script".into()),
+        None => return Ok(()),
+    };
+    let single = classify_single_statement(stmt, options);
+    if single.is_read_only {
+        return Ok(());
+    }
+    match first.upper.as_str() {
+        "USE" => {
+            if tokens.iter().any(|t| matches!(t.kind, TokenKind::Assign | TokenKind::LParen | TokenKind::RParen)) {
+                return Err("complex USE statement is blocked in read-only init_script".into());
+            }
+            let ident_count = tokens
+                .iter()
+                .skip(1)
+                .filter(|t| matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent))
+                .count();
+            if (1..=2).contains(&ident_count) {
+                Ok(())
+            } else {
+                Err("invalid USE statement in read-only init_script".into())
+            }
+        }
+        "SET" => {
+            let words: Vec<&str> = tokens
+                .iter()
+                .filter(|t| t.kind == TokenKind::Word)
+                .map(|t| t.upper.as_str())
+                .collect();
+            for w in words.iter().skip(1) {
+                if matches!(
+                    *w,
+                    "GLOBAL"
+                        | "PERSIST"
+                        | "PERSIST_ONLY"
+                        | "SYSTEM"
+                        | "ROLE"
+                        | "AUTHORIZATION"
+                        | "INSERT"
+                        | "UPDATE"
+                        | "DELETE"
+                        | "MERGE"
+                        | "REPLACE"
+                        | "UPSERT"
+                        | "CREATE"
+                        | "ALTER"
+                        | "DROP"
+                        | "TRUNCATE"
+                        | "RENAME"
+                        | "CALL"
+                        | "EXEC"
+                        | "EXECUTE"
+                        | "DO"
+                        | "COPY"
+                        | "LOAD"
+                        | "IMPORT"
+                        | "GRANT"
+                        | "REVOKE"
+                        | "VACUUM"
+                        | "REINDEX"
+                        | "ATTACH"
+                        | "DETACH"
+                        | "LOCK"
+                        | "REFRESH"
+                        | "INTO"
+                ) {
+                    return Err(format!(
+                        "unsafe keyword '{w}' in SET statement is blocked in read-only init_script"
+                    ));
+                }
+            }
+            for pair in words.windows(2) {
+                if pair[0] == "READ" && pair[1] == "WRITE" {
+                    return Err("SET READ WRITE is blocked in read-only init_script".into());
+                }
+            }
+            if words.contains(&"DEFAULT_TRANSACTION_READ_ONLY")
+                && !(words.contains(&"ON") || words.contains(&"TRUE"))
+            {
+                return Err(
+                    "disabling default_transaction_read_only is blocked in read-only init_script"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "init_script statement blocked on read-only connection: {}",
+            single.reason
+        )),
+    }
+}
+
 fn classify_single_statement(stmt: &str, options: SqlParsingOptions) -> SqlRiskAssessment {
     let tokens = match tokenize_sql_keywords(stmt, options) {
         Ok(t) => t,
         Err(reason) => return SqlRiskAssessment::high_risk(1, false, reason),
     };
-    let words: Vec<&LexToken> = tokens.iter().filter(|t| !t.is_assignment).collect();
+    let words: Vec<&LexToken> = tokens.iter().filter(|t| t.kind == TokenKind::Word).collect();
     let Some(first) = words.first() else {
         return SqlRiskAssessment::read_only(1, "no executable tokens");
     };
@@ -423,39 +833,8 @@ fn classify_single_statement(stmt: &str, options: SqlParsingOptions) -> SqlRiskA
 
     match kw {
         "SELECT" | "TABLE" | "VALUES" | "WITH" => {
-            // Inspect the ENTIRE statement (including CTE bodies and subqueries) so writable CTEs
-            // like `WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d` and `SELECT ... INTO`
-            // are NEVER classified as read-only!
-            if let Some(mutating) = words.iter().find(|t| WRITE_KEYWORDS.contains(&t.upper.as_str())) {
-                let m = mutating.upper.as_str();
-                return match m {
-                    "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" => {
-                        SqlRiskAssessment::high_risk(1, matches!(m, "DROP" | "TRUNCATE"), format!("statement contains high-risk keyword {m}"))
-                    }
-                    "CREATE" | "ALTER" | "RENAME" => {
-                        SqlRiskAssessment::ddl(1, false, format!("statement contains DDL keyword {m}"))
-                    }
-                    "DELETE" | "UPDATE" => {
-                        let has_where = words.iter().any(|t| t.upper == "WHERE");
-                        if has_where {
-                            SqlRiskAssessment::safe_write(1, format!("writable CTE / statement with {m} ... WHERE"))
-                        } else {
-                            SqlRiskAssessment::high_risk(1, false, format!("writable CTE / statement with unguarded {m} (missing WHERE)"))
-                        }
-                    }
-                    "INSERT" | "MERGE" | "REPLACE" | "UPSERT" => {
-                        SqlRiskAssessment::safe_write(1, format!("writable CTE / statement contains {m}"))
-                    }
-                    _ => SqlRiskAssessment::high_risk(1, false, format!("mutating or side-effect keyword {m} in query")),
-                };
-            }
-            // Reject locking reads (`SELECT ... FOR UPDATE` / `FOR SHARE`) fail-closed.
-            for pair in words.windows(2) {
-                if pair[0].upper == "FOR"
-                    && matches!(pair[1].upper.as_str(), "UPDATE" | "SHARE" | "NO")
-                {
-                    return SqlRiskAssessment::safe_write(1, "locking SELECT ... FOR UPDATE/SHARE");
-                }
+            if let Some(risk) = find_mutating_assessment_in_query(&tokens, 0) {
+                return risk;
             }
             SqlRiskAssessment::read_only(1, format!("read-only {kw} query"))
         }
@@ -465,7 +844,7 @@ fn classify_single_statement(stmt: &str, options: SqlParsingOptions) -> SqlRiskA
         "EXPLAIN" => {
             // `EXPLAIN ANALYZE` actually executes the inner statement!
             let is_analyze = words.iter().any(|t| t.upper == "ANALYZE" || t.upper == "ANALYSE");
-            let has_write = words.iter().skip(1).any(|t| WRITE_KEYWORDS.contains(&t.upper.as_str()));
+            let has_write = find_mutating_assessment_in_query(&tokens, 1).is_some();
             if is_analyze && has_write {
                 SqlRiskAssessment::high_risk(1, false, "EXPLAIN ANALYZE on mutating statement executes writes")
             } else if has_write {
@@ -474,14 +853,7 @@ fn classify_single_statement(stmt: &str, options: SqlParsingOptions) -> SqlRiskA
                 SqlRiskAssessment::read_only(1, "read-only EXPLAIN")
             }
         }
-        "PRAGMA" => {
-            // SQLite `PRAGMA key = val` mutates connection/database settings; only bare reads allowed.
-            if tokens.iter().any(|t| t.is_assignment) {
-                SqlRiskAssessment::safe_write(1, "PRAGMA assignment mutates database/session state")
-            } else {
-                SqlRiskAssessment::read_only(1, "read-only PRAGMA inspection")
-            }
-        }
+        "PRAGMA" => classify_sqlite_pragma(&tokens),
         "INSERT" | "REPLACE" | "MERGE" | "UPSERT" => {
             SqlRiskAssessment::safe_write(1, format!("DML write ({kw})"))
         }
@@ -844,5 +1216,42 @@ mod tests {
         assert!(classify_engine_operation(DatabaseType::Elasticsearch, "POST /_sql\n{\"query\":\"SELECT 1\"}").is_read_only);
         assert!(!classify_engine_operation(DatabaseType::Elasticsearch, "POST /_bulk\n{}").is_read_only);
         assert!(!classify_engine_operation(DatabaseType::Elasticsearch, "DELETE /orders").is_read_only);
+    }
+
+    #[test]
+    fn select_scalar_replace_and_character_set_are_read_only_while_writes_blocked() {
+        for (db, sql) in [
+            (DatabaseType::Postgres, "SELECT REPLACE(name, 'a', 'b') FROM users"),
+            (DatabaseType::Mysql, "SELECT REPLACE(name, 'a', 'b') FROM users"),
+            (DatabaseType::Sqlite, "SELECT REPLACE(name, 'a', 'b') FROM users"),
+            (DatabaseType::Mysql, "SELECT CAST(c AS CHAR CHARACTER SET utf8mb4) FROM t"),
+            (DatabaseType::Postgres, "SELECT /*/ ; still comment */ 1;"),
+            (DatabaseType::Mysql, "/* /* */ SELECT 1"),
+            (DatabaseType::Postgres, "/* a /* b */ ; c */ SELECT 1;"),
+            (DatabaseType::Postgres, "SELECT E'a\\';b';"),
+            (DatabaseType::Sqlite, "PRAGMA table_info(orders)"),
+            (DatabaseType::Sqlite, "PRAGMA foreign_keys"),
+            (DatabaseType::Sqlite, "PRAGMA busy_timeout"),
+        ] {
+            let r = classify_sql_risk(db, sql);
+            assert!(r.is_read_only, "expected ReadOnly for {db:?} `{sql}`, got {r:?}");
+            assert_eq!(r.level, SqlRiskLevel::ReadOnly, "expected ReadOnly level for {db:?} `{sql}`, got {r:?}");
+        }
+
+        for (db, sql) in [
+            (DatabaseType::Postgres, "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"),
+            (DatabaseType::Postgres, "SELECT * INTO backup FROM t"),
+            (DatabaseType::Mysql, "SELECT * INTO OUTFILE '/tmp/pwn.txt' FROM t"),
+            (DatabaseType::Postgres, "SELECT * FROM t FOR UPDATE"),
+            (DatabaseType::Mysql, "SELECT * FROM t LOCK IN SHARE MODE"),
+            (DatabaseType::Sqlite, "PRAGMA foreign_keys(0)"),
+            (DatabaseType::Sqlite, "PRAGMA wal_checkpoint(TRUNCATE)"),
+            (DatabaseType::Sqlite, "PRAGMA incremental_vacuum(10)"),
+            (DatabaseType::Sqlite, "PRAGMA optimize"),
+            (DatabaseType::Sqlite, "PRAGMA foreign_keys = OFF"),
+        ] {
+            let r = classify_sql_risk(db, sql);
+            assert!(!r.is_read_only, "expected non-ReadOnly for {db:?} `{sql}`, got {r:?}");
+        }
     }
 }

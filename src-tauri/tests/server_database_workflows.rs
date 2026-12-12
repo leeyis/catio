@@ -259,12 +259,15 @@ async fn web_conditional_update_and_query_editability_enforce_owner_and_readonly
     let (st, ro_res) = rig.call(&admin, "db_connect", json!({
         "args": {
             "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "",
-            "readOnly": true, "isProduction": true,
-            "initScript": "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');"
+            "readOnly": true, "isProduction": true
         }
     })).await;
     assert_eq!(st, 200, "{ro_res}");
     let ro_conn = ro_res["connId"].as_str().unwrap().to_string();
+    assert_eq!(rig.call(&admin, "db_unlock_writes", json!({"connId": ro_conn, "durationSecs": 30})).await.0, 200);
+    rig.sql(&admin, &ro_conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").await;
+    rig.sql(&admin, &ro_conn, "INSERT INTO t VALUES (1, 'a')").await;
+    assert_eq!(rig.call(&admin, "db_lock_writes", json!({"connId": ro_conn})).await.0, 200);
     let (st, ro_err) = rig.call(&admin, "db_execute_conditional_update", json!({
         "connId": ro_conn,
         "req": {

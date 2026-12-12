@@ -28,6 +28,8 @@ impl DialectProfile {
             supports_oracle_q_quotes: self.supports_oracle_q_quotes,
             supports_mssql_go: self.supports_mssql_go,
             supports_bracket_identifiers: self.supports_bracket_identifiers,
+            supports_nested_block_comments: matches!(self.dialect, SqlDialect::Postgres),
+            supports_pg_escape_strings: matches!(self.dialect, SqlDialect::Postgres),
         }
     }
 }

@@ -15,11 +15,12 @@ pub struct SqlStatementSplitter {
     // and bracket escape sequences must survive chunk boundaries.
     pending_input: String,
     in_single_quote: bool,
+    in_pg_escape_string: bool,
     in_double_quote: bool,
     in_backtick: bool,
     in_bracket_ident: bool,
     in_line_comment: bool,
-    in_block_comment: bool,
+    block_comment_depth: usize,
     dollar_quote_tag: Option<String>,
     oracle_quote_close: Option<char>,
     previous: Option<char>,
@@ -48,7 +49,7 @@ impl SqlStatementSplitter {
             || self.in_double_quote
             || self.in_backtick
             || self.in_bracket_ident
-            || self.in_block_comment
+            || self.block_comment_depth > 0
             || self.dollar_quote_tag.is_some()
             || self.oracle_quote_close.is_some()
     }
@@ -148,12 +149,31 @@ impl SqlStatementSplitter {
                 continue;
             }
 
-            // 5. 块注释体内
-            if self.in_block_comment {
-                self.buffer.push(ch);
-                if self.previous == Some('*') && ch == '/' {
-                    self.in_block_comment = false;
+            // 5. 块注释体内（仅 PostgreSQL 支持嵌套 `/* ... /* ... */ ... */`，且 `/*` 双推避免 `/*/` 误闭合）
+            if self.block_comment_depth > 0 {
+                if !final_chunk
+                    && i + 1 == chars.len()
+                    && (ch == '*' || (self.options.supports_nested_block_comments && ch == '/'))
+                {
+                    break;
                 }
+                if self.options.supports_nested_block_comments && ch == '/' && next == Some('*') {
+                    self.block_comment_depth += 1;
+                    self.buffer.push('/');
+                    self.buffer.push('*');
+                    self.previous = None;
+                    i += 2;
+                    continue;
+                }
+                if ch == '*' && next == Some('/') {
+                    self.block_comment_depth -= 1;
+                    self.buffer.push('*');
+                    self.buffer.push('/');
+                    self.previous = Some('/');
+                    i += 2;
+                    continue;
+                }
+                self.buffer.push(ch);
                 self.previous = Some(ch);
                 i += 1;
                 continue;
@@ -214,10 +234,11 @@ impl SqlStatementSplitter {
                     continue;
                 }
                 if ch == '/' && next == Some('*') {
-                    self.in_block_comment = true;
-                    self.buffer.push(ch);
-                    self.previous = Some(ch);
-                    i += 1;
+                    self.block_comment_depth = 1;
+                    self.buffer.push('/');
+                    self.buffer.push('*');
+                    self.previous = None;
+                    i += 2;
                     continue;
                 }
                 if self.options.supports_bracket_identifiers && ch == '[' {
@@ -240,9 +261,30 @@ impl SqlStatementSplitter {
                 }
             }
 
+            if self.in_single_quote && ch == '\'' && !self.quote_is_escaped() {
+                if !final_chunk && i + 1 == chars.len() {
+                    break;
+                }
+                self.buffer.push('\'');
+                if next == Some('\'') {
+                    // Doubled `''` escape keeps single-quote (and PG E'...' escape mode) open.
+                    self.buffer.push('\'');
+                    self.previous = Some('\'');
+                    i += 2;
+                    continue;
+                }
+                self.in_single_quote = false;
+                self.in_pg_escape_string = false;
+                self.previous = Some('\'');
+                i += 1;
+                continue;
+            }
+
             match ch {
                 '\'' if !self.in_double_quote && !self.in_backtick && !self.quote_is_escaped() => {
-                    self.in_single_quote = !self.in_single_quote;
+                    self.in_single_quote = true;
+                    self.in_pg_escape_string = self.options.supports_pg_escape_strings
+                        && self.can_start_pg_escape_string();
                     self.buffer.push(ch);
                 }
                 '"' if !self.in_single_quote && !self.in_backtick && !self.quote_is_escaped() => {
@@ -394,8 +436,27 @@ impl SqlStatementSplitter {
         self.previous = None;
     }
 
+    fn can_start_pg_escape_string(&self) -> bool {
+        if !matches!(self.previous, Some('e' | 'E')) {
+            return false;
+        }
+        let mut rev = self.buffer.chars().rev();
+        let _e = rev.next();
+        match rev.next() {
+            None => true,
+            Some(before_e) => !is_sql_ident_char(before_e),
+        }
+    }
+
     fn quote_is_escaped(&self) -> bool {
-        if !self.options.supports_backslash_escapes {
+        let escapes_active = if self.in_single_quote {
+            self.options.supports_backslash_escapes || self.in_pg_escape_string
+        } else if self.in_double_quote {
+            self.options.supports_backslash_escapes
+        } else {
+            false
+        };
+        if !escapes_active {
             return false;
         }
         let trailing_backslashes = self.buffer.chars().rev().take_while(|c| *c == '\\').count();
@@ -430,8 +491,7 @@ pub fn split_sql_statements_for_dialect(sql: &str, dialect: SqlDialect) -> Vec<S
 pub fn has_executable_sql(statement: &str, options: SqlParsingOptions) -> bool {
     let chars = statement.chars().collect::<Vec<_>>();
     let mut in_line_comment = false;
-    let mut in_block_comment = false;
-    let mut previous = None;
+    let mut block_comment_depth = 0usize;
     let mut i = 0;
 
     while i < chars.len() {
@@ -442,40 +502,41 @@ pub fn has_executable_sql(statement: &str, options: SqlParsingOptions) -> bool {
             if ch == '\n' {
                 in_line_comment = false;
             }
-            previous = Some(ch);
             i += 1;
             continue;
         }
-        if in_block_comment {
-            if previous == Some('*') && ch == '/' {
-                in_block_comment = false;
+        if block_comment_depth > 0 {
+            if options.supports_nested_block_comments && ch == '/' && next == Some('*') {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
             }
-            previous = Some(ch);
+            if ch == '*' && next == Some('/') {
+                block_comment_depth -= 1;
+                i += 2;
+                continue;
+            }
             i += 1;
             continue;
         }
         if ch == '-' && next == Some('-') {
             in_line_comment = true;
-            previous = Some(ch);
-            i += 1;
+            i += 2;
             continue;
         }
         if options.supports_hash_line_comments && ch == '#' {
             in_line_comment = true;
-            previous = Some(ch);
             i += 1;
             continue;
         }
         if ch == '/' && next == Some('*') {
-            in_block_comment = true;
-            previous = Some(ch);
-            i += 1;
+            block_comment_depth = 1;
+            i += 2;
             continue;
         }
         if !ch.is_whitespace() {
             return true;
         }
-        previous = Some(ch);
         i += 1;
     }
     false
@@ -654,5 +715,60 @@ mod tests {
         let sql = "SELECT 1\nGO\nSELECT 2;";
         let out = split_sql_statements_for_database(sql, DatabaseType::Postgres);
         assert_eq!(out, vec!["SELECT 1\nGO\nSELECT 2"]);
+    }
+
+    #[test]
+    fn slash_star_slash_does_not_prematurely_close_block_comment() {
+        let sql = "SELECT /*/ ; still comment */ 1;";
+        for db in [DatabaseType::Postgres, DatabaseType::Mysql, DatabaseType::Sqlite, DatabaseType::Sqlserver] {
+            let opts = SqlParsingOptions::for_database_type(db);
+            let whole = split_sql_statements_for_database(sql, db);
+            assert_eq!(whole, vec!["SELECT /*/ ; still comment */ 1"], "db={db:?}");
+            for chunk_size in [1, 2, 4, 16] {
+                assert_eq!(
+                    push_in_byte_chunks(sql, chunk_size, opts),
+                    whole,
+                    "db={db:?} chunk_size={chunk_size}"
+                );
+            }
+        }
+        assert!(!has_executable_sql("/*/ ; still comment */", SqlParsingOptions::for_database_type(DatabaseType::Sqlite)));
+    }
+
+    #[test]
+    fn postgres_nested_block_comments_and_escape_strings_vs_mysql_flat_comments() {
+        // Postgres supports nested block comments
+        let pg_nested = "/* a /* b */ ; c */ SELECT 1;";
+        let pg_opts = SqlParsingOptions::for_database_type(DatabaseType::Postgres);
+        let pg_whole = split_sql_statements_for_database(pg_nested, DatabaseType::Postgres);
+        assert_eq!(pg_whole, vec!["/* a /* b */ ; c */ SELECT 1"]);
+        for chunk_size in [1, 2, 5, 16] {
+            assert_eq!(push_in_byte_chunks(pg_nested, chunk_size, pg_opts), pg_whole);
+        }
+
+        // Postgres E'...' escape strings preserve escaped quotes and inner semicolons
+        let pg_esc = "SELECT E'a\\';b';";
+        let pg_esc_whole = split_sql_statements_for_database(pg_esc, DatabaseType::Postgres);
+        assert_eq!(pg_esc_whole, vec!["SELECT E'a\\';b'"]);
+        for chunk_size in [1, 2, 4, 16] {
+            assert_eq!(push_in_byte_chunks(pg_esc, chunk_size, pg_opts), pg_esc_whole);
+        }
+
+        // Doubled quote inside E'...' keeps escape mode active
+        let pg_esc_doubled = "SELECT E'it''s\\';still';";
+        assert_eq!(
+            split_sql_statements_for_database(pg_esc_doubled, DatabaseType::Postgres),
+            vec!["SELECT E'it''s\\';still'"]
+        );
+
+        // MySQL block comments do NOT nest: `/* /* */` closes at the first `*/`
+        let mysql_flat = "/* /* */ SELECT 1; SELECT 2;";
+        let mysql_opts = SqlParsingOptions::for_database_type(DatabaseType::Mysql);
+        let mut s = SqlStatementSplitter::with_options(mysql_opts);
+        let mut stmts = s.push_chunk(mysql_flat);
+        let (tail, unclosed) = s.finish_with_status();
+        stmts.extend(tail);
+        assert!(!unclosed, "MySQL flat block comment must be closed");
+        assert_eq!(stmts, vec!["/* /* */ SELECT 1", "SELECT 2"]);
     }
 }

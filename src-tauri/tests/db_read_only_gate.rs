@@ -334,8 +334,7 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
                 "port": 0,
                 "user": "",
                 "readOnly": true,
-                "isProduction": true,
-                "initScript": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT); INSERT INTO orders VALUES (1, 'open');"
+                "isProduction": true
             },
             "name": "prod-ro"
         }),
@@ -343,6 +342,35 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
     .await;
     assert_eq!(st, 200, "{ro_body}");
     let ro_conn = ro_body["connId"].as_str().unwrap().to_string();
+
+    // Seed `orders` on the read-only connection via an explicit temporary unlock -> lock cycle
+    // (initScript can no longer bypass the read-only gate).
+    let (st, _) = invoke(
+        &admin,
+        &base,
+        "db_unlock_writes",
+        json!({ "connId": ro_conn, "durationSecs": 30, "reason": "test-seed" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": ro_conn, "sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": ro_conn, "sql": "INSERT INTO orders VALUES (1, 'open')" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(&admin, &base, "db_lock_writes", json!({ "connId": ro_conn })).await;
+    assert_eq!(st, 200);
 
     // Seed source table for transfer test
     invoke(
@@ -954,4 +982,343 @@ async fn wu14_guarded_driver_blocks_copy_in_and_bulk_import_while_read_only() {
         matches!(bulk_err, DbError::ReadOnlyBlocked { ref conn_id, .. } if conn_id == "ro-bulk-conn"),
         "expected ReadOnlyBlocked for bulk_import, got {bulk_err:?}"
     );
+}
+
+#[tokio::test]
+async fn init_script_cannot_bypass_read_only_gate_but_allows_safe_session_config() {
+    let base = start_web().await;
+    let admin = jar();
+    invoke(
+        &admin,
+        &base,
+        "auth_bootstrap",
+        json!({ "username": "admin", "password": "secret123" }),
+    )
+    .await;
+
+    // Seed a sandboxed SQLite file db with an `orders` table so a failed read-only connect
+    // proves the table was NOT mutated by a malicious `initScript`.
+    let (st, seed_body) = invoke(
+        &admin,
+        &base,
+        "db_connect",
+        json!({
+            "args": { "dbType": "sqlite", "host": "init_guard.db", "port": 0, "user": "" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{seed_body}");
+    let seed_conn = seed_body["connId"].as_str().unwrap().to_string();
+    let (st, _) = invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": seed_conn, "sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": seed_conn, "sql": "INSERT INTO orders VALUES (1, 'open')" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Malicious write initScripts MUST be blocked with ReadOnlyBlocked on readOnly: true!
+    for bad_init in [
+        "DELETE FROM orders",
+        "CREATE TABLE pwned(id INT)",
+        "PRAGMA busy_timeout; DELETE FROM orders",
+        "PRAGMA foreign_keys = OFF",
+    ] {
+        let (st, body) = invoke(
+            &admin,
+            &base,
+            "db_connect",
+            json!({
+                "args": {
+                    "dbType": "sqlite",
+                    "host": "init_guard.db",
+                    "port": 0,
+                    "user": "",
+                    "readOnly": true,
+                    "isProduction": true,
+                    "initScript": bad_init
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, 400, "malicious initScript `{bad_init}` must be rejected: {body}");
+        assert_eq!(body["kind"], "ReadOnlyBlocked", "expected ReadOnlyBlocked for `{bad_init}`: {body}");
+    }
+
+    // Verify `orders` row is STILL intact and `pwned` table does NOT exist!
+    let (st, rows) = invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": seed_conn, "sql": "SELECT COUNT(*) FROM orders" }),
+    )
+    .await;
+    assert_eq!(st, 200, "{rows}");
+    assert_eq!(rows["rows"][0][0], json!(1), "orders row must remain untouched");
+
+    // Safe read-only PRAGMA initScript MUST be allowed!
+    let (st, ok_body) = invoke(
+        &admin,
+        &base,
+        "db_connect",
+        json!({
+            "args": {
+                "dbType": "sqlite",
+                "host": "init_guard.db",
+                "port": 0,
+                "user": "",
+                "readOnly": true,
+                "isProduction": true,
+                "initScript": "PRAGMA busy_timeout"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "safe read-only initScript `PRAGMA busy_timeout` must pass: {ok_body}");
+
+    // Safe session `SET search_path TO public` must pass validation, while `SET GLOBAL` / write SQL fails!
+    let pg_stub = StubNonSqlDriver { db: DatabaseType::Postgres };
+    let mut pg_ok_args = ConnectArgs {
+        db_type: DatabaseType::Postgres,
+        read_only: true,
+        init_script: Some("SET search_path TO public".into()),
+        ..Default::default()
+    };
+    catio_lib::db::commands::run_init_script(&pg_stub, &pg_ok_args)
+        .await
+        .expect("safe `SET search_path TO public` must be allowed on read_only Postgres");
+
+    pg_ok_args.init_script = Some("SET search_path TO public; DELETE FROM orders".into());
+    let pg_bad = catio_lib::db::commands::run_init_script(&pg_stub, &pg_ok_args)
+        .await
+        .expect_err("mixed safe + write init_script must be blocked");
+    assert!(matches!(pg_bad, DbError::ReadOnlyBlocked { .. }), "got {pg_bad:?}");
+
+    // Non-SQL Redis init_script: write blocked, read allowed
+    let redis_stub = StubNonSqlDriver { db: DatabaseType::Redis };
+    let redis_bad_args = ConnectArgs {
+        db_type: DatabaseType::Redis,
+        read_only: true,
+        init_script: Some("FLUSHALL".into()),
+        ..Default::default()
+    };
+    let redis_err = catio_lib::db::commands::run_init_script(&redis_stub, &redis_bad_args)
+        .await
+        .expect_err("Redis FLUSHALL init_script must be blocked when read_only=true");
+    assert!(matches!(redis_err, DbError::ReadOnlyBlocked { .. }), "got {redis_err:?}");
+}
+
+#[tokio::test]
+async fn production_databases_fallback_default_database_and_apply_edits_all_schemas() {
+    let base = start_web().await;
+    let admin = jar();
+    invoke(
+        &admin,
+        &base,
+        "auth_bootstrap",
+        json!({ "username": "admin", "password": "secret123" }),
+    )
+    .await;
+
+    // 1. read_only=false, is_production=true, database=Some("prod_db"), production_databases=["prod_db"]
+    let (st, prod_body) = invoke(
+        &admin,
+        &base,
+        "db_connect",
+        json!({
+            "args": {
+                "dbType": "sqlite",
+                "host": ":memory:",
+                "port": 0,
+                "user": "",
+                "readOnly": false,
+                "isProduction": true,
+                "database": "prod_db",
+                "productionDatabases": ["prod_db"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{prod_body}");
+    let prod_conn = prod_body["connId"].as_str().unwrap().to_string();
+
+    // Seed table while temporarily unlocked
+    let (st, _) = invoke(
+        &admin,
+        &base,
+        "db_unlock_writes",
+        json!({ "connId": prod_conn, "durationSecs": 30 }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    invoke(&admin, &base, "db_query", json!({ "connId": prod_conn, "sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)" })).await;
+    invoke(&admin, &base, "db_query", json!({ "connId": prod_conn, "sql": "INSERT INTO orders VALUES (1, 'open')" })).await;
+    invoke(&admin, &base, "db_lock_writes", json!({ "connId": prod_conn })).await;
+
+    // query("DELETE ...") with namespace=None MUST fall back to default_database ("prod_db") -> ReadOnlyBlocked!
+    let (st, del_err) = invoke(
+        &admin,
+        &base,
+        "db_query",
+        json!({ "connId": prod_conn, "sql": "DELETE FROM orders WHERE id = 1" }),
+    )
+    .await;
+    assert_eq!(st, 400, "DELETE with default_database in productionDatabases must be blocked: {del_err}");
+    assert_eq!(del_err["kind"], "ReadOnlyBlocked", "{del_err}");
+
+    // exec_batch MUST also fall back to default_database -> ReadOnlyBlocked!
+    let (st, batch_err) = invoke(
+        &admin,
+        &base,
+        "db_exec_batch",
+        json!({ "connId": prod_conn, "statements": ["DELETE FROM orders WHERE id = 1"] }),
+    )
+    .await;
+    assert_eq!(st, 400, "exec_batch with default_database in productionDatabases must be blocked: {batch_err}");
+    assert_eq!(batch_err["kind"], "ReadOnlyBlocked", "{batch_err}");
+
+    // 2. db_apply_edits where 1st item targets `staging` and 2nd item targets `prod_db`
+    //    even on a connection whose default database is `staging` (not in productionDatabases)!
+    let (st, stg_body) = invoke(
+        &admin,
+        &base,
+        "db_connect",
+        json!({
+            "args": {
+                "dbType": "sqlite",
+                "host": ":memory:",
+                "port": 0,
+                "user": "",
+                "readOnly": false,
+                "isProduction": true,
+                "database": "staging",
+                "productionDatabases": ["prod_db"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{stg_body}");
+    let stg_conn = stg_body["connId"].as_str().unwrap().to_string();
+
+    let (st, edit_err) = invoke(
+        &admin,
+        &base,
+        "db_apply_edits",
+        json!({
+            "connId": stg_conn,
+            "reqs": [
+                {
+                    "schema": "staging",
+                    "table": "orders",
+                    "kind": "update",
+                    "pk": [["id", 1]],
+                    "cells": [["status", "ok"]]
+                },
+                {
+                    "schema": "prod_db",
+                    "table": "orders",
+                    "kind": "update",
+                    "pk": [["id", 1]],
+                    "cells": [["status", "pwned"]]
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 400, "db_apply_edits must check ALL req schemas, not only first: {edit_err}");
+    assert_eq!(edit_err["kind"], "ReadOnlyBlocked", "{edit_err}");
+}
+
+#[tokio::test]
+async fn db_unlock_writes_verifies_in_memory_password_digest() {
+    let base = start_web().await;
+    let admin = jar();
+    invoke(
+        &admin,
+        &base,
+        "auth_bootstrap",
+        json!({ "username": "admin", "password": "secret123" }),
+    )
+    .await;
+
+    let (st, ro_body) = invoke(
+        &admin,
+        &base,
+        "db_connect",
+        json!({
+            "args": {
+                "dbType": "sqlite",
+                "host": ":memory:",
+                "port": 0,
+                "user": "ops",
+                "secret": "CorrectHorseBattery99!",
+                "savePassword": false,
+                "readOnly": true,
+                "isProduction": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{ro_body}");
+    let conn_id = ro_body["connId"].as_str().unwrap().to_string();
+
+    // 1. Wrong password "x" MUST fail with AuthFailed and keep connection locked!
+    let (st, wrong_pw) = invoke(
+        &admin,
+        &base,
+        "db_unlock_writes",
+        json!({
+            "connId": conn_id,
+            "durationSecs": 60,
+            "reason": "attempt",
+            "password": "x"
+        }),
+    )
+    .await;
+    assert_eq!(st, 400, "wrong unlock password must fail: {wrong_pw}");
+    assert_eq!(wrong_pw["kind"], "AuthFailed", "{wrong_pw}");
+
+    let (st, state_locked) = invoke(&admin, &base, "db_write_unlock_state", json!({ "connId": conn_id })).await;
+    assert_eq!(st, 200);
+    assert_eq!(state_locked["unlocked"], false, "connection must stay locked after bad password");
+
+    // 2. Omitting password when savePassword=false MUST also fail with AuthFailed!
+    let (st, missing_pw) = invoke(
+        &admin,
+        &base,
+        "db_unlock_writes",
+        json!({
+            "connId": conn_id,
+            "durationSecs": 60,
+            "reason": "omit-bypass"
+        }),
+    )
+    .await;
+    assert_eq!(st, 400, "missing password when savePassword=false must fail: {missing_pw}");
+    assert_eq!(missing_pw["kind"], "AuthFailed", "{missing_pw}");
+
+    // 3. Correct password unlocks writes!
+    let (st, ok_unlock) = invoke(
+        &admin,
+        &base,
+        "db_unlock_writes",
+        json!({
+            "connId": conn_id,
+            "durationSecs": 60,
+            "reason": "verified",
+            "password": "CorrectHorseBattery99!"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "correct password must unlock writes: {ok_unlock}");
+    assert_eq!(ok_unlock["unlocked"], true);
 }

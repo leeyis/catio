@@ -1026,3 +1026,292 @@ async fn wu15_transfer_enforces_cross_user_isolation_for_nested_conns_plan_id_an
     })).await;
     assert_eq!(st, 403, "bob must get 403 cancelling alice's transfer operationId: {bob_cancel}");
 }
+
+async fn start_with_data_dir() -> (String, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let state = AppState::new(tmp.path().to_path_buf(), data_dir.clone()).unwrap();
+    std::mem::forget(tmp);
+    let addr: SocketAddr = ([127, 0, 0, 1], 0).into();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap(); });
+    (format!("http://{bound}"), data_dir)
+}
+
+#[tokio::test]
+async fn web_sqlite_sandbox_blocks_raw_attach_vacuum_into_and_sanitizes_sql_library_paths() {
+    let (base, data_dir) = start_with_data_dir().await;
+    let (alice, _bob) = alice_and_bob(&base).await;
+
+    let (st, conn_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{conn_body}");
+    let conn_id = conn_body["connId"].as_str().unwrap().to_string();
+
+    let catio_db_path = data_dir.join("catio.db");
+    assert!(catio_db_path.exists(), "expected catio.db at {}", catio_db_path.display());
+    let catio_db_str = catio_db_path.to_string_lossy().replace('\'', "''");
+
+    // 1. Raw SQL ATTACH DATABASE '<catio.db>' MUST be blocked!
+    let (st, attach_err) = invoke(&alice, &base, "db_query", json!({
+        "connId": conn_id,
+        "sql": format!("ATTACH DATABASE '{catio_db_str}' AS s")
+    })).await;
+    assert_eq!(st, 400, "web sqlite sandbox must block raw ATTACH catio.db: {attach_err}");
+
+    // Expression-based ATTACH bypass must also be blocked!
+    let (st, expr_attach_err) = invoke(&alice, &base, "db_query", json!({
+        "connId": conn_id,
+        "sql": format!("ATTACH DATABASE ('{}' || '/catio.db') AS s2", data_dir.to_string_lossy().replace('\'', "''"))
+    })).await;
+    assert_eq!(st, 400, "web sqlite sandbox must block expression ATTACH: {expr_attach_err}");
+
+    // 2. Raw SQL VACUUM INTO '<tmp_file>' MUST be blocked and MUST NOT create the host file!
+    let vacuum_dir = tempfile::tempdir().unwrap();
+    let pwn_target = vacuum_dir.path().join("pwn_vacuum.db");
+    let pwn_str = pwn_target.to_string_lossy().replace('\'', "''");
+    let (st, vac_err) = invoke(&alice, &base, "db_query", json!({
+        "connId": conn_id,
+        "sql": format!("VACUUM INTO '{pwn_str}'")
+    })).await;
+    assert_eq!(st, 400, "web sqlite sandbox must block VACUUM INTO: {vac_err}");
+    assert!(!pwn_target.exists(), "VACUUM INTO must NOT create host file {}", pwn_target.display());
+
+    // 3. Forked query session MUST also enforce SQLite web_sandbox!
+    let (st, sess) = invoke(&alice, &base, "db_open_query_session", json!({ "connId": conn_id })).await;
+    assert_eq!(st, 200, "{sess}");
+    let sess_id = sess["id"].as_str().unwrap().to_string();
+    let (st, fork_attach) = invoke(&alice, &base, "db_query", json!({
+        "connId": conn_id,
+        "querySessionId": sess_id,
+        "sql": format!("ATTACH DATABASE '{catio_db_str}' AS sfork")
+    })).await;
+    assert_eq!(st, 400, "forked sqlite session must block raw ATTACH: {fork_attach}");
+    let (st, fork_vac) = invoke(&alice, &base, "db_query", json!({
+        "connId": conn_id,
+        "querySessionId": sess_id,
+        "sql": format!("VACUUM INTO '{pwn_str}'")
+    })).await;
+    assert_eq!(st, 400, "forked sqlite session must block VACUUM INTO: {fork_vac}");
+    assert!(!pwn_target.exists());
+
+    // 4. Legitimate db_attach_database(:memory:) MUST still work!
+    let (st, ok_attach) = invoke(&alice, &base, "db_attach_database", json!({
+        "connId": conn_id,
+        "path": ":memory:",
+        "alias": "legit_mem"
+    })).await;
+    assert_eq!(st, 200, "legitimate :memory: attach must still work: {ok_attach}");
+
+    // 5. Web sql_library responses MUST NOT leak host <CATIO_DATA> absolute path!
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+    let (st, list_body) = invoke(&alice, &base, "db_sql_lib_list", json!({})).await;
+    assert_eq!(st, 200, "{list_body}");
+    let list_json = serde_json::to_string(&list_body).unwrap();
+    assert!(
+        !list_json.contains(&data_dir_str),
+        "db_sql_lib_list must NOT leak host data dir `{data_dir_str}`: {list_body}"
+    );
+    assert_eq!(list_body["root"], "sql_library", "{list_body}");
+
+    let (st, watch_body) = invoke(&alice, &base, "db_sql_lib_watch_dir", json!({})).await;
+    assert_eq!(st, 200, "{watch_body}");
+    let watch_json = serde_json::to_string(&watch_body).unwrap();
+    assert!(
+        !watch_json.contains(&data_dir_str),
+        "db_sql_lib_watch_dir must NOT leak host data dir `{data_dir_str}`: {watch_body}"
+    );
+    assert_eq!(watch_body["dir"], "sql_library", "{watch_body}");
+}
+
+#[tokio::test]
+async fn web_mode_blocks_embedded_jdbc_profiles_and_remote_jdbc_url_injection() {
+    let base = start().await;
+    let (alice, _bob) = alice_and_bob(&base).await;
+
+    let blocked_cases = [
+        json!({ "dbType": "jdbc", "driverProfile": "h2", "host": "", "port": 0, "user": "sa", "database": "mem:x;INIT=CREATE ALIAS EXEC AS 'void e(){}'" }),
+        json!({ "dbType": "jdbc", "driverProfile": "H2", "host": "", "port": 0, "user": "sa", "database": "mem:test" }),
+        json!({ "dbType": "jdbc", "driverProfile": "access", "host": "", "port": 0, "user": "", "database": "/etc/passwd" }),
+        json!({ "dbType": "jdbc", "driverProfile": "ucanaccess", "host": "", "port": 0, "user": "", "database": "/tmp/a.mdb" }),
+        json!({ "dbType": "jdbc", "driverProfile": "sqlite", "host": "", "port": 0, "user": "", "database": "catio.db" }),
+        json!({ "dbType": "jdbc", "driverProfile": "derby", "host": "", "port": 0, "user": "", "database": "mem:test" }),
+        json!({ "dbType": "jdbc", "driverProfile": "oracle", "host": "10.0.0.5", "port": 1521, "user": "sys", "database": "ORCL;INIT=RUNSCRIPT FROM '/tmp/x.sql'" }),
+        json!({ "dbType": "jdbc", "driverProfile": "db2", "host": "10.0.0.5;file:/etc/passwd", "port": 50000, "user": "db2", "database": "SAMPLE" }),
+    ];
+
+    for args in blocked_cases {
+        for cmd in ["db_connect", "db_test_connection", "db_test_connection_info"] {
+            let (st, body) = invoke(&alice, &base, cmd, json!({ "args": args })).await;
+            assert_eq!(st, 400, "{cmd} must reject embedded/injected JDBC `{args}`: {body}");
+            assert_eq!(body["kind"], "Unsupported", "{cmd} `{args}`: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn web_mode_sanitizes_connect_args_options_against_host_file_reads() {
+    let base = start().await;
+    let (alice, _bob) = alice_and_bob(&base).await;
+
+    let blocked_cases = [
+        json!({ "dbType": "mongodb", "host": "127.0.0.1", "port": 27017, "user": "", "ssl": false, "options": "tls=true&tlsCAFile=/etc/passwd" }),
+        json!({ "dbType": "mongodb", "host": "127.0.0.1", "port": 27017, "user": "", "ssl": false, "options": "tlsCertificateKeyFile=/etc/shadow" }),
+        json!({ "dbType": "mongodb", "host": "127.0.0.1", "port": 27017, "user": "", "ssl": false, "options": "tls%43AFile=/etc/passwd" }),
+        json!({ "dbType": "mysql", "host": "127.0.0.1", "port": 3306, "user": "root", "ssl": false, "options": "socket=/var/run/mysqld/mysqld.sock" }),
+        json!({ "dbType": "mysql", "host": "127.0.0.1", "port": 3306, "user": "root", "ssl": false, "options": "ssl_ca=/etc/ssl/ca.pem;local_infile=1" }),
+        json!({ "dbType": "postgres", "host": "127.0.0.1", "port": 5432, "user": "pg", "ssl": false, "options": "sslrootcert=/etc/passwd" }),
+    ];
+
+    for args in blocked_cases {
+        for cmd in ["db_connect", "db_test_connection"] {
+            let (st, body) = invoke(&alice, &base, cmd, json!({ "args": args })).await;
+            assert_eq!(st, 400, "{cmd} must reject dangerous options `{args}`: {body}");
+            assert_eq!(body["kind"], "Unsupported", "{cmd} `{args}`: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn web_ssh_connect_and_ssh_test_reject_host_key_file_auth() {
+    let base = start().await;
+    let (alice, _bob) = alice_and_bob(&base).await;
+
+    let primary_keyfile = json!({
+        "host": "127.0.0.1",
+        "port": 22,
+        "user": "root",
+        "auth": { "method": "keyFile", "path": "/root/.ssh/id_rsa" }
+    });
+    let jump_keyfile = json!({
+        "host": "10.0.0.5",
+        "port": 22,
+        "user": "ops",
+        "auth": { "method": "password" },
+        "secret": "pw",
+        "jump": {
+            "host": "10.0.0.1",
+            "port": 22,
+            "user": "bastion",
+            "auth": { "method": "keyFile", "path": "/etc/passwd" }
+        }
+    });
+
+    for args in [primary_keyfile, jump_keyfile] {
+        for cmd in ["ssh_connect", "ssh_test"] {
+            let (st, body) = invoke(&alice, &base, cmd, json!({ "args": args })).await;
+            assert_eq!(st, 400, "{cmd} must reject host keyFile auth `{args}`: {body}");
+            assert_eq!(body["kind"], "Unsupported", "{cmd} `{args}`: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn disconnect_and_user_delete_evict_data_compare_and_transfer_plan_caches() {
+    let base = start().await;
+    let (admin, bob) = admin_and_bob(&base).await;
+
+    // Bob creates two sqlite connections + data compare snapshot + transfer plan
+    let (st, s_b) = invoke(&bob, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200);
+    let bob_src = s_b["connId"].as_str().unwrap().to_string();
+
+    let (st, t_b) = invoke(&bob, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200);
+    let bob_tgt = t_b["connId"].as_str().unwrap().to_string();
+
+    for cid in [&bob_src, &bob_tgt] {
+        invoke(&bob, &base, "db_query", json!({ "connId": cid, "sql": "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)" })).await;
+    }
+    invoke(&bob, &base, "db_query", json!({ "connId": bob_src, "sql": "INSERT INTO items VALUES (1, 'a')" })).await;
+
+    let (st, cmp) = invoke(&bob, &base, "db_data_compare_batch", json!({
+        "req": {
+            "sourceConnId": bob_src, "sourceSchema": "main",
+            "targetConnId": bob_tgt, "targetSchema": "main",
+            "tables": [{ "sourceTable": "items" }]
+        }
+    })).await;
+    assert_eq!(st, 200, "{cmp}");
+    let compare_id = cmp["compareId"].as_str().unwrap().to_string();
+
+    let (st, tr) = invoke(&bob, &base, "db_plan_transfer", json!({
+        "req": {
+            "sourceConnId": bob_src, "sourceSchema": "main",
+            "targetConnId": bob_tgt, "targetSchema": "main",
+            "objects": [{ "name": "items", "kind": "table", "strategy": "dataOnly" }],
+            "mode": "append"
+        }
+    })).await;
+    assert_eq!(st, 200, "{tr}");
+    let plan_id = tr["planId"].as_str().unwrap().to_string();
+
+    // Disconnecting bob_src MUST immediately evict compare_id and plan_id!
+    let (st, _) = invoke(&bob, &base, "db_disconnect", json!({ "connId": bob_src })).await;
+    assert_eq!(st, 200);
+    assert!(
+        catio_lib::db::data_compare::global_store()
+            .compare_connections(&compare_id, None, true)
+            .is_err(),
+        "db_disconnect must immediately evict data_compare cache"
+    );
+    assert!(
+        catio_lib::db::transfer_runner::transfer_plans()
+            .plan_connections(&plan_id, None, true)
+            .is_err(),
+        "db_disconnect must immediately evict transfer_plan cache"
+    );
+
+    // Re-create a compare & plan, then verify user_delete evicts them immediately!
+    let (st, s_b2) = invoke(&bob, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200);
+    let bob_src2 = s_b2["connId"].as_str().unwrap().to_string();
+    invoke(&bob, &base, "db_query", json!({ "connId": bob_src2, "sql": "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)" })).await;
+
+    let (st, cmp2) = invoke(&bob, &base, "db_data_compare_batch", json!({
+        "req": {
+            "sourceConnId": bob_src2, "sourceSchema": "main",
+            "targetConnId": bob_tgt, "targetSchema": "main",
+            "tables": [{ "sourceTable": "items" }]
+        }
+    })).await;
+    assert_eq!(st, 200, "{cmp2}");
+    let compare_id2 = cmp2["compareId"].as_str().unwrap().to_string();
+
+    let (st, tr2) = invoke(&bob, &base, "db_plan_transfer", json!({
+        "req": {
+            "sourceConnId": bob_src2, "sourceSchema": "main",
+            "targetConnId": bob_tgt, "targetSchema": "main",
+            "objects": [{ "name": "items", "kind": "table", "strategy": "dataOnly" }],
+            "mode": "append"
+        }
+    })).await;
+    assert_eq!(st, 200, "{tr2}");
+    let plan_id2 = tr2["planId"].as_str().unwrap().to_string();
+
+    let (_, users) = invoke(&admin, &base, "user_list", json!({})).await;
+    let bob_id = users.as_array().unwrap().iter().find(|u| u["username"] == "bob").unwrap()["id"].as_i64().unwrap();
+    let (st, _) = invoke(&admin, &base, "user_delete", json!({ "id": bob_id })).await;
+    assert_eq!(st, 200);
+
+    assert!(
+        catio_lib::db::data_compare::global_store()
+            .compare_connections(&compare_id2, None, true)
+            .is_err(),
+        "user_delete must immediately evict data_compare cache"
+    );
+    assert!(
+        catio_lib::db::transfer_runner::transfer_plans()
+            .plan_connections(&plan_id2, None, true)
+            .is_err(),
+        "user_delete must immediately evict transfer_plan cache"
+    );
+}

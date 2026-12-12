@@ -17,7 +17,160 @@ use crate::db::result::{QueryResult, ColumnInfo, safe_i64_to_json, binary_to_jso
 pub struct SqliteDriver {
     conn: Arc<Mutex<Connection>>,
     path: String,
+    web_sandbox: bool,
     closed: std::sync::atomic::AtomicBool,
+}
+
+fn sqlite_web_sandbox_auth_decision(
+    context: &rusqlite::hooks::AuthContext<'_>,
+) -> rusqlite::hooks::Authorization {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    match context.action {
+        AuthAction::Attach { filename } => {
+            // Allow `:memory:` and `""` (required by SQLite's internal `VACUUM` temp DB).
+            // Reject all named host paths; dynamic expression `ATTACH ('/path/' || ...)` arrives
+            // as `AuthAction::Unknown { code: SQLITE_ATTACH, arg1: None, .. }` and is denied below.
+            if filename.is_empty() || filename.eq_ignore_ascii_case(":memory:") {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            }
+        }
+        AuthAction::Function { function_name } => {
+            if function_name.eq_ignore_ascii_case("load_extension")
+                || function_name.eq_ignore_ascii_case("readfile")
+                || function_name.eq_ignore_ascii_case("writefile")
+                || function_name.eq_ignore_ascii_case("edit")
+                || function_name.eq_ignore_ascii_case("lsmode")
+            {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        AuthAction::Pragma { pragma_name, .. } => {
+            if pragma_name.eq_ignore_ascii_case("temp_store_directory")
+                || pragma_name.eq_ignore_ascii_case("data_store_directory")
+                || pragma_name.eq_ignore_ascii_case("writable_schema")
+            {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        AuthAction::Unknown { code, .. }
+            if matches!(
+                code,
+                rusqlite::ffi::SQLITE_ATTACH
+                    | rusqlite::ffi::SQLITE_FUNCTION
+                    | rusqlite::ffi::SQLITE_PRAGMA
+                    | rusqlite::ffi::SQLITE_COPY
+            ) =>
+        {
+            // Fail-closed: SQLite passes NULL arg1 for non-literal ATTACH expressions
+            // like `ATTACH ('/path/' || 'catio.db') AS s`, which rusqlite maps to
+            // `AuthAction::Unknown { code: SQLITE_ATTACH, arg1: None, .. }`.
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }
+}
+
+fn install_sqlite_web_sandbox_authorizer(conn: &Connection) {
+    conn.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
+        sqlite_web_sandbox_auth_decision(&context)
+    }));
+}
+
+fn restore_sqlite_authorizer(conn: &Connection, web_sandbox: bool) {
+    if web_sandbox {
+        install_sqlite_web_sandbox_authorizer(conn);
+    } else {
+        conn.authorizer(
+            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+        );
+    }
+}
+
+fn configure_sqlite_connection(conn: &Connection, web_sandbox: bool) -> Result<(), DbError> {
+    // Enforce declared foreign keys by default; an explicit PRAGMA remains a
+    // user-controlled session setting. Do not silently accept orphan rows.
+    conn.pragma_update(None, "foreign_keys", true)
+        .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+    if web_sandbox {
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .map_err(|e| DbError::ConnectFailed(format!("Failed to enable SQLite defensive mode: {e}")))?;
+        conn.load_extension_disable()
+            .map_err(|e| DbError::ConnectFailed(format!("Failed to disable SQLite load_extension: {e}")))?;
+        install_sqlite_web_sandbox_authorizer(conn);
+    }
+    Ok(())
+}
+
+/// Pre-execution sandbox guard blocking `VACUUM ... INTO <host_file>` in web server mode.
+/// Strips SQLite line/block comments and quoted literals/identifiers before checking tokens
+/// so comments cannot evade detection and strings like `SELECT 'VACUUM INTO'` are unaffected.
+fn assert_sqlite_web_sandbox_sql(sql: &str) -> Result<(), DbError> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0usize;
+    let mut words: Vec<String> = Vec::new();
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '-' && next == Some('-') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '`' | '[') {
+            let close = if ch == '[' { ']' } else { ch };
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == close {
+                    i += 1;
+                    if close != ']' && i < chars.len() && chars[i] == close {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            words.push(word.to_ascii_uppercase());
+            continue;
+        }
+        i += 1;
+    }
+    if let Some(vac_pos) = words.iter().position(|w| w == "VACUUM") {
+        if words[vac_pos + 1..].iter().any(|w| w == "INTO") {
+            return Err(DbError::Unsupported(
+                "VACUUM INTO host file is disabled in web server mode".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl SqliteDriver {
@@ -29,13 +182,16 @@ impl SqliteDriver {
         } else {args.host.clone()};
         let conn=Connection::open_with_flags(&path,rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI)
             .map_err(|e|DbError::ConnectFailed(e.to_string()))?;
-        // Enforce declared foreign keys by default; an explicit PRAGMA remains a
-        // user-controlled session setting. Do not silently accept orphan rows.
-        conn.pragma_update(None, "foreign_keys", true).map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        configure_sqlite_connection(&conn, args.web_sandbox)?;
         // Validate connectivity with a trivial query
         conn.execute_batch("SELECT 1")
             .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
-        Ok(Self { conn: Arc::new(Mutex::new(conn)), path, closed: std::sync::atomic::AtomicBool::new(false) })
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path,
+            web_sandbox: args.web_sandbox,
+            closed: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 }
 
@@ -55,18 +211,32 @@ fn value_ref_to_json(val: ValueRef<'_>) -> serde_json::Value {
     }
 }
 
-fn sqlite_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<QueryResult, DbError> {
+fn sqlite_query_on_conn(
+    conn: &Connection,
+    sql: &str,
+    max_rows: u32,
+    web_sandbox: bool,
+) -> Result<QueryResult, DbError> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use std::sync::atomic::{AtomicBool, Ordering};
+        if web_sandbox {
+            assert_sqlite_web_sandbox_sql(sql)?;
+        }
         // Classify the engine's top-level write during preparation, not a SQL prefix
         // (WITH/EXPLAIN/comments make prefix checks unreliable). Shadow-table writes
         // performed later by virtual-table DDL must not become an affected-row receipt.
-        // All callers own the connection mutex; no other authorizer is installed here.
+        // In web_sandbox mode we ALSO enforce the sandbox authorizer during prepare AND
+        // restore the persistent sandbox authorizer immediately afterwards.
         let dml = Arc::new(AtomicBool::new(false));
         let observed = dml.clone();
         let command = Arc::new(AtomicBool::new(false));
         let observed_command = command.clone();
         conn.authorizer(Some(move |context: AuthContext<'_>| {
+            if web_sandbox
+                && sqlite_web_sandbox_auth_decision(&context) == Authorization::Deny
+            {
+                return Authorization::Deny;
+            }
             if context.accessor.is_none() {
                 match context.action {
                     AuthAction::Insert { table_name } | AuthAction::Delete { table_name }
@@ -83,8 +253,8 @@ fn sqlite_query_on_conn(conn: &Connection, sql: &str, max_rows: u32) -> Result<Q
         let started_parse = std::time::Instant::now();
         let prepared = conn.prepare(sql);
         let parse_ms = started_parse.elapsed().as_millis() as u64;
-        // Clear on prepare errors as well as success. Never leave a callback on the connection.
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        // Restore persistent web sandbox authorizer (or clear in desktop mode) on both Ok and Err.
+        restore_sqlite_authorizer(conn, web_sandbox);
         let mut stmt = prepared.map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
         let col_count = stmt.column_count();
@@ -186,12 +356,17 @@ impl Driver for SqliteDriver {
 
     async fn exec_statement_batch(&self, statements: crate::db::driver::StatementBatch) -> Result<u64, DbError> {
         let conn = self.conn.clone();
+        let web_sandbox = self.web_sandbox;
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.blocking_lock();
             let tx = conn.transaction().map_err(|e| DbError::QueryFailed(e.to_string()))?;
             let mut affected = 0u64;
             for s in statements {
-                affected += tx.execute(s?.as_str(), []).map_err(|e| DbError::QueryFailed(e.to_string()))? as u64;
+                let sql = s?;
+                if web_sandbox {
+                    assert_sqlite_web_sandbox_sql(sql.as_str())?;
+                }
+                affected += tx.execute(sql.as_str(), []).map_err(|e| DbError::QueryFailed(e.to_string()))? as u64;
             }
             tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
             Ok(affected)
@@ -207,11 +382,15 @@ impl Driver for SqliteDriver {
             return Ok(Vec::new());
         }
         let conn = self.conn.clone();
+        let web_sandbox = self.web_sandbox;
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.blocking_lock();
             let tx = conn.transaction().map_err(|e| DbError::QueryFailed(e.to_string()))?;
             let mut counts = Vec::with_capacity(validated.len());
             for (idx, (sql, expected)) in validated.iter().enumerate() {
+                if web_sandbox {
+                    assert_sqlite_web_sandbox_sql(sql.as_str())?;
+                }
                 let affected = tx
                     .execute(sql.as_str(), [])
                     .map_err(|e| DbError::QueryFailed(e.to_string()))? as u64;
@@ -338,8 +517,13 @@ impl Driver for SqliteDriver {
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {return Err(DbError::NotFound("closed connection".into()));}
         let conn=Connection::open_with_flags(&self.path,rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI)
             .map_err(|e|DbError::ConnectFailed(e.to_string()))?;
-        conn.pragma_update(None,"foreign_keys",true).map_err(|e|DbError::QueryFailed(e.to_string()))?;
-        Ok(Arc::new(Self{conn:Arc::new(Mutex::new(conn)),path:self.path.clone(),closed:std::sync::atomic::AtomicBool::new(false)}))
+        configure_sqlite_connection(&conn, self.web_sandbox)?;
+        Ok(Arc::new(Self{
+            conn:Arc::new(Mutex::new(conn)),
+            path:self.path.clone(),
+            web_sandbox:self.web_sandbox,
+            closed:std::sync::atomic::AtomicBool::new(false),
+        }))
     }
     async fn transaction_state(&self) -> Result<crate::db::query_session::TransactionState,DbError> {
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {return Err(DbError::NotFound("closed SQL session".into()));}
@@ -366,13 +550,14 @@ impl Driver for SqliteDriver {
         if cancel.is_cancelled() { return Err(DbError::Cancelled); }
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {return Err(DbError::NotFound("closed SQL session".into()));}
         let sql = sql.to_string();
+        let web_sandbox = self.web_sandbox;
         tokio::task::spawn_blocking(move || {
             if cancel.is_cancelled() { return Err(DbError::Cancelled); }
             let hook = cancel.clone();
             // A progress hook handles cancellation-before-execution too. Calling only
             // sqlite3_interrupt before a statement starts would lose that signal.
             conn.progress_handler(1000, Some(move || hook.is_cancelled()));
-            let result = sqlite_query_on_conn(&conn, &sql, max_rows);
+            let result = sqlite_query_on_conn(&conn, &sql, max_rows, web_sandbox);
             conn.progress_handler(0, None::<fn() -> bool>);
             if result.is_err() && cancel.is_cancelled() { Err(DbError::Cancelled) } else { result }
         }).await.map_err(|e| DbError::QueryFailed(e.to_string()))?
@@ -779,7 +964,7 @@ mod receipt_tests {
     use super::*;
 
     fn affected(conn: &Connection, sql: &str) -> Option<u64> {
-        sqlite_query_on_conn(conn, sql, 100).unwrap().rows_affected
+        sqlite_query_on_conn(conn, sql, 100, false).unwrap().rows_affected
     }
 
     #[test]
@@ -803,7 +988,7 @@ mod receipt_tests {
         assert_eq!(affected(&conn, "INSERT INTO search VALUES('hello')"), Some(1));
         assert_eq!(affected(&conn, "DROP TABLE search"), Some(0));
         assert_eq!(affected(&conn, "WITH values_to_add(id) AS (SELECT 3) INSERT INTO t SELECT id FROM values_to_add"), Some(1));
-        assert!(sqlite_query_on_conn(&conn, "INSERT invalid SQL", 10).is_err());
+        assert!(sqlite_query_on_conn(&conn, "INSERT invalid SQL", 10, false).is_err());
         assert_eq!(affected(&conn, "INSERT INTO t VALUES(4)"), Some(1));
     }
 
@@ -813,8 +998,23 @@ mod receipt_tests {
         conn.execute_batch("CREATE TABLE t(id INTEGER); CREATE TABLE audit(id INTEGER); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(new.id); INSERT INTO audit VALUES(new.id); END;").unwrap();
         assert_eq!(affected(&conn, "INSERT INTO t VALUES(1),(2)"), Some(2));
         assert_eq!(affected(&conn, "CREATE TABLE another(id INTEGER)"), Some(0));
-        let result = sqlite_query_on_conn(&conn, "SELECT count(*) FROM audit", 100).unwrap();
+        let result = sqlite_query_on_conn(&conn, "SELECT count(*) FROM audit", 100, false).unwrap();
         assert_eq!(result.rows_affected, None);
         assert_eq!(result.rows[0][0], serde_json::json!(4));
+    }
+
+    #[test]
+    fn web_sandbox_blocks_attach_file_vacuum_into_and_load_extension() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_sqlite_connection(&conn, true).unwrap();
+        assert!(sqlite_query_on_conn(&conn, "ATTACH DATABASE '/tmp/evil.db' AS e", 10, true).is_err());
+        assert!(sqlite_query_on_conn(&conn, "ATTACH DATABASE ('/tmp/' || 'evil.db') AS e", 10, true).is_err());
+        assert!(sqlite_query_on_conn(&conn, "VACUUM INTO '/tmp/evil_vac.db'", 10, true).is_err());
+        assert!(sqlite_query_on_conn(&conn, "VACUUM main /* c */ INTO '/tmp/evil_vac.db'", 10, true).is_err());
+        assert!(sqlite_query_on_conn(&conn, "SELECT load_extension('foo')", 10, true).is_err());
+        // Legitimate :memory: attach and plain VACUUM remain allowed.
+        sqlite_query_on_conn(&conn, "ATTACH DATABASE ':memory:' AS aux_mem", 10, true).unwrap();
+        sqlite_query_on_conn(&conn, "VACUUM", 10, true).unwrap();
+        sqlite_query_on_conn(&conn, "SELECT 'VACUUM INTO' AS s", 10, true).unwrap();
     }
 }

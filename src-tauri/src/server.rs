@@ -578,6 +578,8 @@ fn user_delete(st: &AppState, args: &Value, actor: &User) -> Response {
             st.conns.remove_large_values_for_owner(id);
             st.conns.remove_schema_diffs_for_owner(id);
             st.conns.remove_operations_for_owner(id);
+            crate::db::data_compare::global_store().remove_for_owner(id);
+            crate::db::transfer_runner::transfer_plans().remove_for_owner(id);
             st.sql_lib_watchers.stop(&id.to_string());
             revoke_user_mcp(st, id);
             let detached_to_cancel = st
@@ -1131,16 +1133,41 @@ fn validate_and_sanitize_web_file_db(
     Ok(())
 }
 
+fn validate_web_ssh_connect_args(args: &SshConnectArgs) -> Result<(), InvokeError> {
+    if matches!(args.auth, crate::ssh::conn::AuthMethod::KeyFile { .. }) {
+        return Err(InvokeError::structured(
+            "Server filesystem SSH keyFile auth is disabled in web server mode",
+            "Unsupported",
+            json!({}),
+        ));
+    }
+    if args
+        .jump
+        .as_ref()
+        .is_some_and(|j| matches!(j.auth, crate::ssh::conn::AuthMethod::KeyFile { .. }))
+    {
+        return Err(InvokeError::structured(
+            "Server filesystem SSH keyFile auth in jump host is disabled in web server mode",
+            "Unsupported",
+            json!({}),
+        ));
+    }
+    Ok(())
+}
+
 /// Web Server connection redlines (`WU-02` §4):
-/// 1. Reject server host filesystem TLS cert/key paths (`ca_cert_path`, `client_cert_path`, `client_key_path`).
-/// 2. Reject `custom_jdbc_jars`, `custom_jdbc_url`, `custom_jdbc_class`, and `driver_profile == "custom_jdbc"`.
-/// 3. Constrain `sqlite`/`duckdb` to `:memory:` or per-user `cap-std` sandbox (blocking `catio.db` and setting DuckDB `web_sandbox`).
-/// 4. Enforce SSH/Proxy transport redlines (`validate_and_sanitize_web_transport`).
+/// 1. Mark `args.web_sandbox = true` for all engines so drivers apply defense-in-depth guards.
+/// 2. Reject server host filesystem TLS cert/key paths (`ca_cert_path`, `client_cert_path`, `client_key_path`).
+/// 3. Sanitize `args.options` against host file reads / sockets / local_infile / init commands.
+/// 4. Reject custom JDBC, embedded/local JDBC profiles (`h2`, `access`, etc.), and JDBC URL parameter injection.
+/// 5. Constrain `sqlite`/`duckdb` to `:memory:` or per-user `cap-std` sandbox (blocking `catio.db` and setting `web_sandbox`).
+/// 6. Enforce SSH/Proxy transport redlines (`validate_and_sanitize_web_transport`).
 fn validate_and_sanitize_web_connect_args(
     st: &AppState,
     actor: &User,
     args: &mut ConnectArgs,
 ) -> Result<(), InvokeError> {
+    args.web_sandbox = true;
     if args.ca_cert_path.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
         || args.client_cert_path.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
         || args.client_key_path.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
@@ -1150,19 +1177,8 @@ fn validate_and_sanitize_web_connect_args(
         )
         .into());
     }
-    if !args.custom_jdbc_jars.is_empty()
-        || args.custom_jdbc_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
-        || args.custom_jdbc_class.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
-        || args
-            .driver_profile
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("custom_jdbc"))
-    {
-        return Err(DbError::Unsupported(
-            "Custom JDBC URLs and server JAR paths are disabled in web server mode".into(),
-        )
-        .into());
-    }
+    crate::db::driver::validate_web_sandbox_options(args.options.as_deref())?;
+    crate::db::driver::validate_web_sandbox_jdbc(args)?;
     validate_and_sanitize_web_file_db(st, actor, args)?;
     validate_and_sanitize_web_transport(st, actor, &args.host, args.port, &mut args.transport)?;
     Ok(())
@@ -1216,7 +1232,11 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             register_managed_transport_port(st, actor, &managed);
             let drv: Arc<dyn driver::Driver> = Arc::new(managed);
             let version = drv.test().await?;
-            commands::run_init_script(drv.as_ref(), &a).await?;
+            if let Err(err) = commands::run_init_script(drv.as_ref(), &a).await {
+                drv.close();
+                drop(drv);
+                return Err(err.into());
+            }
             let caps = drv.capabilities();
             let id = WEB_CONN_IDS.next();
             let liveness_sink: Arc<dyn crate::events::EventSink> = Arc::new(
@@ -1268,7 +1288,12 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
                 .and_then(Value::as_u64)
                 .ok_or("`durationSecs` required")?;
             let reason = opt_str(&args, "reason").map(str::to_string);
-            to_json_val(conns.unlock_writes(conn_id, duration_secs, reason).await?)
+            let password = opt_str(&args, "password").map(str::to_string);
+            to_json_val(
+                conns
+                    .unlock_writes_with_password(conn_id, duration_secs, reason, password)
+                    .await?,
+            )
         }
         "db_lock_writes" => {
             let conn_id = require(&args, "connId")?;
@@ -1548,8 +1573,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         "db_apply_edits" => {
             let conn_id = require(&args, "connId")?;
             let reqs: Vec<EditRequest> = from_arg(&args, "reqs")?;
-            let target_schema = reqs.first().and_then(|r| r.schema.as_deref());
-            conns.assert_write_allowed(conn_id, "apply grid edits", target_schema).await?;
+            commands::assert_edits_write_allowed(conns, conn_id, &reqs).await?;
             let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
             let started = Instant::now();
             let affected = crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await?;
@@ -1931,10 +1955,12 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         // ── SSH connection lifecycle (HTTP request/response; terminals stream over /ws) ──
         "ssh_test" => {
             let a: SshConnectArgs = from_arg(&args, "args")?;
+            validate_web_ssh_connect_args(&a)?;
             to_json_val(test_connection(a).await)
         }
         "ssh_connect" => {
             let a: SshConnectArgs = from_arg(&args, "args")?;
+            validate_web_ssh_connect_args(&a)?;
             let dir = user_data_dir(st, actor); // per-user known_hosts
             let _ = std::fs::create_dir_all(&dir);
             let (handle, fingerprint, forwarded, jump, host_key_trusted, disconnected) =
@@ -2214,7 +2240,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
                 .into());
             }
             let root = user_data_dir(st, actor).join("sql_library");
-            to_json_val(crate::db::sql_library::list_library(&root)?)
+            to_json_val(crate::db::sql_library::list_library_with_label(&root, Some("sql_library"))?)
         }
         "db_sql_lib_save_file" => {
             if opt_str(&args, "dir").is_some() {
@@ -2300,9 +2326,10 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let sink: Arc<dyn EventSink> = Arc::new(
                 crate::server_ws::OwnedWsEventSink::new(st.ws.clone(), scope.clone()),
             );
-            let status = st.sql_lib_watchers.watch(
+            let status = st.sql_lib_watchers.watch_with_label(
                 scope,
                 root,
+                Some("sql_library".into()),
                 sink,
                 Duration::from_millis(250),
             )?;

@@ -101,6 +101,10 @@ pub struct SqlParsingOptions {
     pub supports_mssql_go: bool,
     /// SQL Server (T-SQL) 支持 `[identifier]` 方括号标识符。
     pub supports_bracket_identifiers: bool,
+    /// PostgreSQL 支持嵌套块注释 `/* outer /* inner */ outer */`。
+    pub supports_nested_block_comments: bool,
+    /// PostgreSQL 支持 `E'...'` / `e'...'` 扩展反斜杠转义字符串。
+    pub supports_pg_escape_strings: bool,
 }
 
 impl SqlParsingOptions {
@@ -111,6 +115,8 @@ impl SqlParsingOptions {
             supports_oracle_q_quotes: matches!(db_type, DatabaseType::Jdbc),
             supports_mssql_go: matches!(db_type, DatabaseType::Sqlserver),
             supports_bracket_identifiers: matches!(db_type, DatabaseType::Sqlserver),
+            supports_nested_block_comments: matches!(db_type, DatabaseType::Postgres),
+            supports_pg_escape_strings: matches!(db_type, DatabaseType::Postgres),
         }
     }
 
@@ -121,6 +127,8 @@ impl SqlParsingOptions {
             supports_oracle_q_quotes: matches!(dialect, SqlDialect::Oracle | SqlDialect::Generic),
             supports_mssql_go: matches!(dialect, SqlDialect::Sqlserver),
             supports_bracket_identifiers: matches!(dialect, SqlDialect::Sqlserver),
+            supports_nested_block_comments: matches!(dialect, SqlDialect::Postgres),
+            supports_pg_escape_strings: matches!(dialect, SqlDialect::Postgres),
         }
     }
 }

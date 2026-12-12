@@ -30,6 +30,8 @@ use crate::events::EventSink;
 static QUERY_IDS: crate::db::ids::IdGen = crate::db::ids::IdGen::new("query");
 
 /// Non-secret connection descriptor retained for `db_connection_parameters`, keepalive, and idle teardown.
+/// Also holds an in-memory-only SHA-256 verification digest of the connect-time password (never logged,
+/// persisted, or serialized; zeroed on Drop / disconnect) for `db_unlock_writes` confirmation.
 struct ConnectionMeta {
     db_type: DatabaseType,
     driver_profile: Option<String>,
@@ -39,6 +41,8 @@ struct ConnectionMeta {
     database: Option<String>,
     ssl: bool,
     ssl_mode: Option<String>,
+    password_sha256: Option<[u8; 32]>,
+    require_password_on_unlock: bool,
     last_activity: Arc<parking_lot::Mutex<Instant>>,
     liveness_sink: Option<Arc<dyn EventSink>>,
     watchdog: Option<tokio::task::JoinHandle<()>>,
@@ -46,6 +50,9 @@ struct ConnectionMeta {
 
 impl Drop for ConnectionMeta {
     fn drop(&mut self) {
+        if let Some(ref mut digest) = self.password_sha256 {
+            digest.fill(0);
+        }
         if let Some(handle) = self.watchdog.take() {
             handle.abort();
         }
@@ -124,6 +131,7 @@ impl ConnManager {
         let db_type = driver.db_type();
         let synthetic = ConnectArgs {
             db_type,
+            database: config.default_database.clone(),
             read_only: config.read_only,
             is_production: config.is_production,
             production_databases: config.production_databases.clone(),
@@ -221,6 +229,9 @@ impl ConnManager {
                             if let Some(ops) = weak_operations.upgrade() {
                                 ops.cancel_for_connection(&conn_id);
                             }
+                            crate::db::data_compare::global_store().remove_for_connection(&conn_id);
+                            crate::db::transfer_runner::transfer_plans()
+                                .remove_for_connection(&conn_id);
                             let removed = conns_arc.lock().await.remove(&conn_id);
                             running.cancel_connection(&conn_id);
                             running.cancel_connection(&format!("metadata:{conn_id}"));
@@ -274,6 +285,18 @@ impl ConnManager {
             None
         };
 
+        let password_sha256 = args
+            .secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|pw| {
+                let d = ring::digest::digest(&ring::digest::SHA256, pw.as_bytes());
+                let mut out = [0u8; 32];
+                out.copy_from_slice(d.as_ref());
+                out
+            });
+        let require_password_on_unlock = !args.save_password && password_sha256.is_some();
+
         let meta = ConnectionMeta {
             db_type: args.db_type,
             driver_profile: args.driver_profile.clone(),
@@ -283,6 +306,8 @@ impl ConnManager {
             database: args.database.clone(),
             ssl: args.ssl,
             ssl_mode: args.ssl_mode.clone(),
+            password_sha256,
+            require_password_on_unlock,
             last_activity,
             liveness_sink,
             watchdog,
@@ -329,12 +354,45 @@ impl ConnManager {
         duration_secs: u64,
         reason: Option<String>,
     ) -> Result<WriteUnlockState, DbError> {
+        self.unlock_writes_with_password(id, duration_secs, reason, None)
+            .await
+    }
+
+    /// Grant a temporary write unlock, verifying `password` in constant time against the
+    /// in-memory SHA-256 digest captured at connect time whenever a password is supplied or
+    /// required (`save_password == false` with a non-empty connect password).
+    pub async fn unlock_writes_with_password(
+        &self,
+        id: &str,
+        duration_secs: u64,
+        reason: Option<String>,
+        password: Option<String>,
+    ) -> Result<WriteUnlockState, DbError> {
         let state = self
             .safety
             .lock()
             .get(id)
             .cloned()
             .ok_or_else(|| DbError::NotFound(id.to_string()))?;
+        let (expected_digest, require_pw) = {
+            let metas = self.meta.lock();
+            match metas.get(id) {
+                Some(m) => (m.password_sha256, m.require_password_on_unlock),
+                None => (None, false),
+            }
+        };
+        if let Some(expected) = expected_digest {
+            if let Some(pw) = password.as_deref() {
+                let actual = ring::digest::digest(&ring::digest::SHA256, pw.as_bytes());
+                #[allow(deprecated)]
+                let eq = ring::constant_time::verify_slices_are_equal(actual.as_ref(), &expected);
+                if eq.is_err() {
+                    return Err(DbError::AuthFailed);
+                }
+            } else if require_pw {
+                return Err(DbError::AuthFailed);
+            }
+        }
         state.unlock(duration_secs, reason)
     }
 
@@ -515,7 +573,10 @@ impl ConnManager {
         self.schema_diffs.remove_for_connection(id);
         // Deterministically cancel all active data jobs bound to this connection (WU-13).
         self.operations.cancel_for_connection(id);
-        // Dropping ConnectionMeta aborts any keepalive/idle watchdog immediately.
+        // Deterministically purge cached Data Compare snapshots & Transfer plans referencing this connection.
+        crate::db::data_compare::global_store().remove_for_connection(id);
+        crate::db::transfer_runner::transfer_plans().remove_for_connection(id);
+        // Dropping ConnectionMeta aborts any keepalive/idle watchdog and zeroes password digest immediately.
         self.meta.lock().remove(id);
 
         let driver = {

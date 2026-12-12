@@ -40,6 +40,8 @@ pub const MAX_UNLOCK_DURATION_SECS: u64 = 24 * 60 * 60;
 pub struct ConnectionSafetyConfig {
     pub read_only: bool,
     pub is_production: bool,
+    #[serde(default)]
+    pub default_database: Option<String>,
     pub production_databases: Vec<String>,
     pub connect_timeout_secs: Option<u64>,
     pub query_timeout_secs: Option<u64>,
@@ -55,6 +57,12 @@ impl ConnectionSafetyConfig {
         Self {
             read_only: args.read_only,
             is_production: args.is_production,
+            default_database: args
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             production_databases: args
                 .production_databases
                 .iter()
@@ -160,11 +168,23 @@ impl ConnectionSafetyState {
     }
 
     /// True if read-only protection applies to the connection or the targeted namespace/database.
+    /// When `namespace` is `None`/empty, falls back to `default_database` so `production_databases`
+    /// cannot be silently bypassed by calls omitting an explicit namespace.
     pub fn is_read_only_effective(&self, namespace: Option<&str>) -> bool {
         if self.config.read_only {
             return true;
         }
-        if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        let target_ns = namespace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config
+                    .default_database
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(ns) = target_ns {
             if self
                 .config
                 .production_databases
