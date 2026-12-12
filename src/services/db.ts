@@ -2085,3 +2085,164 @@ export async function applyTableAlter(
   invalidateSchemaCache(connId, schema ? { schema } : {})
   return res
 }
+
+// ---- WU-12: Batch multi-table streaming Data Compare & truncation-safe sync ----
+
+export interface BatchCompareTableSpec {
+  sourceTable: string
+  targetTable?: string
+  keyColumns?: string[]
+  ignoredColumns?: string[]
+  columnMappings?: Record<string, string>
+}
+
+export interface BatchCompareRequest {
+  sourceConnId: string
+  sourceSchema: string
+  targetConnId: string
+  targetSchema: string
+  tables: BatchCompareTableSpec[]
+  ignoredColumns?: string[]
+  rowBudget?: number
+  batchSize?: number
+  maxDiffPreviewRows?: number
+}
+
+export type RowDiffKind = 'insert' | 'update' | 'delete'
+
+export interface RowDiffItem {
+  id: string
+  kind: RowDiffKind
+  keyValues: unknown[]
+  keyBinaryIndices?: number[]
+  sourceRow?: unknown[]
+  targetRow?: unknown[]
+  sourceBinaryCols?: number[]
+  targetBinaryCols?: number[]
+  changedColumns?: number[]
+}
+
+export interface TableCompareSummary {
+  tableId: string
+  sourceTable: string
+  targetTable: string
+  keyColumns: string[]
+  targetKeyColumns: string[]
+  keyKind: 'primary_key' | 'unique_index' | 'custom_unverified' | 'none' | string
+  comparedColumns: string[]
+  targetColumns: string[]
+  ignoredColumns: string[]
+  unmatchedIgnoredColumns: string[]
+  sourceRowsRead: number
+  targetRowsRead: number
+  sourceTruncated: boolean
+  targetTruncated: boolean
+  syncEligible: boolean
+  truncationReason?: string | null
+  syncIneligibleReason?: string | null
+  insertCount: number
+  updateCount: number
+  deleteCount: number
+  unchangedCount: number
+  rows: RowDiffItem[]
+  previewRowsTruncated: boolean
+  error?: string | null
+}
+
+export interface BatchCompareResult {
+  compareId: string
+  operationId: string
+  sourceConnId: string
+  sourceSchema: string
+  sourceDialect: string
+  targetConnId: string
+  targetSchema: string
+  targetDialect: string
+  rowBudget: number
+  tables: TableCompareSummary[]
+  unmatchedIgnoredColumns: string[]
+  totalInserts: number
+  totalUpdates: number
+  totalDeletes: number
+  anyTruncated: boolean
+  durationMs: number
+}
+
+export interface TableSyncSelection {
+  tableId: string
+  rowIds?: string[]
+  includeInserts?: boolean
+  includeUpdates?: boolean
+  includeDeletes?: boolean
+}
+
+export interface DataCompareSyncSelection {
+  tables: TableSyncSelection[]
+}
+
+export interface DataCompareSyncSqlResult {
+  compareId: string
+  targetConnId: string
+  targetSchema: string
+  statements: string[]
+  sql: string
+  insertCount: number
+  updateCount: number
+  deleteCount: number
+  selectedTables: string[]
+}
+
+export interface DataCompareSyncApplyResult {
+  compareId: string
+  operationId: string
+  targetConnId: string
+  targetSchema: string
+  executedStatements: number
+  affectedRows: number
+  insertCount: number
+  updateCount: number
+  deleteCount: number
+  selectedTables: string[]
+  durationMs: number
+}
+
+export async function dataCompareBatch(
+  req: BatchCompareRequest,
+  operationId?: string,
+): Promise<BatchCompareResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Batch data compare requires an active backend')
+  }
+  return rpc<BatchCompareResult>('db_data_compare_batch', {
+    req,
+    ...(operationId ? { operationId } : {}),
+  })
+}
+
+export async function buildDataCompareSyncSql(
+  compareId: string,
+  selection?: DataCompareSyncSelection,
+): Promise<DataCompareSyncSqlResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Building data compare sync SQL requires an active backend')
+  }
+  return rpc<DataCompareSyncSqlResult>('db_build_data_compare_sync_sql', {
+    compareId,
+    ...(selection ? { selection } : {}),
+  })
+}
+
+export async function applyDataCompareSync(
+  compareId: string,
+  selection?: DataCompareSyncSelection,
+  operationId?: string,
+): Promise<DataCompareSyncApplyResult> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Applying data compare sync requires an active backend')
+  }
+  return rpc<DataCompareSyncApplyResult>('db_apply_data_compare_sync', {
+    compareId,
+    ...(selection ? { selection } : {}),
+    ...(operationId ? { operationId } : {}),
+  })
+}

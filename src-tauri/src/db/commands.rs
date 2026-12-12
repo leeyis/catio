@@ -2949,3 +2949,66 @@ pub async fn db_apply_table_alter(
 ) -> Result<crate::db::sql::table_alter::DdlApplyResult, DbError> {
     apply_table_alter_core(&conn_id, &schema, &table, &plan, &expected_fingerprint, &mgr).await
 }
+
+// ── WU-12: Batch multi-table streaming Data Compare & truncation-safe sync ───
+
+#[tauri::command]
+pub async fn db_data_compare_batch(
+    req: crate::db::data_compare::BatchCompareRequest,
+    operation_id: Option<String>,
+    app: tauri::AppHandle,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::data_compare::BatchCompareResult, DbError> {
+    let history_dir = app_data_dir(&app).ok();
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app));
+    crate::db::data_compare::run_batch_compare_core(
+        &mgr,
+        None,
+        req,
+        operation_id,
+        history_dir,
+        Some(sink),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn db_build_data_compare_sync_sql(
+    compare_id: String,
+    selection: Option<crate::db::data_compare::DataCompareSyncSelection>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::data_compare::DataCompareSyncSqlResult, DbError> {
+    crate::db::data_compare::build_data_compare_sync_sql_core(
+        &mgr,
+        None,
+        true,
+        &compare_id,
+        selection,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn db_apply_data_compare_sync(
+    compare_id: String,
+    selection: Option<crate::db::data_compare::DataCompareSyncSelection>,
+    operation_id: Option<String>,
+    app: tauri::AppHandle,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::data_compare::DataCompareSyncApplyResult, DbError> {
+    let history_dir = app_data_dir(&app).ok();
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app));
+    crate::db::data_compare::apply_data_compare_sync_core(
+        &mgr,
+        None,
+        true,
+        &compare_id,
+        selection,
+        operation_id,
+        history_dir,
+        Some(sink),
+    )
+    .await
+}

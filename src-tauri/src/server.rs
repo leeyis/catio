@@ -2610,6 +2610,92 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             )
         }
 
+        // ── WU-12: Batch multi-table streaming Data Compare & truncation-safe sync ─
+        "db_data_compare_batch" => {
+            let req: crate::db::data_compare::BatchCompareRequest = from_arg(&args, "req")?;
+            // Defense-in-depth ownership check on nested `req.sourceConnId` & `req.targetConnId`.
+            if !owns_resource(&st.conn_owners, &req.source_conn_id, actor)
+                || !owns_resource(&st.conn_owners, &req.target_conn_id, actor)
+            {
+                return Err(InvokeError::not_found());
+            }
+            let op_id = opt_str(&args, "operationId").map(str::to_string);
+            let user_dir = user_data_dir(st, actor);
+            let sink: Arc<dyn crate::events::EventSink> = Arc::new(
+                crate::server_ws::OwnedWsEventSink::new(st.ws.clone(), actor.id.to_string()),
+            );
+            let res = crate::db::data_compare::run_batch_compare_core(
+                conns,
+                Some(actor.id),
+                req,
+                op_id,
+                Some(user_dir),
+                Some(sink),
+            )
+            .await?;
+            to_json_val(res)
+        }
+        "db_build_data_compare_sync_sql" => {
+            let compare_id = require(&args, "compareId")?;
+            let (src_cid, tgt_cid, _tgt_schema) = crate::db::data_compare::global_store()
+                .compare_connections(compare_id, Some(actor.id), actor.is_admin)?;
+            if !owns_resource(&st.conn_owners, &src_cid, actor)
+                || !owns_resource(&st.conn_owners, &tgt_cid, actor)
+            {
+                return Err(InvokeError::not_found());
+            }
+            let selection: Option<crate::db::data_compare::DataCompareSyncSelection> =
+                match args.get("selection") {
+                    Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone()).map_err(estr)?),
+                    _ => None,
+                };
+            let res = crate::db::data_compare::build_data_compare_sync_sql_core(
+                conns,
+                Some(actor.id),
+                actor.is_admin,
+                compare_id,
+                selection,
+            )
+            .await?;
+            to_json_val(res)
+        }
+        "db_apply_data_compare_sync" => {
+            let compare_id = require(&args, "compareId")?;
+            let (src_cid, tgt_cid, tgt_schema) = crate::db::data_compare::global_store()
+                .compare_connections(compare_id, Some(actor.id), actor.is_admin)?;
+            if !owns_resource(&st.conn_owners, &src_cid, actor)
+                || !owns_resource(&st.conn_owners, &tgt_cid, actor)
+            {
+                return Err(InvokeError::not_found());
+            }
+            // Command-level WU-02 read-only gate before entering apply core.
+            conns
+                .assert_write_allowed(&tgt_cid, "apply data compare sync", Some(&tgt_schema))
+                .await?;
+            let selection: Option<crate::db::data_compare::DataCompareSyncSelection> =
+                match args.get("selection") {
+                    Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone()).map_err(estr)?),
+                    _ => None,
+                };
+            let op_id = opt_str(&args, "operationId").map(str::to_string);
+            let user_dir = user_data_dir(st, actor);
+            let sink: Arc<dyn crate::events::EventSink> = Arc::new(
+                crate::server_ws::OwnedWsEventSink::new(st.ws.clone(), actor.id.to_string()),
+            );
+            let res = crate::db::data_compare::apply_data_compare_sync_core(
+                conns,
+                Some(actor.id),
+                actor.is_admin,
+                compare_id,
+                selection,
+                op_id,
+                Some(user_dir),
+                Some(sink),
+            )
+            .await?;
+            to_json_val(res)
+        }
+
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }

@@ -363,7 +363,11 @@ pub fn run() {
             db::commands::db_preview_create_table,
             db::commands::db_apply_create_table,
             db::commands::db_preview_table_alter,
-            db::commands::db_apply_table_alter
+            db::commands::db_apply_table_alter,
+            // ── WU-12: Batch multi-table streaming Data Compare ──────────────
+            db::commands::db_data_compare_batch,
+            db::commands::db_build_data_compare_sync_sql,
+            db::commands::db_apply_data_compare_sync
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

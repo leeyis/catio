@@ -1133,6 +1133,156 @@ function createRpcHandler() {
           fingerprint: 'fp-orders-v2',
           warnings: [],
         }
+      case 'db_data_compare_batch': {
+        const req = args.req || {}
+        const budget = Number(req.rowBudget || 50000)
+        const truncated = budget <= 5000
+        const ignored = Array.isArray(req.ignoredColumns) ? req.ignoredColumns : []
+        const unmatched = ignored.filter(c => c === 'ghost_col')
+        return {
+          compareId: 'dcmp_0123456789abcdef0123456789abcdef',
+          operationId: String(args.operationId || 'op_cmp_verify_1'),
+          sourceConnId: String(req.sourceConnId || 'conn-prod-pg'),
+          sourceSchema: String(req.sourceSchema || 'public'),
+          sourceDialect: 'postgres',
+          targetConnId: String(req.targetConnId || 'conn-prod-pg'),
+          targetSchema: String(req.targetSchema || 'public'),
+          targetDialect: 'postgres',
+          rowBudget: budget,
+          unmatchedIgnoredColumns: unmatched,
+          totalInserts: 1,
+          totalUpdates: 2,
+          totalDeletes: 1,
+          anyTruncated: truncated,
+          durationMs: 18,
+          tables: [
+            {
+              tableId: 'orders',
+              sourceTable: 'orders',
+              targetTable: 'orders',
+              keyColumns: ['id'],
+              targetKeyColumns: ['id'],
+              keyKind: 'primary_key',
+              comparedColumns: ['id', 'status', 'amount', 'receipt_blob'],
+              targetColumns: ['id', 'status', 'amount', 'receipt_blob'],
+              ignoredColumns: ignored.filter(c => c !== 'ghost_col'),
+              unmatchedIgnoredColumns: unmatched,
+              sourceRowsRead: truncated ? 5000 : 1200,
+              targetRowsRead: truncated ? 5000 : 1200,
+              sourceTruncated: truncated,
+              targetTruncated: false,
+              syncEligible: !truncated,
+              truncationReason: truncated
+                ? 'Table orders (source) exceeded row budget (5000 rows); sync SQL generation and writes are refused'
+                : null,
+              syncIneligibleReason: truncated
+                ? 'Table orders (source) exceeded row budget (5000 rows); sync SQL generation and writes are refused'
+                : null,
+              insertCount: 1,
+              updateCount: 1,
+              deleteCount: 1,
+              unchangedCount: truncated ? 4997 : 1197,
+              previewRowsTruncated: false,
+              error: null,
+              rows: [
+                {
+                  id: 'insert:0',
+                  kind: 'insert',
+                  keyValues: [904220],
+                  sourceRow: [904220, 'paid', 480.0, '0xdeadbeef'],
+                  sourceBinaryCols: [3],
+                  changedColumns: [0, 1, 2, 3],
+                },
+                {
+                  id: 'update:0',
+                  kind: 'update',
+                  keyValues: [904218],
+                  sourceRow: [904218, 'paid', 1320.0, '0xdeadbeef'],
+                  targetRow: [904218, 'pending', 1280.0, '0xdeadbeef'],
+                  sourceBinaryCols: [3],
+                  targetBinaryCols: [],
+                  changedColumns: [1, 2, 3],
+                },
+                {
+                  id: 'delete:0',
+                  kind: 'delete',
+                  keyValues: [904200],
+                  targetRow: [904200, 'void', 15.0, '0x00'],
+                  targetBinaryCols: [3],
+                  changedColumns: [0, 1, 2, 3],
+                },
+              ],
+            },
+            {
+              tableId: 'customers',
+              sourceTable: 'customers',
+              targetTable: 'customers',
+              keyColumns: ['email'],
+              targetKeyColumns: ['email'],
+              keyKind: 'unique_index',
+              comparedColumns: ['email', 'name'],
+              targetColumns: ['email', 'name'],
+              ignoredColumns: [],
+              unmatchedIgnoredColumns: [],
+              sourceRowsRead: 420,
+              targetRowsRead: 420,
+              sourceTruncated: false,
+              targetTruncated: false,
+              syncEligible: !truncated,
+              truncationReason: truncated ? 'Batch truncated' : null,
+              syncIneligibleReason: null,
+              insertCount: 0,
+              updateCount: 1,
+              deleteCount: 0,
+              unchangedCount: 419,
+              previewRowsTruncated: false,
+              error: null,
+              rows: [
+                {
+                  id: 'update:0',
+                  kind: 'update',
+                  keyValues: ['ada@example.com'],
+                  sourceRow: ['ada@example.com', 'Ada Lovelace'],
+                  targetRow: ['ada@example.com', 'Ada'],
+                  changedColumns: [1],
+                },
+              ],
+            },
+          ],
+        }
+      }
+      case 'db_build_data_compare_sync_sql':
+        return {
+          compareId: String(args.compareId || 'dcmp_0123456789abcdef0123456789abcdef'),
+          targetConnId: 'conn-prod-pg',
+          targetSchema: 'public',
+          statements: [
+            'INSERT INTO "public"."orders" ("id", "status", "amount", "receipt_blob") VALUES (904220, \'paid\', 480, decode(\'deadbeef\', \'hex\'));',
+            'UPDATE "public"."orders" SET "status" = \'paid\', "amount" = 1320, "receipt_blob" = decode(\'deadbeef\', \'hex\') WHERE "id" = 904218;',
+          ],
+          sql: [
+            'INSERT INTO "public"."orders" ("id", "status", "amount", "receipt_blob") VALUES (904220, \'paid\', 480, decode(\'deadbeef\', \'hex\'));',
+            'UPDATE "public"."orders" SET "status" = \'paid\', "amount" = 1320, "receipt_blob" = decode(\'deadbeef\', \'hex\') WHERE "id" = 904218;',
+          ].join('\n'),
+          insertCount: 1,
+          updateCount: 1,
+          deleteCount: 0,
+          selectedTables: ['orders'],
+        }
+      case 'db_apply_data_compare_sync':
+        return {
+          compareId: String(args.compareId || 'dcmp_0123456789abcdef0123456789abcdef'),
+          operationId: String(args.operationId || 'op_cmp_apply_1'),
+          targetConnId: 'conn-prod-pg',
+          targetSchema: 'public',
+          executedStatements: 2,
+          affectedRows: 2,
+          insertCount: 1,
+          updateCount: 1,
+          deleteCount: 0,
+          selectedTables: ['orders'],
+          durationMs: 14,
+        }
       default:
         return null
     }
@@ -3598,6 +3748,136 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       }
       await page.locator('[data-testid="create-object-modal"] button:has(svg[data-icon="x"])').first().click()
       await page.waitForSelector('[data-testid="create-object-modal"]', { state: 'hidden', timeout: 5000 })
+    }
+
+    // Step 3i (wave2-compare · WU-12): Verify batch multi-table streaming Data Compare pane,
+    // strict absence of prototype #btn-cmp-trunc demo button (§0.2B #9), multi-table switching,
+    // field mapping modal, export SQL modal, real backend truncation fuse locking sync, and
+    // <select> arrows + checkboxes + zero stripes + WCAG contrast across Dawn/Amber/Grove.
+    const runWave2Compare = suite === 'wave2-compare' || suite === 'wave2' || suite === 'all'
+    if (runWave2Compare) {
+      // ① Open Data Compare from `public` schema context menu
+      const pubSchema = page.locator('[data-testid="schema-node:public"]')
+      await pubSchema.waitFor({ state: 'visible', timeout: 5000 })
+      await pubSchema.click({ button: 'right' })
+      await page.waitForSelector('[data-testid="wb-compare"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="wb-compare"]').click()
+      await page.waitForSelector('[data-testid="compare-pane"]', { state: 'visible', timeout: 5000 })
+
+      // ② Hard §0.2B #9 check: prototype demo button `#btn-cmp-trunc` MUST NOT exist in DOM!
+      const forbiddenDemoBtn = await page.locator('#btn-cmp-trunc').count()
+      if (forbiddenDemoBtn > 0) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-compare] §0.2B #9 violation: forbidden prototype button #btn-cmp-trunc found in production DOM`)
+      }
+
+      // ③ Verify swap direction works cleanly when schemas differ
+      await page.locator('[data-testid="cmp-tgt-schema"]').selectOption('reporting')
+      const dirBefore = (await page.locator('[data-testid="cmp-dir-label"]').textContent())?.trim()
+      await page.locator('[data-testid="cmp-swap-btn"]').click()
+      const dirAfter = (await page.locator('[data-testid="cmp-dir-label"]').textContent())?.trim()
+      if (dirBefore === dirAfter) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-compare:swap] direction label did not update after swap ("${dirBefore}")`)
+      }
+      await page.locator('[data-testid="cmp-swap-btn"]').click()
+      await page.locator('[data-testid="cmp-tgt-schema"]').selectOption('public')
+
+      // ④ Run batch compare at 50,000 budget -> verify multi-table switching, filters, & UI invariants
+      await page.locator('[data-testid="cmp-run-btn"]').click()
+      await page.waitForSelector('[data-testid="cmp-diff-table"]', { state: 'visible', timeout: 5000 })
+
+      const cmpMainInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...cmpMainInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-compare:main] ${f}`))
+      agg.selectArrowsMissing += cmpMainInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += cmpMainInv.metrics.fallbackIcons
+      agg.leftStripes += cmpMainInv.metrics.leftStripes
+      agg.wcagFailures += cmpMainInv.metrics.wcagFailures
+
+      // Switch between `customers` and `orders` tables in left list
+      await page.locator('[data-testid="cmp-table-item:customers"]').click()
+      await page.locator('[data-testid="cmp-diff-table"]', { hasText: 'Ada Lovelace' }).waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="cmp-table-item:orders"]').click()
+      await page.locator('[data-testid="cmp-diff-table"]', { hasText: '904218' }).waitFor({ state: 'visible', timeout: 5000 })
+
+      // Open Field Mapping modal -> verify backdrop luminance + <select> arrows + checkboxes inside modal
+      await page.locator('[data-testid="cmp-mapping-btn"]').click()
+      await page.waitForSelector('[data-testid="cmp-field-mapping-modal"]', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('[data-testid="cmp-map-col:id"]', { state: 'visible', timeout: 5000 })
+      const mappingInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...mappingInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-compare:mapping-modal] ${f}`))
+      agg.selectArrowsMissing += mappingInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += mappingInv.metrics.fallbackIcons
+      agg.leftStripes += mappingInv.metrics.leftStripes
+      agg.wcagFailures += mappingInv.metrics.wcagFailures
+      await page.locator('[data-testid="cmp-field-mapping-modal"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="cmp-field-mapping-modal"]', { state: 'hidden', timeout: 5000 })
+
+      // Open Export SQL modal -> verify SQL preview & backdrop luminance
+      await page.locator('[data-testid="cmp-export-sql-btn"]').click()
+      await page.waitForSelector('[data-testid="cmp-sql-modal"]', { state: 'visible', timeout: 5000 })
+      const sqlModalInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: true,
+        expectCheckbox: false,
+        expectEngineGlyph: false,
+        expectSelects: false,
+        expectConnRows: true,
+      })
+      allFailures.push(...sqlModalInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-compare:sql-modal] ${f}`))
+      agg.selectArrowsMissing += sqlModalInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += sqlModalInv.metrics.fallbackIcons
+      agg.leftStripes += sqlModalInv.metrics.leftStripes
+      agg.wcagFailures += sqlModalInv.metrics.wcagFailures
+      await page.locator('[data-testid="cmp-sql-modal"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="cmp-sql-modal"]', { state: 'hidden', timeout: 5000 })
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu12-${mode}-${theme}-compare-main.png`), animations: 'disabled' })
+      }
+
+      // ⑤ Real backend truncation fuse: lower rowBudget to 5000 -> backend returns sourceTruncated=true, syncEligible=false
+      await page.locator('[data-testid="cmp-row-budget"]').selectOption('5000')
+      await page.locator('[data-testid="cmp-run-btn"]').click()
+      await page.waitForSelector('[data-testid="cmp-trunc-banner"]', { state: 'visible', timeout: 5000 })
+
+      const syncDisabled = await page.locator('[data-testid="cmp-sync-btn"]').isDisabled()
+      const exportDisabled = await page.locator('[data-testid="cmp-export-sql-btn"]').isDisabled()
+      if (!syncDisabled || !exportDisabled) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-compare:trunc] real truncated state must disable sync (${syncDisabled}) & export (${exportDisabled}) buttons`)
+      }
+
+      const truncInv = await evaluateUiInvariants(page, {
+        theme,
+        expectModal: false,
+        expectCheckbox: true,
+        expectEngineGlyph: false,
+        expectSelects: true,
+        expectConnRows: true,
+      })
+      allFailures.push(...truncInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-compare:trunc] ${f}`))
+      agg.selectArrowsMissing += truncInv.metrics.selectArrowsMissing
+      agg.fallbackIcons += truncInv.metrics.fallbackIcons
+      agg.leftStripes += truncInv.metrics.leftStripes
+      agg.wcagFailures += truncInv.metrics.wcagFailures
+
+      if (screenshotsDir && viewport.width === 1440) {
+        fs.mkdirSync(screenshotsDir, { recursive: true })
+        await page.screenshot({ path: path.join(screenshotsDir, `wu12-${mode}-${theme}-compare-truncated.png`), animations: 'disabled' })
+      }
     }
 
     // Assertion #9 base hook: TitleBar never contains a search input

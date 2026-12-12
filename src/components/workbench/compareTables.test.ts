@@ -141,4 +141,23 @@ describe('genSyncSql', () => {
     expect(sql).not.toContain('DELETE')
     expect(sql).toContain('INSERT')
   })
+
+  it('excludes ignored columns, reports unmatched ignored columns, and applies column mappings', () => {
+    const mapped = computeDiff({
+      srcColumns: ['id', 'full_name', 'updated_at'],
+      srcRows: [[1, 'Ada Lovelace', '2026-01-01'], [2, 'Grace', '2026-01-01']],
+      tgtColumns: ['id', 'display_name', 'updated_at'],
+      tgtRows: [[1, 'Ada Lovelace', '2026-12-31'], [2, 'Grace H', '2026-12-31']],
+      pkNames: ['id'],
+      ignoredColumns: ['updated_at', 'ghost_col'],
+      columnMappings: { full_name: 'display_name' },
+    })
+    expect(mapped.error).toBeUndefined()
+    expect(mapped.unmatchedIgnoredColumns).toEqual(['ghost_col'])
+    expect(mapped.updates).toHaveLength(1)
+    expect(mapped.updates[0].src).toEqual([2, 'Grace'])
+    const sql = genSyncSql(mapped, 'public', 'dst', { engine: 'postgres', allowDelete: true })
+    expect(sql).toContain('UPDATE "public"."dst" SET "display_name" = \'Grace\' WHERE "id" = 2;')
+    expect(sql).not.toContain('updated_at')
+  })
 })

@@ -39,6 +39,7 @@ pub mod schema_diff_runner;
 pub mod task_history;
 pub mod streaming_export;
 pub mod sqlite_rebuild;
+pub mod data_compare;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

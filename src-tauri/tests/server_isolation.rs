@@ -810,3 +810,119 @@ async fn web_streaming_export_nested_conn_id_task_cancel_and_download_isolation(
     assert_eq!(st_bh, 200);
     assert!(!serde_json::to_string(&bob_hist).unwrap().contains("op-alice-private-1"));
 }
+
+// ── WU-12: Nested req.sourceConnId/targetConnId, compareId & operationId isolation ─
+
+#[tokio::test]
+async fn web_data_compare_nested_conn_id_compare_id_and_operation_id_isolation() {
+    let base = start().await;
+    let (alice, bob) = alice_and_bob(&base).await;
+
+    let (st, a_src_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{a_src_body}");
+    let alice_src = a_src_body["connId"].as_str().unwrap().to_string();
+
+    let (st, a_tgt_body) = invoke(&alice, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{a_tgt_body}");
+    let alice_tgt = a_tgt_body["connId"].as_str().unwrap().to_string();
+
+    let (st, b_conn_body) = invoke(&bob, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{b_conn_body}");
+    let bob_conn = b_conn_body["connId"].as_str().unwrap().to_string();
+
+    for cid in [&alice_src, &alice_tgt] {
+        let (st, _) = invoke(&alice, &base, "db_query", json!({
+            "connId": cid,
+            "sql": "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)"
+        })).await;
+        assert_eq!(st, 200);
+    }
+    invoke(&alice, &base, "db_query", json!({ "connId": alice_src, "sql": "INSERT INTO accounts VALUES (1, 500)" })).await;
+    invoke(&alice, &base, "db_query", json!({ "connId": alice_tgt, "sql": "INSERT INTO accounts VALUES (1, 100)" })).await;
+    invoke(&bob, &base, "db_query", json!({ "connId": bob_conn, "sql": "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)" })).await;
+
+    // 1. Nested req.sourceConnId / req.targetConnId ownership checks: Bob CANNOT cross-compare with Alice's connections!
+    for (s, t) in [
+        (alice_src.as_str(), bob_conn.as_str()),
+        (bob_conn.as_str(), alice_tgt.as_str()),
+        (alice_src.as_str(), alice_tgt.as_str()),
+    ] {
+        let (st_bad, body_bad) = invoke(&bob, &base, "db_data_compare_batch", json!({
+            "req": {
+                "sourceConnId": s,
+                "sourceSchema": "main",
+                "targetConnId": t,
+                "targetSchema": "main",
+                "tables": [{ "sourceTable": "accounts" }]
+            }
+        })).await;
+        assert_eq!(st_bad, 400, "bob must be denied comparing ({s} -> {t}): {body_bad}");
+        assert_eq!(body_bad["kind"], "NotFound");
+    }
+
+    // 2. Alice runs batch compare with explicit operationId -> gets CSPRNG compareId
+    let (st_ok, cmp) = invoke(&alice, &base, "db_data_compare_batch", json!({
+        "req": {
+            "sourceConnId": alice_src,
+            "sourceSchema": "main",
+            "targetConnId": alice_tgt,
+            "targetSchema": "main",
+            "tables": [{ "sourceTable": "accounts" }]
+        },
+        "operationId": "op-alice-cmp-priv-1"
+    })).await;
+    assert_eq!(st_ok, 200, "{cmp}");
+    let compare_id = cmp["compareId"].as_str().unwrap().to_string();
+    assert!(compare_id.len() >= 32, "compareId must carry 128-bit CSPRNG entropy");
+
+    // 3. Bob CANNOT preview SQL or apply sync using Alice's compareId!
+    let (st_bob_sql, bob_sql) = invoke(&bob, &base, "db_build_data_compare_sync_sql", json!({
+        "compareId": compare_id
+    })).await;
+    assert_eq!(st_bob_sql, 400, "bob must not preview alice's compareId: {bob_sql}");
+    assert_eq!(bob_sql["kind"], "NotFound");
+
+    let (st_bob_apply, bob_apply) = invoke(&bob, &base, "db_apply_data_compare_sync", json!({
+        "compareId": compare_id
+    })).await;
+    assert_eq!(st_bob_apply, 400, "bob must not apply alice's compareId: {bob_apply}");
+    assert_eq!(bob_apply["kind"], "NotFound");
+
+    // 4. Bob CANNOT cancel Alice's compare operationId (403)!
+    let (st_bob_cancel, bob_cancel) = invoke(&bob, &base, "db_task_cancel", json!({
+        "operationId": "op-alice-cmp-priv-1"
+    })).await;
+    assert_eq!(st_bob_cancel, 403, "bob must get 403 cancelling alice's compare op: {bob_cancel}");
+
+    // 5. Alice's target balance is still untouched (100), and Alice can preview & apply her own compareId!
+    let (st_chk, chk) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_tgt,
+        "sql": "SELECT balance FROM accounts WHERE id = 1"
+    })).await;
+    assert_eq!(st_chk, 200);
+    assert_eq!(chk["rows"][0][0], json!(100));
+
+    let (st_a_sql, a_sql) = invoke(&alice, &base, "db_build_data_compare_sync_sql", json!({
+        "compareId": compare_id
+    })).await;
+    assert_eq!(st_a_sql, 200, "{a_sql}");
+    assert_eq!(a_sql["updateCount"], 1);
+
+    let (st_a_apply, a_apply) = invoke(&alice, &base, "db_apply_data_compare_sync", json!({
+        "compareId": compare_id
+    })).await;
+    assert_eq!(st_a_apply, 200, "{a_apply}");
+    assert_eq!(a_apply["affectedRows"], 1);
+
+    let (_, chk2) = invoke(&alice, &base, "db_query", json!({
+        "connId": alice_tgt,
+        "sql": "SELECT balance FROM accounts WHERE id = 1"
+    })).await;
+    assert_eq!(chk2["rows"][0][0], json!(500));
+}

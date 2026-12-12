@@ -720,3 +720,134 @@ async fn sqlserver_mtls_fails_closed_with_unsupported() {
         "expected DbError::Unsupported for sqlserver mTLS, got {err:?}"
     );
 }
+
+// ── WU-12: db_apply_data_compare_sync read-only gate (Desktop Core + Web) ────
+
+#[tokio::test]
+async fn data_compare_apply_sync_enforces_read_only_gate_desktop_and_web() {
+    use catio_lib::db::data_compare::{
+        apply_data_compare_sync_core, build_data_compare_sync_sql_core, run_batch_compare_core,
+        BatchCompareRequest, BatchCompareTableSpec,
+    };
+
+    // 1. Desktop Core: read_only=true target blocks apply_data_compare_sync_core
+    let mgr = ConnManager::default();
+    let src_raw = connect(&sqlite_args(false)).await.unwrap();
+    src_raw.query("CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)", 0).await.unwrap();
+    src_raw.query("INSERT INTO orders VALUES (1, 'paid')", 0).await.unwrap();
+    let tgt_raw = connect(&sqlite_args(false)).await.unwrap();
+    tgt_raw.query("CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)", 0).await.unwrap();
+    tgt_raw.query("INSERT INTO orders VALUES (1, 'pending')", 0).await.unwrap();
+
+    mgr.insert("ro-cmp-src".into(), Arc::from(src_raw)).await;
+    mgr.insert_with_config(
+        "ro-cmp-tgt".into(),
+        Arc::from(tgt_raw),
+        ConnectionSafetyConfig {
+            read_only: true,
+            is_production: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let cmp = run_batch_compare_core(
+        &mgr,
+        None,
+        BatchCompareRequest {
+            source_conn_id: "ro-cmp-src".into(),
+            source_schema: "main".into(),
+            target_conn_id: "ro-cmp-tgt".into(),
+            target_schema: "main".into(),
+            tables: vec![BatchCompareTableSpec {
+                source_table: "orders".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("read-only compare must succeed");
+
+    // Previewing SQL is read-only and must succeed even while target is read-only locked.
+    let preview = build_data_compare_sync_sql_core(&mgr, None, true, &cmp.compare_id, None)
+        .await
+        .expect("build sync sql preview must succeed on read-only target");
+    assert_eq!(preview.statements.len(), 1);
+
+    // Applying sync MUST be blocked by WU-02 read-only gate!
+    let blocked = apply_data_compare_sync_core(&mgr, None, true, &cmp.compare_id, None, None, None, None)
+        .await
+        .expect_err("apply_data_compare_sync_core must fail with ReadOnlyBlocked");
+    assert!(
+        matches!(blocked, DbError::ReadOnlyBlocked { ref conn_id, .. } if conn_id == "ro-cmp-tgt"),
+        "expected ReadOnlyBlocked, got {blocked:?}"
+    );
+
+    // Target row must remain untouched
+    let row = mgr.query("ro-cmp-tgt", "SELECT status FROM orders WHERE id = 1", 1, None, None, None).await.unwrap();
+    assert_eq!(row.rows[0][0], json!("pending"));
+
+    // Unlock target -> apply succeeds!
+    mgr.unlock_writes("ro-cmp-tgt", 60, Some("approved sync".into())).await.unwrap();
+    let ok = apply_data_compare_sync_core(&mgr, None, true, &cmp.compare_id, None, None, None, None)
+        .await
+        .expect("apply must succeed after unlock");
+    assert_eq!(ok.affected_rows, 1);
+    let row2 = mgr.query("ro-cmp-tgt", "SELECT status FROM orders WHERE id = 1", 1, None, None, None).await.unwrap();
+    assert_eq!(row2.rows[0][0], json!("paid"));
+
+    // 2. Web `/api/invoke`: db_apply_data_compare_sync enforces command-level ReadOnlyBlocked
+    let base = start_web().await;
+    let admin = jar();
+    invoke(&admin, &base, "auth_bootstrap", json!({ "username": "admin", "password": "secret123" })).await;
+
+    let (st, s_res) = invoke(&admin, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false }
+    })).await;
+    assert_eq!(st, 200, "{s_res}");
+    let web_src = s_res["connId"].as_str().unwrap().to_string();
+
+    let (st, t_res) = invoke(&admin, &base, "db_connect", json!({
+        "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false, "readOnly": true, "isProduction": true }
+    })).await;
+    assert_eq!(st, 200, "{t_res}");
+    let web_tgt = t_res["connId"].as_str().unwrap().to_string();
+
+    invoke(&admin, &base, "db_query", json!({ "connId": web_src, "sql": "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)" })).await;
+    invoke(&admin, &base, "db_query", json!({ "connId": web_src, "sql": "INSERT INTO items VALUES (1, 'new')" })).await;
+
+    invoke(&admin, &base, "db_unlock_writes", json!({ "connId": web_tgt, "durationSecs": 30 })).await;
+    invoke(&admin, &base, "db_query", json!({ "connId": web_tgt, "sql": "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)" })).await;
+    invoke(&admin, &base, "db_query", json!({ "connId": web_tgt, "sql": "INSERT INTO items VALUES (1, 'old')" })).await;
+    invoke(&admin, &base, "db_lock_writes", json!({ "connId": web_tgt })).await;
+
+    let (st, w_cmp) = invoke(&admin, &base, "db_data_compare_batch", json!({
+        "req": {
+            "sourceConnId": web_src,
+            "sourceSchema": "main",
+            "targetConnId": web_tgt,
+            "targetSchema": "main",
+            "tables": [{ "sourceTable": "items" }]
+        }
+    })).await;
+    assert_eq!(st, 200, "{w_cmp}");
+    let compare_id = w_cmp["compareId"].as_str().unwrap().to_string();
+
+    let (st_block, block_body) = invoke(&admin, &base, "db_apply_data_compare_sync", json!({
+        "compareId": compare_id
+    })).await;
+    assert_eq!(st_block, 400, "web db_apply_data_compare_sync must block when readOnly=true: {block_body}");
+    assert_eq!(block_body["kind"], "ReadOnlyBlocked");
+
+    invoke(&admin, &base, "db_unlock_writes", json!({ "connId": web_tgt, "durationSecs": 30 })).await;
+    let (st_ok, ok_body) = invoke(&admin, &base, "db_apply_data_compare_sync", json!({
+        "compareId": compare_id
+    })).await;
+    assert_eq!(st_ok, 200, "web db_apply_data_compare_sync must pass after unlock: {ok_body}");
+    assert_eq!(ok_body["affectedRows"], 1);
+}

@@ -1289,3 +1289,253 @@ async fn sqlite_alter_rejects_stale_expected_fingerprint_with_fingerprint_mismat
     assert!(!st.columns.iter().any(|c| c.name == "body"));
     assert!(st.columns.iter().any(|c| c.name == "concurrent_col"));
 }
+
+// ── WU-12: Batch multi-table streaming Data Compare (5x20k sync, truncation fuse, cancel) ──
+
+#[tokio::test]
+async fn sqlite_data_compare_batch_five_tables_20k_rows_sync_zero_diff_truncation_and_cancel() {
+    use catio_lib::db::data_compare::{
+        apply_data_compare_sync_core, build_data_compare_sync_sql_core, run_batch_compare_core,
+        BatchCompareRequest, BatchCompareTableSpec, DataCompareSyncSelection, TableSyncSelection,
+    };
+    use catio_lib::db::manager::ConnManager;
+    use catio_lib::db::task_history::{load_task_history, TaskStatus};
+    use catio_lib::db::DbError;
+    use std::sync::Arc;
+
+    let mgr = Arc::new(ConnManager::default());
+    let src_drv = connect(&mem_args()).await.expect("connect src");
+    let tgt_drv = connect(&mem_args()).await.expect("connect tgt");
+    let src_id = "cmp-src-5x20k".to_string();
+    let tgt_id = "cmp-tgt-5x20k".to_string();
+    mgr.insert(src_id.clone(), Arc::from(src_drv)).await;
+    mgr.insert(tgt_id.clone(), Arc::from(tgt_drv)).await;
+
+    const TABLE_COUNT: usize = 5;
+    const ROWS_PER_TABLE: usize = 20_000;
+
+    // Build 5 tables x 20,000 rows in source and target using fast recursive CTEs.
+    // On each table:
+    // - rows 1..=19_980 are identical (except `updated_at` which is globally ignored!)
+    // - rows 19_981..=19_990 are updated on source (including BLOB vs hex-text `'0xdeadbeef'` flip on row 19_985)
+    // - rows 19_991..=20_000 exist ONLY in source (10 inserts)
+    // - rows 20_001..=20_005 exist ONLY in target (5 deletes)
+    let mut specs = Vec::new();
+    for t in 1..=TABLE_COUNT {
+        let tbl = format!("batch_tbl_{t}");
+        let ddl = format!(
+            "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, label TEXT NOT NULL, raw_bin BLOB, hex_txt TEXT, updated_at TEXT)"
+        );
+        mgr.query(&src_id, &ddl, 0, None, None, None).await.unwrap();
+        mgr.query(&tgt_id, &ddl, 0, None, None, None).await.unwrap();
+
+        let seed_src = format!(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < {ROWS_PER_TABLE}) \
+             INSERT INTO {tbl} (id, label, raw_bin, hex_txt, updated_at) \
+             SELECT x, \
+               CASE WHEN x BETWEEN 19981 AND 19990 THEN 'src_mod_' || x ELSE 'row_' || x END, \
+               CASE WHEN x = 19985 THEN X'deadbeef' ELSE X'0102' END, \
+               '0xdeadbeef', \
+               '2026-01-01' \
+             FROM cnt"
+        );
+        mgr.query(&src_id, &seed_src, 0, None, None, None).await.unwrap();
+
+        let seed_tgt = format!(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 19990) \
+             INSERT INTO {tbl} (id, label, raw_bin, hex_txt, updated_at) \
+             SELECT x, \
+               'row_' || x, \
+               CASE WHEN x = 19985 THEN '0xdeadbeef' ELSE X'0102' END, \
+               CASE WHEN x = 19985 THEN X'deadbeef' ELSE '0xdeadbeef' END, \
+               '2026-12-31' \
+             FROM cnt"
+        );
+        mgr.query(&tgt_id, &seed_tgt, 0, None, None, None).await.unwrap();
+
+        let extra_tgt = format!(
+            "WITH RECURSIVE cnt(x) AS (SELECT 20001 UNION ALL SELECT x + 1 FROM cnt WHERE x < 20005) \
+             INSERT INTO {tbl} (id, label, raw_bin, hex_txt, updated_at) \
+             SELECT x, 'orphan_' || x, X'0102', '0xdeadbeef', '2026-12-31' FROM cnt"
+        );
+        mgr.query(&tgt_id, &extra_tgt, 0, None, None, None).await.unwrap();
+
+        specs.push(BatchCompareTableSpec {
+            source_table: tbl,
+            ..Default::default()
+        });
+    }
+
+    let tmp_hist = tempfile::tempdir().unwrap();
+
+    // ── Phase A: Full compare (row_budget = 25_000) -> sync -> re-compare = 0 diffs ──
+    let cmp = run_batch_compare_core(
+        &mgr,
+        None,
+        BatchCompareRequest {
+            source_conn_id: src_id.clone(),
+            source_schema: "main".into(),
+            target_conn_id: tgt_id.clone(),
+            target_schema: "main".into(),
+            tables: specs.clone(),
+            ignored_columns: vec!["updated_at".into(), "nonexistent_col".into()],
+            row_budget: Some(25_000),
+            batch_size: Some(2_000),
+            max_diff_preview_rows: Some(100),
+        },
+        None,
+        Some(tmp_hist.path().to_path_buf()),
+        None,
+    )
+    .await
+    .expect("5x20k full batch compare must succeed");
+
+    assert!(!cmp.any_truncated);
+    assert_eq!(cmp.tables.len(), TABLE_COUNT);
+    assert!(cmp.unmatched_ignored_columns.contains(&"nonexistent_col".to_string()));
+    for tbl in &cmp.tables {
+        assert!(tbl.sync_eligible, "table {} must be sync_eligible", tbl.source_table);
+        assert!(!tbl.source_truncated && !tbl.target_truncated);
+        assert_eq!(tbl.source_rows_read, ROWS_PER_TABLE as u64);
+        assert_eq!(tbl.target_rows_read, 19_995);
+        assert_eq!(tbl.insert_count, 10, "table {} inserts", tbl.source_table);
+        assert_eq!(tbl.update_count, 10, "table {} updates", tbl.source_table);
+        assert_eq!(tbl.delete_count, 5, "table {} deletes", tbl.source_table);
+        assert_eq!(tbl.unchanged_count, 19_980);
+    }
+
+    let sql_res = build_data_compare_sync_sql_core(&mgr, None, true, &cmp.compare_id, None)
+        .await
+        .expect("build sync sql for 5x20k batch");
+    assert_eq!(sql_res.insert_count, 50);
+    assert_eq!(sql_res.update_count, 50);
+    assert_eq!(sql_res.delete_count, 25);
+    assert_eq!(sql_res.statements.len(), 125);
+    assert!(!sql_res.sql.contains("updated_at"));
+
+    let applied = apply_data_compare_sync_core(
+        &mgr,
+        None,
+        true,
+        &cmp.compare_id,
+        None,
+        None,
+        Some(tmp_hist.path().to_path_buf()),
+        None,
+    )
+    .await
+    .expect("apply sync across all 5 tables");
+    assert_eq!(applied.executed_statements, 125);
+    assert_eq!(applied.affected_rows, 125);
+
+    // Re-compare all 5 tables -> ZERO differences!
+    let cmp_after = run_batch_compare_core(
+        &mgr,
+        None,
+        BatchCompareRequest {
+            source_conn_id: src_id.clone(),
+            source_schema: "main".into(),
+            target_conn_id: tgt_id.clone(),
+            target_schema: "main".into(),
+            tables: specs.clone(),
+            ignored_columns: vec!["updated_at".into()],
+            row_budget: Some(25_000),
+            batch_size: Some(2_000),
+            ..Default::default()
+        },
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("re-compare after sync");
+    assert_eq!(cmp_after.total_inserts, 0);
+    assert_eq!(cmp_after.total_updates, 0);
+    assert_eq!(cmp_after.total_deletes, 0);
+
+    // ── Phase B: row_budget = 5_000 triggers hard truncation fuse ──
+    let cmp_trunc = run_batch_compare_core(
+        &mgr,
+        None,
+        BatchCompareRequest {
+            source_conn_id: src_id.clone(),
+            source_schema: "main".into(),
+            target_conn_id: tgt_id.clone(),
+            target_schema: "main".into(),
+            tables: specs.clone(),
+            ignored_columns: vec!["updated_at".into()],
+            row_budget: Some(5_000),
+            batch_size: Some(1_000),
+            ..Default::default()
+        },
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("truncated compare should return truncated summary");
+    assert!(cmp_trunc.any_truncated);
+    assert!(cmp_trunc.tables.iter().all(|t| t.source_truncated && !t.sync_eligible && t.truncation_reason.is_some()));
+
+    let sel_one = DataCompareSyncSelection {
+        tables: vec![TableSyncSelection {
+            table_id: cmp_trunc.tables[0].table_id.clone(),
+            row_ids: None,
+            include_inserts: true,
+            include_updates: true,
+            include_deletes: false,
+        }],
+    };
+    let err_build = build_data_compare_sync_sql_core(&mgr, None, true, &cmp_trunc.compare_id, Some(sel_one.clone()))
+        .await
+        .expect_err("truncated build_sync_sql MUST refuse");
+    assert!(matches!(err_build, DbError::SyncRefusedTruncated(_)), "got {err_build:?}");
+
+    let err_apply = apply_data_compare_sync_core(&mgr, None, true, &cmp_trunc.compare_id, Some(sel_one), None, None, None)
+        .await
+        .expect_err("truncated apply_sync MUST refuse");
+    assert!(matches!(err_apply, DbError::SyncRefusedTruncated(_)), "got {err_apply:?}");
+
+    // ── Phase C: Mid-flight cancellation releases cursor & records Cancelled history ──
+    let cancel_op_id = "op-sqlite-cmp-cancel-1".to_string();
+    let mgr_cancel = mgr.clone();
+    let cancel_op_clone = cancel_op_id.clone();
+    let canceller = tokio::spawn(async move {
+        for _ in 0..200 {
+            if let Ok(true) = mgr_cancel.cancel_operation_checked(&cancel_op_clone, None) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        false
+    });
+
+    let cancel_res = run_batch_compare_core(
+        &mgr,
+        None,
+        BatchCompareRequest {
+            source_conn_id: src_id.clone(),
+            source_schema: "main".into(),
+            target_conn_id: tgt_id.clone(),
+            target_schema: "main".into(),
+            tables: specs,
+            ignored_columns: vec!["updated_at".into()],
+            row_budget: Some(25_000),
+            batch_size: Some(50),
+            ..Default::default()
+        },
+        Some(cancel_op_id.clone()),
+        Some(tmp_hist.path().to_path_buf()),
+        None,
+    )
+    .await;
+    let did_cancel = canceller.await.unwrap();
+    assert!(did_cancel, "canceller should have caught in-flight compare operation");
+    assert!(matches!(cancel_res, Err(DbError::Cancelled)), "expected Cancelled, got {cancel_res:?}");
+    assert!(!mgr.operations.has_active_for_connection(&src_id), "source operation must be released after cancel");
+    let hist = load_task_history(tmp_hist.path());
+    assert!(
+        hist.iter().any(|h| h.operation_id == cancel_op_id && h.status == TaskStatus::Cancelled),
+        "task history must record cancelled compare op"
+    );
+}
