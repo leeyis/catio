@@ -275,3 +275,64 @@ async fn export_xlsx_bytes_returns_a_zip_workbook() {
     // .xlsx is a ZIP container → first bytes "PK\x03\x04" → base64 begins "UEsD".
     assert!(b64.starts_with("UEsD"), "not a zip workbook: {}", &b64[..b64.len().min(12)]);
 }
+
+#[tokio::test]
+async fn db_connect_returns_full_camel_case_capabilities() {
+    let (cl, base) = authed().await;
+    let (st, body) = invoke(
+        &cl, &base,
+        "db_connect",
+        json!({ "args": { "dbType": "sqlite", "host": ":memory:", "port": 0, "user": "", "ssl": false } }),
+    )
+    .await;
+    assert_eq!(st, 200, "db_connect failed: {body}");
+    let caps = body["capabilities"].as_object().expect("capabilities object");
+    for key in [
+        "querySessions", "writable", "transactions", "schemas", "sqlConsole",
+        "er", "structureEdit", "views", "functions",
+        "mtls", "nativeDdl", "tableDesigner", "sqliteRebuild", "constraints",
+        "partitions", "sequences", "materializedViews", "triggers", "schemaDiff",
+        "dataCompare", "structureTransfer", "explainPlan", "streamingExport",
+        "largeValueChunks", "rowIdentity",
+    ] {
+        assert!(caps.contains_key(key), "missing capability key `{key}` in {caps:?}");
+    }
+    assert_eq!(caps["sqliteRebuild"], json!(true));
+    assert_eq!(caps["mtls"], json!(false));
+    assert_eq!(caps["nativeDdl"], json!(true));
+    assert_eq!(caps["rowIdentity"], json!(true));
+    assert_eq!(caps["triggers"], json!(true));
+}
+
+#[tokio::test]
+async fn server_passes_through_structured_db_error() {
+    let (cl, base) = authed().await;
+    let conn = connect_mem(&cl, &base).await;
+
+    // 1. Invalid SQL → QueryFailed with structured kind & details object + legacy error string.
+    let (st, body) = invoke(&cl, &base, "db_query", json!({
+        "connId": conn, "sql": "SELECT FROM nonexistent_syntax_error"
+    })).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body["error"].is_string(), "missing error string: {body}");
+    assert_eq!(body["kind"], json!("QueryFailed"), "body={body}");
+    assert!(body["details"].is_object(), "missing details object: {body}");
+
+    // 2. Unsupported operation on SQLite (keyspace_info) → Unsupported.
+    let (st, body) = invoke(&cl, &base, "db_keyspace_info", json!({
+        "connId": conn, "schema": "main"
+    })).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body["error"].is_string(), "missing error string: {body}");
+    assert_eq!(body["kind"], json!("Unsupported"), "body={body}");
+    assert!(body["details"].is_object(), "missing details object: {body}");
+
+    // 3. Disconnected connection → NotFound.
+    let (st, _) = invoke(&cl, &base, "db_disconnect", json!({ "connId": conn })).await;
+    assert_eq!(st, 200);
+    let (st, body) = invoke(&cl, &base, "db_query", json!({ "connId": conn, "sql": "SELECT 1" })).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body["error"].is_string(), "missing error string: {body}");
+    assert_eq!(body["kind"], json!("NotFound"), "body={body}");
+    assert!(body["details"].is_object(), "missing details object: {body}");
+}

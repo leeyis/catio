@@ -10,7 +10,7 @@
 .db-insight-scroll pre { margin:0; max-width:320px; min-width:100px; max-height:160px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:11px; }
 .db-insight-scroll small { color:var(--text-tertiary); }
 .db-insight-column { display:flex; align-items:center; gap:8px; }
-.db-insight-column select { background:var(--surface-sunken); color:var(--text-primary); border:1px solid var(--border-hairline); border-radius:4px; padding:5px; max-width:320px; }
+.db-insight-column select { background-color:var(--surface-sunken); color:var(--text-primary); border:1px solid var(--border-hairline); border-radius:4px; padding:5px 28px 5px 8px; max-width:320px; }
 .db-frequency-chart { padding:10px 0; }
 .db-frequency-row { display:grid; grid-template-columns:minmax(60px,180px) minmax(80px,1fr) 50px; gap:12px; align-items:center; margin-block:8px; }
 .db-frequency-row > span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }

@@ -139,10 +139,10 @@ function TextAreaField({ label, placeholder, value, defaultValue, onChange, inpu
 function EngineGlyph({ id, short, color }: { id: string; short: string; color: string }) {
   const logo = dbLogo(id)
   return (
-    <span style={{ width: 24, display: 'inline-flex', justifyContent: 'center', flex: 'none' }}>
+    <span className="engine-glyph">
       {logo
-        ? <img src={logo} alt={short} style={{ width: 18, height: 18, objectFit: 'contain' }} />
-        : <span className="mono" style={{ fontSize: 10, fontWeight: 700, color }}>{short}</span>}
+        ? <img src={logo} alt={short} style={{ width: 16, height: 16, objectFit: 'contain' }} />
+        : <span className="mono" style={{ fontSize: 9, fontWeight: 700, color }}>{short}</span>}
     </span>
   )
 }
@@ -668,7 +668,7 @@ export function NewConnectionModal({
     .filter(({ engines }) => engines.length > 0)
 
   return (
-    <div style={{ position: 'absolute', inset: 0, zIndex: 60, background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)', backdropFilter: 'blur(3px)', display: hidden ? 'none' : 'grid', placeItems: 'center' }}>
+    <div data-modal-backdrop="true" style={{ position: 'absolute', inset: 0, zIndex: 60, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: hidden ? 'none' : 'grid', placeItems: 'center' }}>
       <div className="pop-in" style={{ width: 620, maxHeight: '86%', background: 'var(--surface-card)', borderRadius: 18, border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-window)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
         {/* header */}
         <div className="row" style={{ justifyContent: 'space-between', padding: '18px 20px 14px', borderBottom: '1px solid var(--border-hairline)' }}>
@@ -810,7 +810,7 @@ export function NewConnectionModal({
               <label className="col" style={{ gap: 5, flex: 1 }}>
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.serialBaud')}</span>
                 <select value={baud} onChange={e => setBaud(e.target.value)} aria-label={t('modals.serialBaud')}
-                  style={{ height: 36, padding: '0 10px', borderRadius: 10, border: '1px solid var(--border-hairline-alt)', background: 'var(--surface-sunken)', fontSize: 13, color: 'var(--text-primary)', outline: 'none', cursor: 'pointer' }}>
+                  style={{ height: 36, padding: '0 28px 0 10px', borderRadius: 10, border: '1px solid var(--border-hairline-alt)', backgroundColor: 'var(--surface-sunken)', fontSize: 13, color: 'var(--text-primary)', outline: 'none', cursor: 'pointer' }}>
                   {['9600', '19200', '38400', '57600', '115200', '230400', '460800', '921600'].map(b => <option key={b} value={b}>{b}</option>)}
                 </select>
               </label>
@@ -883,7 +883,7 @@ export function NewConnectionModal({
               <label className="col" style={{ gap: 5, flex: 1 }}>
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}>{t('modals.fieldGroup')}</span>
                 <select value={group} onChange={e => setGroup(e.target.value)} aria-label={t('modals.fieldGroup')}
-                  style={{ height: 36, padding: '0 10px', borderRadius: 10, border: '1px solid var(--border-hairline-alt)', background: 'var(--surface-sunken)', fontSize: 13, color: 'var(--text-primary)', outline: 'none', cursor: 'pointer' }}>
+                  style={{ height: 36, padding: '0 28px 0 10px', borderRadius: 10, border: '1px solid var(--border-hairline-alt)', backgroundColor: 'var(--surface-sunken)', fontSize: 13, color: 'var(--text-primary)', outline: 'none', cursor: 'pointer' }}>
                   <option value="">{t('modals.groupNone')}</option>
                   {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
                 </select>

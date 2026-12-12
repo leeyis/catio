@@ -44,13 +44,11 @@ const SELECT_STYLE: React.CSSProperties = {
   padding: '0 28px 0 10px',
   borderRadius: 8,
   border: '1px solid var(--border-hairline-alt)',
-  background: 'var(--surface-sunken)',
+  backgroundColor: 'var(--surface-sunken)',
   fontSize: 12.5,
   color: 'var(--text-primary)',
   outline: 'none',
   cursor: 'pointer',
-  appearance: 'none',
-  WebkitAppearance: 'none',
 }
 
 /** 一行命中状态归一化：existing 优先，其次依据扫描状态。 */
@@ -211,7 +209,6 @@ export default function StepResults({
               {presentTags.has('unauthed') && <option value="unauthed">{t('scan.results.statusUnauthed')}</option>}
               {presentTags.has('existing') && <option value="existing">{t('scan.results.statusExisting')}</option>}
             </select>
-            <Icon name="chevron-right" size={12} style={{ position: 'absolute', right: 9, top: '50%', transform: 'translateY(-50%) rotate(90deg)', color: 'var(--text-faint)', pointerEvents: 'none' }} />
           </span>
         </label>
 
@@ -226,7 +223,6 @@ export default function StepResults({
                   <option key={o.id} value={o.id}>{o.label} ({o.n})</option>
                 ))}
               </select>
-              <Icon name="chevron-right" size={12} style={{ position: 'absolute', right: 9, top: '50%', transform: 'translateY(-50%) rotate(90deg)', color: 'var(--text-faint)', pointerEvents: 'none' }} />
             </span>
           </label>
         )}
@@ -300,7 +296,6 @@ export default function StepResults({
                 <option value="">—</option>
                 {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
               </select>
-              <Icon name="chevron-right" size={12} style={{ position: 'absolute', right: 9, top: '50%', transform: 'translateY(-50%) rotate(90deg)', color: 'var(--text-faint)', pointerEvents: 'none' }} />
             </span>
           </label>
         </div>

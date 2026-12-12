@@ -69,7 +69,7 @@ export function ObjectAdminModal({ op, schema, name, onConfirm, onCancel }: Obje
   return (
     <div onClick={onCancel}
       style={{ position: 'absolute', inset: 0, zIndex: 90,
-        background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)', backdropFilter: 'blur(3px)',
+        background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)',
         display: 'grid', placeItems: 'center' }}>
       <div onClick={e => e.stopPropagation()} className="pop-in"
         style={{ width: 440, maxWidth: 'calc(100vw - 48px)', background: 'var(--surface-card)', borderRadius: 18,

@@ -41,6 +41,9 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
   // overlay so fast table switches show a transition instead of stale rows.
   const [loading, setLoading] = useState(false)
 
+  const supportsPk = caps.constraints ?? ((conn.engine ?? '').toLowerCase() !== 'clickhouse')
+  const supportsRowIdentity = caps.rowIdentity ?? ((conn.engine ?? '').toLowerCase() === 'postgres')
+
   useEffect(() => {
     if (!connId) { setLive(null); setLiveErr(null); setRowKeys(null); setLoading(false); return }
     let cancelled = false
@@ -53,12 +56,12 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
     ])
       .then(([res, struct]) => {
         if (cancelled) return
-        const pkNames = new Set((struct?.columns ?? []).filter(c => c.key === 'PK' && conn.engine !== 'clickhouse').map(c => c.name))
+        const pkNames = new Set((struct?.columns ?? []).filter(c => c.key === 'PK' && supportsPk).map(c => c.name))
         // 列名→注释映射（零额外请求,来自并行加载的 structure）。仅表预览使用;
         // 空注释不入表,避免给所有列硬塞空串而误触发结果区的注释切换按钮。
         const commentByName = new Map<string, string>()
         for (const c of struct?.columns ?? []) if (c.comment) commentByName.set(c.name, c.comment)
-        const ctidIdx = conn.engine === 'postgres' && struct && !struct.columns.some(c => c.name === '__ctid')
+        const ctidIdx = supportsRowIdentity && struct && !struct.columns.some(c => c.name === '__ctid')
           ? res.columns.findIndex(c => c.name === '__ctid') : -1
         let cols = res.columns
         let rws = res.rows
@@ -81,8 +84,11 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
     return () => { cancelled = true }
   }, [connId, schema, table])
 
-  // mongo/es 的数据网格编辑会生成 SQL DML(db_apply_edits),对这两类引擎必败 → 预览只读。
-  const sqlDml = !['mongodb', 'elasticsearch', 'redis'].includes(conn.engine ?? '')
+  // 关系型 DDL/DML 能力完全由 DbCapabilities 驱动（兼容未带新字段的旧夹具回退）。
+  const hasDdl = caps.nativeDdl ?? !['mongodb', 'elasticsearch', 'redis'].includes((conn.engine ?? '').toLowerCase())
+  const sqlDml = hasDdl
+  const hasFks = hasDdl && (caps.er || caps.constraints !== false)
+  const hasTriggers = hasDdl && (caps.triggers ?? true)
   // Redis 无表结构:第二个 segment 改为展示 key 元信息(keyspace 概览)而非列/DDL。
   const isRedis = (conn.engine ?? '').toLowerCase() === 'redis'
 
@@ -91,11 +97,9 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
     ...(isRedis ? [{ value: 'keyspace' as const, label: t('workbench.tabKeyspace'), icon: 'database' }] : [
       { value: 'columns' as const, label: t('dbviews.tabColumns'), icon: 'columns' },
       { value: 'indexes' as const, label: t('dbviews.tabIndexes'), icon: 'gauge' },
-      ...(sqlDml ? [
-        { value: 'fks' as const, label: t('dbviews.tabFks'), icon: 'link' },
-        { value: 'triggers' as const, label: t('dbviews.tabTriggers'), icon: 'zap' },
-        { value: 'ddl' as const, label: 'DDL', icon: 'code' },
-      ] : []),
+      ...(hasFks ? [{ value: 'fks' as const, label: t('dbviews.tabFks'), icon: 'link' }] : []),
+      ...(hasTriggers ? [{ value: 'triggers' as const, label: t('dbviews.tabTriggers'), icon: 'zap' }] : []),
+      ...(hasDdl ? [{ value: 'ddl' as const, label: 'DDL', icon: 'code' }] : []),
     ]),
   ]
   function choose(value: typeof tableTab) {
@@ -141,7 +145,7 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
               writable={caps.writable && sqlDml} transactions={caps.transactions} connId={connId} table={table} schema={schema} engine={conn.engine}
               rowKeys={rowKeys ?? undefined} keyColumn={rowKeys ? 'ctid' : undefined}
               loadColumnMetadata={sqlDml ? async () => (await tableStructure(connId, schema ?? '', table)).columns.map(c => ({
-                name: c.name, type: c.type, pk: c.key === 'PK' && conn.engine !== 'clickhouse', fk: c.key === 'FK', comment: c.comment || undefined,
+                name: c.name, type: c.type, pk: c.key === 'PK' && supportsPk, fk: c.key === 'FK', comment: c.comment || undefined,
               })) : undefined}
               livePreview truncated={live?.truncated} loadError={liveErr ?? undefined} />
           : <DataGrid
@@ -152,7 +156,7 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
         <div id={`${viewId}-metadata-panel`} role="tabpanel" aria-labelledby={`${viewId}-${isRedis ? 'keyspace' : structureSection}`} style={{height:'100%',display:tableTab!=='data'?'block':'none'}}>
         {structureVisited && (isRedis
           ? <RedisKeyspaceView connId={connId ?? undefined} schema={schema} key={`ks.${schema ?? ''}`} />
-          : <StructureView section={structureSection} table={table} schema={schema} connId={connId ?? undefined} engine={conn.engine} canEdit={caps.writable && caps.structureEdit} />)}
+          : <StructureView section={structureSection} table={table} schema={schema} connId={connId ?? undefined} engine={conn.engine} caps={caps} canEdit={caps.writable && caps.structureEdit} />)}
         </div>
       </div>
     </div>

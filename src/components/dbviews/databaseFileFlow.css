@@ -1,4 +1,4 @@
-.db-file-flow-backdrop { position:fixed; inset:0; z-index:1000; background:color-mix(in srgb,var(--cta-bg) 42%,transparent); backdrop-filter:blur(3px); display:grid; place-items:center; padding:20px; }
+.db-file-flow-backdrop { position:fixed; inset:0; z-index:1000; background:var(--backdrop-bg); backdrop-filter:blur(3px); display:grid; place-items:center; padding:20px; }
 .db-file-flow { width:800px; max-width:100%; height:650px; max-height:calc(100dvh - 40px); display:flex; flex-direction:column; background:var(--surface-card); color:var(--text-primary); border:1px solid var(--border-hairline); border-radius:10px; box-shadow:var(--shadow-window); overflow:hidden; font-size:12px; }
 .db-file-flow-header { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:16px 20px 12px; flex:none; }
 .db-file-flow-header > div { min-width:0; }
@@ -19,9 +19,9 @@
 .db-file-flow h3 { margin:0 0 12px; font-size:13px; font-weight:600; }
 .db-file-flow section + section { margin-top:20px; }
 .db-file-flow label { display:flex; flex-direction:column; gap:7px; color:var(--text-secondary); }
-.db-file-flow input:not([type=checkbox]),.db-file-flow select { width:100%; min-width:0; height:30px; border:1px solid var(--border-hairline-alt); border-radius:4px; background:var(--surface-sunken); color:var(--text-primary); font:inherit; padding:0 8px; }
+.db-file-flow input:not([type=checkbox]),.db-file-flow select { width:100%; min-width:0; height:30px; border:1px solid var(--border-hairline-alt); border-radius:4px; background-color:var(--surface-sunken); color:var(--text-primary); font:inherit; padding:0 8px; }
 .db-file-flow input:focus-visible,.db-file-flow select:focus-visible { outline:2px solid var(--accent-primary); outline-offset:1px; }
-.db-file-flow select { color-scheme:light; }
+.db-file-flow select { color-scheme:light; padding-right:28px; }
 [data-theme=amber] .db-file-flow select,[data-theme=grove] .db-file-flow select { color-scheme:dark; }
 .db-file-flow select option { background:var(--surface-card); color:var(--text-primary); }
 .db-flow-muted { font-size:11px; line-height:1.7; color:var(--text-tertiary); margin:8px 0; overflow-wrap:anywhere; }

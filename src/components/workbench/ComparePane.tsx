@@ -235,7 +235,7 @@ export function ComparePane({ connId, engine, schemas }: ComparePaneProps) {
     }
   }
 
-  const selectStyle: CSSProperties = { height: 32, width: '100%', boxSizing: 'border-box', padding: '0 8px', borderRadius: 8, fontSize: 12.5, border: '1px solid var(--border-hairline-alt)', background: 'var(--surface-sunken)', color: 'var(--text-primary)', outline: 'none', minWidth: 0 }
+  const selectStyle: CSSProperties = { height: 32, width: '100%', boxSizing: 'border-box', padding: '0 28px 0 8px', borderRadius: 8, fontSize: 12.5, border: '1px solid var(--border-hairline-alt)', backgroundColor: 'var(--surface-sunken)', color: 'var(--text-primary)', outline: 'none', minWidth: 0 }
   const canCompare = !!srcTable && !!tgtTable && !busy && !executing && (keyMode==='primary' || keyColumns.length>0)
 
   return (

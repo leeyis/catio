@@ -41,7 +41,7 @@
 .db-sql-console { container-type:inline-size; overflow:hidden; background:var(--surface-card); }
 .db-query-identity { display:flex; align-items:center; gap:7px; min-width:0; max-width:100%; font-size:11px; color:var(--text-tertiary); margin-right:8px; }
 .db-query-identity strong { font-weight:600; max-width:150px; }
-.db-namespace-control { max-width:130px; min-width:75px; height:24px; padding:0 4px; border:1px solid var(--border-hairline); border-radius:4px; background:var(--surface-card); color:var(--text-primary); font-family:'Geist Mono',monospace; font-size:11px; }
+.db-namespace-control { max-width:130px; min-width:75px; height:24px; padding:0 24px 0 6px; border:1px solid var(--border-hairline); border-radius:4px; background-color:var(--surface-card); color:var(--text-primary); font-family:'Geist Mono',monospace; font-size:11px; }
 .db-query-toolbar { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; padding:6px 10px; flex:none; border-bottom:1px solid var(--border-hairline); }
 .db-query-actions { display:flex; align-items:center; gap:5px; flex-wrap:wrap; min-width:0; }
 .db-query-actions .btn.sm { height:28px; padding:0 8px; font-size:11px; border-radius:4px; }

@@ -693,14 +693,14 @@ export function SqlConsole({ density, fresh, connId, initialCode, initialDefault
           {connId && <label className="row gap6" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
             {t('dbviews.resultLimit')}
             <select aria-label={t('dbviews.resultLimit')} value={resultLimit} disabled={phase === 'running'} onChange={e => setResultLimit(Number(e.target.value))}
-              style={{ background: 'var(--surface-sunken)', color: 'var(--text-primary)', border: '1px solid var(--border-hairline)', borderRadius: 6, padding: '3px 5px' }}>
+              style={{ backgroundColor: 'var(--surface-sunken)', color: 'var(--text-primary)', border: '1px solid var(--border-hairline)', borderRadius: 6, padding: '3px 24px 3px 6px' }}>
               {[100, 1000, 10000, 100000].map(limit => <option key={limit} value={limit}>{limit.toLocaleString()}</option>)}
             </select>
           </label>}
           {nativeCancellation && <label className="row gap6" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
             {t('dbviews.queryTimeout')}
             <select aria-label={t('dbviews.queryTimeout')} value={timeoutMs} disabled={phase === 'running'} onChange={e => setTimeoutMs(Number(e.target.value))}
-              style={{ background: 'var(--surface-sunken)', color: 'var(--text-primary)', border: '1px solid var(--border-hairline)', borderRadius: 6, padding: '3px 5px' }}>
+              style={{ backgroundColor: 'var(--surface-sunken)', color: 'var(--text-primary)', border: '1px solid var(--border-hairline)', borderRadius: 6, padding: '3px 24px 3px 6px' }}>
               <option value={0}>{t('dbviews.noTimeout')}</option><option value={30000}>30 s</option><option value={60000}>60 s</option><option value={300000}>5 min</option>
             </select>
           </label>}

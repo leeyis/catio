@@ -64,8 +64,38 @@ describe('TablePane comment mapping', () => {
   it.each(['mongodb', 'elasticsearch'])('does not expose SQL metadata tabs for %s', async engine => {
     tablePreview.mockResolvedValue({ columns: [], rows: [] })
     tableStructure.mockResolvedValue({ comment: '', columns: [], indexes: [], fks: [] })
-    wrap(<TablePane conn={{ ...conn, engine }} connId="c1" caps={{ ...caps, structureEdit: false }} schema="public" table="orders" />)
+    wrap(<TablePane conn={{ ...conn, engine }} connId="c1" caps={{ ...caps, structureEdit: false, er: false, views: false, nativeDdl: false, triggers: false, constraints: false }} schema="public" table="orders" />)
     expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Data', 'Columns', 'Indexes'])
+  })
+
+  it('gates metadata tabs from capabilities rather than hardcoded engine names', async () => {
+    tablePreview.mockResolvedValue({ columns: [], rows: [] })
+    tableStructure.mockResolvedValue({ comment: '', columns: [], indexes: [], fks: [] })
+    // Even with engine='postgres', explicit nativeDdl=false hides FKs, Triggers and DDL.
+    const { rerender } = wrap(
+      <TablePane
+        conn={{ ...conn, engine: 'postgres' }}
+        connId="c1"
+        caps={{ ...caps, nativeDdl: false, triggers: false, er: false, constraints: false }}
+        schema="public"
+        table="orders"
+      />,
+    )
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Data', 'Columns', 'Indexes'])
+
+    // With nativeDdl=true but triggers=false, Triggers is hidden while Foreign keys and DDL stay.
+    rerender(
+      <LanguageProvider><DataProvider>
+        <TablePane
+          conn={{ ...conn, engine: 'postgres' }}
+          connId="c1"
+          caps={{ ...caps, nativeDdl: true, triggers: false, er: true, constraints: true }}
+          schema="public"
+          table="orders"
+        />
+      </DataProvider></LanguageProvider>,
+    )
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Data', 'Columns', 'Indexes', 'Foreign keys', 'DDL'])
   })
 
   it('attaches structure comments to the DataGrid columns by column name', async () => {

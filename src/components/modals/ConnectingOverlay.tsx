@@ -12,7 +12,7 @@ export interface ConnectingOverlayProps {
 export function ConnectingOverlay({ name }: ConnectingOverlayProps) {
   const { t } = useTranslation()
   return (
-    <div style={{ position: 'absolute', inset: 0, zIndex: 74, background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
+    <div style={{ position: 'absolute', inset: 0, zIndex: 74, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
       <div className="pop-in col" style={{ alignItems: 'center', gap: 14, padding: '26px 34px', background: 'var(--surface-card)', borderRadius: 18, border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-window)' }}>
         <Icon name="loader" size={26} className="spin" style={{ color: 'var(--accent-primary)' }} />
         <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{t('modals.connectingTo', { name })}</span>

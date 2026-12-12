@@ -64,7 +64,7 @@ export function AuthGate({ users, onLogin, onCreate, onCancel }: AuthGateProps) 
 
   return (
     <div style={{ position: 'absolute', inset: 0, zIndex: 90, display: 'grid', placeItems: 'center',
-      background: 'color-mix(in srgb, var(--cta-bg) 55%, transparent)', backdropFilter: 'blur(10px)' }}>
+      background: 'var(--backdrop-bg)', backdropFilter: 'blur(10px)' }}>
       <div className="pop-in col" style={{ width: 380, background: 'var(--surface-card)', border: '1px solid var(--border-hairline)', borderRadius: 20, boxShadow: 'var(--shadow-window)', overflow: 'hidden', position: 'relative' }}>
         {/* close / cancel — first-run only, so an accidental auth-enable can be backed out */}
         {users.length === 0 && onCancel && (

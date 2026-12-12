@@ -63,10 +63,14 @@ export async function rpc<T>(cmd: string, args?: Record<string, unknown>): Promi
       throw new Error(res.ok ? `Invalid JSON response (HTTP ${res.status})` : `HTTP ${res.status}`)
     }
     if (!res.ok) {
-      const msg = (data && typeof data === 'object' && 'error' in data)
-        ? String((data as { error: unknown }).error)
-        : `HTTP ${res.status}`
-      throw new Error(msg)
+      const obj = (data && typeof data === 'object') ? (data as Record<string, unknown>) : null
+      const msg = obj && 'error' in obj ? String(obj.error) : `HTTP ${res.status}`
+      const err = new Error(msg) as Error & { kind?: string; details?: Record<string, unknown> }
+      if (obj && typeof obj.kind === 'string' && obj.kind) err.kind = obj.kind
+      if (obj && obj.details && typeof obj.details === 'object' && !Array.isArray(obj.details)) {
+        err.details = obj.details as Record<string, unknown>
+      }
+      throw err
     }
     return data as T
   }

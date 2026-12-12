@@ -376,7 +376,7 @@ function DeleteConfirm({ name, onCancel, onConfirm }: { name: string; onCancel: 
       onClick={onCancel}
       style={{
         position: 'absolute', inset: 0, zIndex: 70,
-        background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)',
+        background: 'var(--backdrop-bg)',
         backdropFilter: 'blur(3px)',
         display: 'grid', placeItems: 'center',
       }}>

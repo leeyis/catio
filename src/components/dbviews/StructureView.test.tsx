@@ -82,6 +82,35 @@ describe('StructureView 非关系型裁剪', () => {
     expect(screen.getByText(/^Columns/)).toBeInTheDocument()
     expect(screen.getByText(/^Indexes/)).toBeInTheDocument()
   })
+
+  it('respects explicit DbCapabilities overrides regardless of engine name', async () => {
+    tableStructure.mockResolvedValue(struct)
+    wrap(
+      <StructureView
+        table="orders"
+        connId="c1"
+        schema="public"
+        engine="postgres"
+        caps={{
+          writable: true,
+          transactions: false,
+          schemas: true,
+          sqlConsole: true,
+          er: false,
+          structureEdit: false,
+          views: false,
+          functions: false,
+          nativeDdl: false,
+          triggers: false,
+          constraints: false,
+        }}
+      />,
+    )
+    await screen.findByText('主键编号')
+    expect(screen.queryByText('DDL')).toBeNull()
+    expect(screen.queryByText(/^Triggers/)).toBeNull()
+    expect(screen.queryByText('Add column')).toBeNull()
+  })
 })
 
 describe('StructureView 索引删除安全门控', () => {

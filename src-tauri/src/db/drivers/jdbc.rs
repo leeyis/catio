@@ -81,6 +81,9 @@ fn plugin_jar_path() -> Result<PathBuf, DbError> {
     let built = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("jdbc-plugin/target/catio-jdbc-plugin.jar");
     if jar_is_usable(&built) { return Ok(de_verbatim(built)); }
+    let vendored = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources/catio-jdbc-plugin.jar");
+    if jar_is_usable(&vendored) { return Ok(de_verbatim(vendored)); }
     Err(DbError::ConnectFailed(
         "JDBC plugin jar not found — build src-tauri/jdbc-plugin (mvn package) \
          or set CATIO_JDBC_PLUGIN_JAR".into()))

@@ -1305,19 +1305,19 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
                 ) : (
                   <select aria-label="conjunction" value={rule.conjunction}
                     onChange={e => updateFilterRule(rule.id, { conjunction: e.target.value as 'AND' | 'OR' })}
-                    style={{ width: 58, border: '1px solid var(--border-hairline)', borderRadius: 7, padding: '4px 6px', background: 'var(--surface-card)', color: 'var(--text-primary)', font: 'inherit', fontSize: 12, outline: 'none' }}>
+                    style={{ width: 68, border: '1px solid var(--border-hairline)', borderRadius: 7, padding: '4px 24px 4px 6px', backgroundColor: 'var(--surface-card)', color: 'var(--text-primary)', font: 'inherit', fontSize: 12, outline: 'none' }}>
                     <option value="AND">AND</option>
                     <option value="OR">OR</option>
                   </select>
                 )}
                 <select aria-label="filter-column" value={rule.columnName}
                   onChange={e => updateFilterRule(rule.id, { columnName: e.target.value })}
-                  style={{ flex: '0 0 130px', border: '1px solid var(--border-hairline)', borderRadius: 7, padding: '4px 6px', background: 'var(--surface-card)', color: 'var(--text-primary)', font: 'inherit', fontSize: 12, outline: 'none' }}>
+                  style={{ flex: '0 0 130px', border: '1px solid var(--border-hairline)', borderRadius: 7, padding: '4px 24px 4px 6px', backgroundColor: 'var(--surface-card)', color: 'var(--text-primary)', font: 'inherit', fontSize: 12, outline: 'none' }}>
                   {columns.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
                 </select>
                 <select aria-label="filter-mode" value={rule.mode}
                   onChange={e => updateFilterRule(rule.id, { mode: e.target.value as FilterMode })}
-                  style={{ flex: '0 0 120px', border: '1px solid var(--border-hairline)', borderRadius: 7, padding: '4px 6px', background: 'var(--surface-card)', color: 'var(--text-primary)', font: 'inherit', fontSize: 12, outline: 'none' }}>
+                  style={{ flex: '0 0 120px', border: '1px solid var(--border-hairline)', borderRadius: 7, padding: '4px 24px 4px 6px', backgroundColor: 'var(--surface-card)', color: 'var(--text-primary)', font: 'inherit', fontSize: 12, outline: 'none' }}>
                   {filterModeOptions.map(o => <option key={o.value} value={o.value}>{t(o.labelKey)}</option>)}
                 </select>
                 {filterModeNeedsValue(rule.mode) && (
@@ -1526,7 +1526,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
           {/* 每页行数：下拉框 */}
           <select value={String(pageSize)} disabled={pendingTotal > 0 || refreshing || !!editing || applying} onChange={e => changePageSize(e.target.value)}
             title={t('dbviews.pageSize')} aria-label={t('dbviews.pageSize')}
-            style={{ height: 24, border: '1px solid var(--border-hairline)', borderRadius: 7, background: 'var(--surface-sunken)', color: 'var(--text-secondary)', fontSize: 11.5, padding: '0 4px', outline: 'none', fontFamily: 'inherit', cursor: 'pointer' }}>
+            style={{ height: 24, border: '1px solid var(--border-hairline)', borderRadius: 7, backgroundColor: 'var(--surface-sunken)', color: 'var(--text-secondary)', fontSize: 11.5, padding: '0 24px 0 6px', outline: 'none', fontFamily: 'inherit', cursor: 'pointer' }}>
             {[50, 100, 500].map(n => <option key={n} value={n}>{n}</option>)}
           </select>
           <button className="icon-btn bare" style={{ width: 22, height: 22 }} aria-label={t('dbviews.previousPage')} disabled={page <= 1 || refreshing || pendingTotal > 0 || !!editing || applying} onClick={() => gotoPage(page - 1)}><Icon name="chevron-left" size={14} /></button>
@@ -1538,7 +1538,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
       {/* DML preview gate — mirrors modals/ConnectSecretPrompt visual language */}
       {preview && (
         <div onClick={() => !applying && setPreview(null)}
-          style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
+          style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
           <div onClick={e => e.stopPropagation()} className="pop-in"
             style={{ width: 540, maxWidth: '90%', background: 'var(--surface-card)', borderRadius: 18, border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-window)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
             <div className="row" style={{ justifyContent: 'space-between', padding: '18px 20px 14px', borderBottom: '1px solid var(--border-hairline)' }}>
@@ -1595,7 +1595,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, statusTones
       {/* 批量编辑对话框：把同一个值写入选中的所有单元格（作为 pending edits）。 */}
       {bulkOpen && (
         <div onClick={() => setBulkOpen(false)}
-          style={{ position: 'fixed', inset: 0, zIndex: 80, background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
+          style={{ position: 'fixed', inset: 0, zIndex: 80, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
           <div onClick={e => e.stopPropagation()} className="pop-in"
             style={{ width: 460, maxWidth: '90%', background: 'var(--surface-card)', borderRadius: 18, border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-window)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
             <div className="row" style={{ justifyContent: 'space-between', padding: '18px 20px 14px', borderBottom: '1px solid var(--border-hairline)' }}>

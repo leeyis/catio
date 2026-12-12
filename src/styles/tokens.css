@@ -484,6 +484,7 @@
   --surface-inset: #ECEEF3;
   --logo-tile-bg: #F8FAFC;
   --logo-tile-border: #D9E0E9;
+  --backdrop-bg: rgba(15, 23, 42, 0.34);
 
   /* accent */
   --accent-primary: #1b1bb9;
@@ -540,6 +541,22 @@
   --ansi-bright-cyan: #67E8F9;
   --ansi-bright-white: #F9FAFB;
 
+  /* diff & syntax tokens */
+  --diff-add-bg: #F0FDF4;
+  --diff-add-word: rgba(22, 163, 74, 0.16);
+  --diff-add-fg: #15803D;
+  --diff-del-bg: #FEF2F2;
+  --diff-del-word: rgba(220, 38, 38, 0.14);
+  --diff-del-fg: #B91C1C;
+
+  --syn-kw: #1b1bb9;
+  --syn-fn: #334155;
+  --syn-str: #475569;
+  --syn-num: #0F172A;
+  --syn-com: #94A3B8;
+
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748B' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
   /* shadows */
   --shadow-card: 0 2px 8px rgba(15,23,42,0.05);
   --shadow-input: 0 4px 14px -4px rgba(15,23,42,0.05);
@@ -557,8 +574,9 @@
   --surface-subtle: #1E1A14;
   --surface-sunken: #2C261E;
   --surface-inset: #1B1711;
-  --logo-tile-bg: #F8FAFC;
-  --logo-tile-border: #D9E0E9;
+  --logo-tile-bg: #EFE9DF;
+  --logo-tile-border: rgba(212, 165, 116, 0.22);
+  --backdrop-bg: rgba(10, 7, 4, 0.62);
 
   --accent-primary: #D4A574;
   --accent-soft: rgba(212,165,116,0.15);
@@ -592,6 +610,21 @@
   --term-fg: #EDE2D2;
   --term-dim: #8A7C68;
 
+  --diff-add-bg: rgba(52,199,89,0.10);
+  --diff-add-word: rgba(52,199,89,0.22);
+  --diff-add-fg: #6EE7B7;
+  --diff-del-bg: rgba(220,38,38,0.12);
+  --diff-del-word: rgba(240,133,127,0.22);
+  --diff-del-fg: #FCA5A5;
+
+  --syn-kw: #D4A574;
+  --syn-fn: #EDE2D2;
+  --syn-str: #B8A78E;
+  --syn-num: #F5EEE2;
+  --syn-com: #756A58;
+
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239E927E' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
   --shadow-card: 0 2px 8px rgba(0,0,0,0.30);
   --shadow-input: 0 4px 14px -4px rgba(0,0,0,0.34);
   --shadow-pill: 0 4px 12px -2px rgba(0,0,0,0.40);
@@ -608,8 +641,9 @@
   --surface-subtle: #091210;
   --surface-sunken: #12241B;
   --surface-inset: #081009;
-  --logo-tile-bg: #F8FAFC;
-  --logo-tile-border: #D9E0E9;
+  --logo-tile-bg: #E3EFE7;
+  --logo-tile-border: rgba(74, 222, 128, 0.20);
+  --backdrop-bg: rgba(2, 6, 4, 0.66);
 
   --accent-primary: #4ADE80;
   --accent-soft: rgba(74,222,128,0.14);
@@ -642,6 +676,21 @@
   --term-fg: #DBF3E3;
   --term-dim: #5E7D6A;
 
+  --diff-add-bg: rgba(52,211,153,0.10);
+  --diff-add-word: rgba(52,211,153,0.22);
+  --diff-add-fg: #6EE7B7;
+  --diff-del-bg: rgba(248,113,113,0.11);
+  --diff-del-word: rgba(248,113,113,0.22);
+  --diff-del-fg: #FCA5A5;
+
+  --syn-kw: #4ADE80;
+  --syn-fn: #DBF3E3;
+  --syn-str: #93B8A2;
+  --syn-num: #E7F5EC;
+  --syn-com: #56705F;
+
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%237A9A87' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
   --shadow-card: 0 2px 8px rgba(0,0,0,0.40);
   --shadow-input: 0 4px 14px -4px rgba(0,0,0,0.44);
   --shadow-pill: 0 4px 12px -2px rgba(0,0,0,0.5);
@@ -672,10 +721,47 @@ html, body {
 *::-webkit-scrollbar { width: 0; height: 0; background: transparent; }
 .mono { font-family: var(--font-mono, 'Geist Mono', ui-monospace, 'SF Mono', Menlo, monospace); }
 button { font-family: inherit; cursor: pointer; border: none; background: none; }
-input, textarea { font-family: inherit; }
+input, select, textarea { font-family: inherit; }
+/* 全局统一 <select> 向下箭头与自定义暗色复选框（禁止组件用 background: 简写覆盖 background-image）。 */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px 12px;
+  padding-right: 28px;
+  cursor: pointer;
+}
 /* 原生下拉:展开的 option 列表默认是系统白底,深色主题下看不清。
    统一跟随主题面板色(浅色主题同样协调)。 */
-select option { background: var(--surface-elevated); color: var(--text-primary); }
+select option { background-color: var(--surface-elevated); color: var(--text-primary); }
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  flex: none;
+  margin: 0;
+  border: 1.5px solid var(--border-hairline-alt);
+  background: var(--surface-card);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+input[type="checkbox"]:hover { border-color: var(--text-tertiary); }
+input[type="checkbox"]:checked { background: var(--accent-primary); border-color: var(--accent-primary); }
+input[type="checkbox"]:checked::after {
+  content: '';
+  width: 8px;
+  height: 4.5px;
+  border-left: 1.8px solid var(--on-accent);
+  border-bottom: 1.8px solid var(--on-accent);
+  transform: rotate(-45deg) translate(0.5px, -0.5px);
+}
+input[type="checkbox"]:disabled { opacity: 0.45; cursor: not-allowed; }
 ::selection { background: color-mix(in srgb, var(--accent-primary) 26%, transparent); }
 
 /* Theme the complete native scrollbar surface. Windows WebView2 otherwise
@@ -927,6 +1013,20 @@ select option { background: var(--surface-elevated); color: var(--text-primary);
   display: block;
   margin: auto;
   transform-origin: center;
+}
+.engine-glyph {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  padding: 2px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--logo-tile-bg);
+  border: 1px solid var(--logo-tile-border);
+  line-height: 0;
 }
 
 /* toggle §6.7 */

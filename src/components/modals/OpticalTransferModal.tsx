@@ -87,7 +87,7 @@ export function OpticalTransferModal({ item, sessionId, onClose }: { item: SftpI
     else if (dialog.current?.requestFullscreen) { try { await dialog.current.requestFullscreen() } catch { setExpanded(v => !v) } }
     else setExpanded(v => !v)
   }
-  return createPortal(<div style={{ position: 'fixed', inset: 0, zIndex: 180, background: 'color-mix(in srgb, var(--cta-bg) 48%, transparent)', display: 'grid', placeItems: 'center' }}>
+  return createPortal(<div style={{ position: 'fixed', inset: 0, zIndex: 180, background: 'var(--backdrop-bg)', display: 'grid', placeItems: 'center' }}>
     <div ref={dialog} role="dialog" aria-modal="true" aria-label={t('optical.title')} tabIndex={-1} className="col"
       style={{ width: expanded ? '100vw' : 'min(1000px, 96vw)', height: expanded ? '100vh' : '94vh', background: 'var(--surface-card)', color: 'var(--text-primary)', border: '1px solid var(--border-hairline)', borderRadius: expanded ? 0 : 16, overflow: 'hidden', boxShadow: 'var(--shadow-window)' }}>
       <div className="row gap12" style={{ padding: '12px 18px', borderBottom: '1px solid var(--border-hairline)' }}>

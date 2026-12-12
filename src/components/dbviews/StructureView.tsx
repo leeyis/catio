@@ -5,7 +5,7 @@ import { useReportDatabaseWork } from '../../state/databaseDraftWork'
 import { Icon } from '../Icon'
 import { Btn, IconBtn, Segmented, Toggle } from '../atoms'
 import { useData } from '../../state/DataContext'
-import { tableStructure, runQuery, dropTableChildObject, dbErrMsg } from '../../services/db'
+import { tableStructure, runQuery, dropTableChildObject, dbErrMsg, type DbCapabilities } from '../../services/db'
 import type { StructColumn, StructIndex, StructFk, StructTrigger, TableStructure } from '../../services/types'
 import { highlightSQL } from './highlightSQL'
 import { dialectFor, qualifiedTable, buildAddColumn, buildModifyColumn, buildDropColumn, buildCreateTableDDL, type ColumnDraft } from './structureDdl'
@@ -21,6 +21,8 @@ export interface StructureViewProps {
   schema?: string
   /** Engine string (Connection.engine / DbType) — selects identifier quoting. Postgres-first. */
   engine?: string
+  /** Declarative backend capability manifest; gates DDL/FK/trigger/editing surfaces. */
+  caps?: DbCapabilities
   /** Whether structure EDITING (add/modify/drop column) is supported by the engine
    *  (capabilities.structureEdit). Viewing columns is always allowed. Defaults true. */
   canEdit?: boolean
@@ -62,7 +64,7 @@ export function StructureView(props: StructureViewProps) {
   return <StructureContent key={JSON.stringify([props.connId, props.schema, props.table, props.engine])} {...props} />
 }
 
-function StructureContent({ table, connId, schema, engine, canEdit = true, section }: StructureViewProps) {
+function StructureContent({ table, connId, schema, engine, caps, canEdit = true, section }: StructureViewProps) {
   const { t } = useTranslation()
   const D = useData()
   const mockSt = D.tableStructures[table] || D.tableStructures['orders']
@@ -128,15 +130,15 @@ function StructureContent({ table, connId, schema, engine, canEdit = true, secti
   // structure edits — MongoDB/ClickHouse/… can VIEW structure but not ALTER it). ----
   const editable = !!connId && canEdit && !loading && !structErr && !!liveSt
   const dialect = dialectFor(engine)
-  // Schemaless / non-relational engines have no DDL: hide the DDL + 外键 tabs and
-  // the 添加列 button (MongoDB infers 列/索引 from sampled docs but has no
-  // CREATE TABLE / FK concept). Relational engines keep the full set.
+  // 优先由 DbCapabilities 驱动；无 caps 的独立测试/调用按非关系型引擎兜底。
   const eng = (engine ?? '').toLowerCase()
-  const hasDdl = !['mongodb', 'elasticsearch', 'redis'].includes(eng)
-  // If the engine lacks DDL but the active tab is one of the hidden ones, fall back.
+  const hasDdl = caps?.nativeDdl ?? !['mongodb', 'elasticsearch', 'redis'].includes(eng)
+  const hasFks = hasDdl && (caps ? (caps.er || caps.constraints !== false) : true)
+  const hasTriggers = hasDdl && (caps?.triggers ?? true)
+  // If the engine lacks DDL/FK/Triggers but the active tab is one of the hidden ones, fall back.
   useEffect(() => {
-    if (!hasDdl && (tab === 'ddl' || tab === 'fks' || tab === 'triggers')) setTab('columns')
-  }, [hasDdl, tab])
+    if ((!hasDdl && tab === 'ddl') || (!hasFks && tab === 'fks') || (!hasTriggers && tab === 'triggers')) setTab('columns')
+  }, [hasDdl, hasFks, hasTriggers, tab])
   const sqlQualified = qualifiedTable(dialect, schema, table)
   // Open add/modify form (null = closed).
   const [form, setForm] = useState<ColForm | null>(null)
@@ -269,11 +271,9 @@ function StructureContent({ table, connId, schema, engine, canEdit = true, secti
         <Segmented size="sm" value={tab} onChange={setTab} options={[
           { value: 'columns', label: `${t('dbviews.tabColumns')} (${loading ? '…' : structErr ? '—' : st.columns.length})` },
           { value: 'indexes', label: `${t('dbviews.tabIndexes')} (${loading ? '…' : structErr ? '—' : st.indexes.length})` },
-          ...(hasDdl ? [
-            { value: 'fks', label: `${t('dbviews.tabFks')} (${loading ? '…' : structErr ? '—' : st.fks.length})` },
-            { value: 'triggers', label: `${t('dbviews.tabTriggers')} (${loading ? '…' : structErr ? '—' : st.triggers.length})` },
-            { value: 'ddl', label: 'DDL' },
-          ] : []),
+          ...(hasFks ? [{ value: 'fks', label: `${t('dbviews.tabFks')} (${loading ? '…' : structErr ? '—' : st.fks.length})` }] : []),
+          ...(hasTriggers ? [{ value: 'triggers', label: `${t('dbviews.tabTriggers')} (${loading ? '…' : structErr ? '—' : st.triggers.length})` }] : []),
+          ...(hasDdl ? [{ value: 'ddl', label: 'DDL' }] : []),
         ]} />
       </div>}
       <div className="db-structure-toolbar">
@@ -429,7 +429,7 @@ function StructureContent({ table, connId, schema, engine, canEdit = true, secti
       {/* Add / Modify column form — modal, mirrors the DML preview gate's visual language */}
       {form && (
         <div onClick={() => setForm(null)}
-          style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
+          style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
           <div onClick={e => e.stopPropagation()} className="pop-in"
             style={{ width: 460, maxWidth: '90%', background: 'var(--surface-card)', borderRadius: 18, border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-window)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
             <div className="row" style={{ justifyContent: 'space-between', padding: '18px 20px 14px', borderBottom: '1px solid var(--border-hairline)' }}>
@@ -478,7 +478,7 @@ function StructureContent({ table, connId, schema, engine, canEdit = true, secti
       {/* DDL preview gate — mirrors DataGrid's "Review changes" modal */}
       {preview && (
         <div onClick={() => !applying && setPreview(null)}
-          style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
+          style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
           <div onClick={e => e.stopPropagation()} className="pop-in"
             style={{ width: 540, maxWidth: '90%', background: 'var(--surface-card)', borderRadius: 18, border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-window)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
             <div className="row" style={{ justifyContent: 'space-between', padding: '18px 20px 14px', borderBottom: '1px solid var(--border-hairline)' }}>
@@ -509,7 +509,7 @@ function StructureContent({ table, connId, schema, engine, canEdit = true, secti
       {/* Child-object (index/FK/trigger) drop confirmation — reuses the gate's visual language */}
       {childDrop && (
         <div onClick={() => !childDropping && setChildDrop(null)}
-          style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
+          style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
           <div onClick={e => e.stopPropagation()} className="pop-in"
             style={{ width: 460, maxWidth: '90%', background: 'var(--surface-card)', borderRadius: 18, border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-window)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
             <div className="row" style={{ justifyContent: 'space-between', padding: '18px 20px 14px', borderBottom: '1px solid var(--border-hairline)' }}>

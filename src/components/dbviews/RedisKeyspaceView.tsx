@@ -147,7 +147,7 @@ function RedisKeyspaceBody({
   const inputStyle: React.CSSProperties = {
     flex: '1 1 120px', minWidth: 0, fontSize: 12, padding: '5px 8px',
     borderRadius: 6, border: '1px solid var(--border-subtle)',
-    background: 'var(--surface-sunken)', color: 'var(--text-primary)',
+    backgroundColor: 'var(--surface-sunken)', color: 'var(--text-primary)',
   }
 
   return (
@@ -169,7 +169,7 @@ function RedisKeyspaceBody({
             aria-label={t('dbviews.redisEditOperation')}
             value={op}
             onChange={e => setOp(e.target.value as EditOp)}
-            style={{ ...inputStyle, flex: '0 1 180px' }}
+            style={{ ...inputStyle, padding: '5px 28px 5px 8px', flex: '0 1 180px' }}
           >
             {EDIT_OPS.map(o => <option key={o} value={o}>{t(`dbviews.${OP_LABEL[o]}`)}</option>)}
           </select>

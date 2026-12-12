@@ -12,7 +12,7 @@ import type { RedisEdit } from '../components/dbviews/redisEdit'
 // set neither flag) keep their mock path unchanged.
 import { rpc, isTauri, isServer, subscribe, ensureSubscription } from './transport'
 
-export { dbErrMsg } from './dbError'
+export { dbErrMsg, parseDbError, dbErrKind, dbErrDetails, type StructuredDbError } from './dbError'
 
 // ---- DB engine types ----
 
@@ -56,6 +56,38 @@ export interface DbCapabilities {
   views: boolean
   /** 引擎是否有"存储函数/过程"概念 — 无则隐藏 Functions 节点（SQLite/Rqlite/Mongo/ES/Redis 为 false）。 */
   functions: boolean
+  /** 客户端证书 mTLS 支持（SQL Server tiberius 为 false）。 */
+  mtls?: boolean
+  /** 是否支持原生/关系型 DDL 内省（Mongo/ES/Redis 为 false）。 */
+  nativeDdl?: boolean
+  /** 是否支持多变更表结构设计器。 */
+  tableDesigner?: boolean
+  /** 是否支持 SQLite 安全表重建流水线（仅 SQLite 为 true）。 */
+  sqliteRebuild?: boolean
+  /** 是否支持表级约束与可靠主键（CHECK/UNIQUE/PK）。 */
+  constraints?: boolean
+  /** 是否支持分区元数据。 */
+  partitions?: boolean
+  /** 是否支持序列对象。 */
+  sequences?: boolean
+  /** 是否支持物化视图。 */
+  materializedViews?: boolean
+  /** 是否支持触发器。 */
+  triggers?: boolean
+  /** 是否支持跨库 Schema Diff。 */
+  schemaDiff?: boolean
+  /** 是否支持批量 Data Compare。 */
+  dataCompare?: boolean
+  /** 是否支持多对象结构+数据迁移。 */
+  structureTransfer?: boolean
+  /** 是否支持执行计划 EXPLAIN。 */
+  explainPlan?: boolean
+  /** 是否支持流式导出。 */
+  streamingExport?: boolean
+  /** 是否支持大字段流式分块读写。 */
+  largeValueChunks?: boolean
+  /** 是否支持无主键表的物理行标识（PG ctid / SQLite _rowid_ 等）。 */
+  rowIdentity?: boolean
 }
 
 export interface DbConnectResult {

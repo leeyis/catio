@@ -40,6 +40,7 @@ export interface DbWorkbenchProps {
 
 /** All-enabled capabilities — used when no active backend connection is found (mock/demo). */
 const ALL_ENABLED: DbCapabilities = {
+  querySessions: true,
   writable: true,
   transactions: true,
   schemas: true,
@@ -48,6 +49,22 @@ const ALL_ENABLED: DbCapabilities = {
   structureEdit: true,
   views: true,
   functions: true,
+  mtls: true,
+  nativeDdl: true,
+  tableDesigner: true,
+  sqliteRebuild: false,
+  constraints: true,
+  partitions: true,
+  sequences: true,
+  materializedViews: true,
+  triggers: true,
+  schemaDiff: true,
+  dataCompare: true,
+  structureTransfer: true,
+  explainPlan: true,
+  streamingExport: true,
+  largeValueChunks: true,
+  rowIdentity: true,
 }
 
 /** 统一 tab:表预览 / 对象源码 / SQL 查询 / ER 图(照 dbx 的 QueryTab.mode 思路)。
@@ -378,10 +395,14 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     }
   }, [tabMenu])
 
+  const canDataCompare = caps.dataCompare ?? caps.sqlConsole
+  const canExportDatabase = caps.streamingExport ?? caps.nativeDdl ?? supportsDdlExport(conn.engine)
+  const hasRelationalDdl = caps.nativeDdl ?? !['mongodb', 'redis', 'elasticsearch'].includes((conn.engine ?? '').toLowerCase())
+
   const commands:DatabaseCommand[]=[
     ...(caps.sqlConsole?[{id:'query',label:t('workbench.newQuery'),icon:'file-code',run:()=>newQuery(undefined,namespace?.name)}]:[]),
     ...(caps.er?[{id:'er',label:t('workbench.erDiagram'),icon:'network',run:()=>openER()}]:[]),
-    ...(connId?[{id:'compare',label:t('compare.title'),icon:'git-compare',run:openCompare}]:[]),
+    ...(connId&&canDataCompare?[{id:'compare',label:t('compare.title'),icon:'git-compare',run:openCompare}]:[]),
     {id:'refresh',label:t('workbench.refresh'),icon:'refresh-cw',run:refreshSchema},
     ...namespaces.flatMap(ns=>[
       ...ns.tables.map(table=>({id:tabIdOf.table(ns.name,table.name),label:table.name,detail:ns.name,icon:'table-2',run:()=>pickTable(ns.name,table.name,true)})),
@@ -393,15 +414,15 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
     <DatabaseWorkProvider owner={{ownerId:workbenchId+':tasks',workbenchId,profileId:conn.id}}><div className="db-workbench" onKeyDown={event=>{if(shown&&!event.defaultPrevented&&!event.nativeEvent.isComposing&&event.nativeEvent.keyCode!==229&&(event.ctrlKey||event.metaKey)&&event.shiftKey&&event.key.toLowerCase()==='p'){event.preventDefault();event.stopPropagation();setCommandsOpen(true)}}} style={{ display: 'flex', alignItems: 'stretch', height: '100%', width: '100%', flex: 1, minHeight: 0, minWidth: 0, overflow: 'hidden' }}>
       <SchemaBrowser width={sidebarWidth} visible={shown} onPick={pickTable} onPickObject={pickObject} onPin={(schema,name)=>pickTable(schema,name,true)} onPinObject={(schema,name,kind)=>pickObject(schema,name,kind,true)}
         active={activeTab?.kind === 'table' ? { schema: activeTab.schema, table: activeTab.table } : null}
-        onNewQuery={(schema) => newQuery(undefined, schema ?? namespace?.name)} onOpenER={openER} onOpenCompare={connId ? openCompare : undefined} onOpenCommands={()=>setCommandsOpen(true)} onNewObjectTemplate={onNewObjectTemplate} onRefresh={refreshSchema}
+        onNewQuery={(schema) => newQuery(undefined, schema ?? namespace?.name)} onOpenER={openER} onOpenCompare={connId && canDataCompare ? openCompare : undefined} onOpenCommands={()=>setCommandsOpen(true)} onNewObjectTemplate={onNewObjectTemplate} onRefresh={refreshSchema}
         onObjectAdmin={connId ? (op, objectType, schema, name) => setAdminObj({ op, objectType, schema, name }) : undefined}
         onTransferData={connId ? (schema, table) => setTransferSource({ schema, table }) : undefined}
-        onExportDatabase={connId && supportsDdlExport(conn.engine) ? (schema) => setExportSchema(schema) : undefined}
+        onExportDatabase={connId && canExportDatabase ? (schema) => setExportSchema(schema) : undefined}
         refreshing={refreshing}
         erActive={activeTab?.kind === 'er'} sqlActive={activeTab?.kind === 'sql'}
         disabledSql={!caps.sqlConsole} disabledEr={!caps.er}
         canSqlConsole={caps.sqlConsole} canEr={caps.er} canStructureEdit={caps.structureEdit}
-        canViews={caps.views} canFunctions={caps.functions}
+        canViews={caps.views} canFunctions={caps.functions} canDataCompare={canDataCompare}
         collapsed={effectiveCollapsed} onToggleCollapse={() => setSidebarCollapsed(c => !c)}
         schemas={connId ? namespaces : undefined} connId={connId??undefined} onLoadNamespace={metadata.loadNamespace} conn={connId ? conn : undefined} live={!!connId} loading={schemaLoading} />
       {!effectiveCollapsed&&<div role="separator" aria-orientation="vertical" aria-label={t('dbviews.resizeColumnHint')} tabIndex={0} onKeyDown={event=>{if(['ArrowLeft','ArrowRight'].includes(event.key)){event.preventDefault();setSidebarWidth(width=>Math.max(176,Math.min(360,width+(event.key==='ArrowLeft'?-12:12))))}}} onPointerDown={event=>{event.preventDefault();sidebarDrag.current={x:event.clientX,width:sidebarWidth};event.currentTarget.setPointerCapture(event.pointerId)}} onPointerMove={event=>{const drag=sidebarDrag.current;if(drag)setSidebarWidth(Math.max(176,Math.min(360,drag.width+event.clientX-drag.x)))}} onPointerUp={event=>{sidebarDrag.current=null;event.currentTarget.releasePointerCapture(event.pointerId)}} onLostPointerCapture={()=>{sidebarDrag.current=null}} style={{width:5,flex:'none',cursor:'col-resize',background:'var(--surface-subtle)'}}/>}
@@ -503,7 +524,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
               <div className="db-welcome-mark"><Icon name="database" size={26}/></div>
               <span className="mono" style={{fontSize:11}}>{conn.name} · {conn.engineId??conn.engine}</span>
               <h2>{t('dbviews.workspace.welcome')}</h2>
-              <p>{t(['mongodb','redis','elasticsearch'].includes(conn.engine??'')?'workbench.noTabsHint':'dbviews.workspace.welcomeHint')}</p>
+              <p>{t(hasRelationalDdl ? 'dbviews.workspace.welcomeHint' : 'workbench.noTabsHint')}</p>
               <span className="db-welcome-shortcut"><kbd>Ctrl / ⌘ Shift P</kbd>{t('dbviews.commands')}</span>
             </div>
           )}
@@ -581,7 +602,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
           />
         )}
         {adminMsg && (
-          <div className="row gap6" style={{ position: 'absolute', left: 12, bottom: 12, zIndex: 80, maxWidth: 420, padding: '9px 12px', borderRadius: 10,
+          <div data-testid="db-toast" className="row gap6" style={{ position: 'absolute', left: 12, bottom: 12, zIndex: 80, maxWidth: 420, padding: '9px 12px', borderRadius: 10,
             border: `1px solid ${adminMsg.kind === 'ok' ? 'var(--border-hairline)' : 'var(--danger-border)'}`,
             background: adminMsg.kind === 'ok' ? 'var(--surface-card)' : 'var(--danger-soft)',
             color: adminMsg.kind === 'ok' ? 'var(--text-primary)' : 'var(--danger-fg)', fontSize: 12, boxShadow: 'var(--shadow-window)' }}>
@@ -591,7 +612,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
           </div>
         )}
         {createErr && (
-          <div className="row gap6" style={{ position: 'absolute', left: 12, bottom: 12, zIndex: 80, maxWidth: 420, padding: '9px 12px', borderRadius: 10, border: '1px solid var(--danger-border)', background: 'var(--danger-soft)', color: 'var(--danger-fg)', fontSize: 12, boxShadow: 'var(--shadow-window)' }}>
+          <div data-testid="db-toast" className="row gap6" style={{ position: 'absolute', left: 12, bottom: 12, zIndex: 80, maxWidth: 420, padding: '9px 12px', borderRadius: 10, border: '1px solid var(--danger-border)', background: 'var(--danger-soft)', color: 'var(--danger-fg)', fontSize: 12, boxShadow: 'var(--shadow-window)' }}>
             <Icon name="alert-triangle" size={14} style={{ flex: 'none' }} />
             <span>{t('dbviews.applyError', { message: createErr })}</span>
             <button className="icon-btn bare" style={{ width: 20, height: 20, marginLeft: 'auto' }} onClick={() => setCreateErr(null)}><Icon name="x" size={12} /></button>
@@ -599,7 +620,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
         )}
         {refreshErr && (
           /* createErr toast 占同一角落时上移错开,避免互相遮挡。 */
-          <div className="row gap6" style={{ position: 'absolute', left: 12, bottom: createErr ? 58 : 12, zIndex: 80, maxWidth: 420, padding: '9px 12px', borderRadius: 10, border: '1px solid var(--danger-border)', background: 'var(--danger-soft)', color: 'var(--danger-fg)', fontSize: 12, boxShadow: 'var(--shadow-window)' }}>
+          <div data-testid="db-toast" className="row gap6" style={{ position: 'absolute', left: 12, bottom: createErr ? 58 : 12, zIndex: 80, maxWidth: 420, padding: '9px 12px', borderRadius: 10, border: '1px solid var(--danger-border)', background: 'var(--danger-soft)', color: 'var(--danger-fg)', fontSize: 12, boxShadow: 'var(--shadow-window)' }}>
             <Icon name="alert-triangle" size={14} style={{ flex: 'none' }} />
             <span>{t('workbench.refreshFailed', { message: refreshErr })}</span>
             <button className="icon-btn bare" style={{ width: 20, height: 20, marginLeft: 'auto' }} onClick={() => metadata.clearRefreshError()}><Icon name="x" size={12} /></button>
@@ -607,7 +628,7 @@ export function DbWorkbench({ conn, density, active: shown = true, workspaceTabI
         )}
         {schemaErr && (
           /* 库结构加载失败:不再静默回落到 mock 演示树,而是明确报错。 */
-          <div className="row gap6" style={{ position: 'absolute', left: 12, bottom: 12 + (createErr ? 46 : 0) + (refreshErr ? 46 : 0), zIndex: 80, maxWidth: 460, padding: '9px 12px', borderRadius: 10, border: '1px solid var(--danger-border)', background: 'var(--danger-soft)', color: 'var(--danger-fg)', fontSize: 12, boxShadow: 'var(--shadow-window)' }}>
+          <div data-testid="db-toast" className="row gap6" style={{ position: 'absolute', left: 12, bottom: 12 + (createErr ? 46 : 0) + (refreshErr ? 46 : 0), zIndex: 80, maxWidth: 460, padding: '9px 12px', borderRadius: 10, border: '1px solid var(--danger-border)', background: 'var(--danger-soft)', color: 'var(--danger-fg)', fontSize: 12, boxShadow: 'var(--shadow-window)' }}>
             <Icon name="alert-triangle" size={14} style={{ flex: 'none' }} />
             <span>{t('workbench.schemaLoadFailed', { message: schemaErr })}</span>
             <button className="icon-btn bare" style={{ width: 20, height: 20, marginLeft: 'auto' }} onClick={() => metadata.clearError()}><Icon name="x" size={12} /></button>

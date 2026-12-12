@@ -1,18 +1,14 @@
 use crate::db::DatabaseType;
+use crate::db::sql::identifiers;
 
 /// 标识符引用。照搬 dbx sql_dialect.rs：PG/SQLite 用 "x"，MySQL 用 `x`，SQLServer 用 [x]。
 pub fn quote_ident(db: DatabaseType, ident: &str) -> String {
-    use DatabaseType::*;
-    match db {
-        Mysql => format!("`{}`", ident.replace('`', "``")),
-        Sqlserver => format!("[{}]", ident.replace(']', "]]")),
-        _ => format!("\"{}\"", ident.replace('"', "\"\"")),
-    }
+    identifiers::quote_ident(db, ident)
 }
 
 /// SQL 字符串字面量转义（单引号加倍）。
 pub fn quote_literal(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    identifiers::quote_literal(s)
 }
 
 /// 给 SELECT 包一层分页。多数引擎用 LIMIT/OFFSET；SQLServer 用 OFFSET/FETCH。
@@ -29,11 +25,7 @@ pub fn paginate(db: DatabaseType, sql: &str, limit: u32, offset: u32) -> String 
 /// schema only when the engine has schema namespaces AND a non-empty schema was
 /// given; otherwise returns the bare quoted table.
 pub fn qualified_table(db: DatabaseType, has_schemas: bool, schema: Option<&str>, table: &str) -> String {
-    match schema {
-        Some(s) if has_schemas && !s.is_empty() =>
-            format!("{}.{}", quote_ident(db, s), quote_ident(db, table)),
-        _ => quote_ident(db, table),
-    }
+    identifiers::qualified_table(db, has_schemas, schema, table)
 }
 
 /// 服务端表查询的拼接(对齐 dbx 网格的 whereFilterInput/orderByInput)。

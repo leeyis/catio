@@ -48,6 +48,7 @@ use crate::db::db_admin_sql::{
     TableChildObjectType,
 };
 use crate::db::driver::{self, ConnectArgs, EditRequest};
+use crate::db::DbError;
 use crate::db::history::{self, HistoryEntry, SnippetEntry};
 use crate::db::ids::IdGen;
 use crate::db::manager::ConnManager;
@@ -358,7 +359,7 @@ async fn invoke(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<
 
     match dispatch(&st, &user, &req.cmd, req.args).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(e.into_json())).into_response(),
     }
 }
 
@@ -786,6 +787,53 @@ fn json_or_err<T: serde::Serialize>(r: Result<T, String>) -> Response {
 }
 
 fn estr<E: std::fmt::Display>(e: E) -> String { e.to_string() }
+
+struct InvokeError {
+    error: String,
+    kind: Option<&'static str>,
+    details: Option<Value>,
+}
+
+impl InvokeError {
+    fn structured(error: impl Into<String>, kind: &'static str, details: Value) -> Self {
+        Self { error: error.into(), kind: Some(kind), details: Some(details) }
+    }
+
+    fn not_found() -> Self {
+        Self::structured("connection not found", "NotFound", json!({}))
+    }
+
+    fn into_json(self) -> Value {
+        if let Some(kind) = self.kind {
+            json!({
+                "error": self.error,
+                "kind": kind,
+                "details": self.details.unwrap_or_else(|| json!({})),
+            })
+        } else {
+            json!({ "error": self.error })
+        }
+    }
+}
+
+impl From<String> for InvokeError {
+    fn from(error: String) -> Self { Self { error, kind: None, details: None } }
+}
+
+impl From<&str> for InvokeError {
+    fn from(error: &str) -> Self { Self { error: error.to_string(), kind: None, details: None } }
+}
+
+impl From<DbError> for InvokeError {
+    fn from(e: DbError) -> Self {
+        Self {
+            error: e.to_string(),
+            kind: Some(e.kind()),
+            details: Some(e.details().unwrap_or_else(|| json!({}))),
+        }
+    }
+}
+
 fn require<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| format!("`{key}` required"))
 }
@@ -801,6 +849,9 @@ fn u32_or(args: &Value, key: &str, default: u32) -> u32 {
 }
 fn from_arg<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Result<T, String> {
     serde_json::from_value(args.get(key).cloned().unwrap_or(Value::Null)).map_err(estr)
+}
+fn to_json_val<T: serde::Serialize>(v: T) -> Result<Value, InvokeError> {
+    serde_json::to_value(v).map_err(|e| InvokeError::from(estr(e)))
 }
 
 fn now_stamp() -> String {
@@ -837,7 +888,7 @@ fn record_history(st: &AppState, actor: &User, conn_id: &str, sql: &str, dur: St
 }
 
 /// Dispatch one `invoke(cmd, args)` to the shared core. Mirrors the Tauri command bodies.
-async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result<Value, String> {
+async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result<Value, InvokeError> {
     let conns = st.conns.as_ref();
     // ── Ownership gate ──────────────────────────────────────────────────────────────
     // Any command that references a live `connId`/`sessionId` must be issued by the OWNER of that
@@ -846,7 +897,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
     for field in ["connId", "sourceConnId", "targetConnId"] {
         if let Some(conn_id) = args.get(field).and_then(Value::as_str) {
             if !owns_resource(&st.conn_owners, conn_id, actor) {
-                return Err("connection not found".into());
+                return Err(InvokeError::not_found());
             }
         }
     }
@@ -856,12 +907,12 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         }
     }
     match cmd {
-        "installation_settings" => serde_json::to_value(&st.installation).map_err(estr),
+        "installation_settings" => to_json_val(&st.installation),
         // ── Connection lifecycle ────────────────────────────────────────────────
         "db_connect" => {
             let a: ConnectArgs = from_arg(&args, "args")?;
-            let drv = driver::connect(&a).await.map_err(estr)?;
-            let version = drv.test().await.map_err(estr)?;
+            let drv = driver::connect(&a).await?;
+            let version = drv.test().await?;
             let caps = drv.capabilities();
             let id = WEB_CONN_IDS.next();
             conns.insert(id.clone(), drv).await;
@@ -871,13 +922,13 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let name = args.get("name").and_then(Value::as_str).unwrap_or("");
             let db_type = args.get("args").and_then(|a| a.get("dbType")).and_then(Value::as_str).unwrap_or("");
             st.conn_meta.lock().unwrap().insert(id.clone(), (name.to_string(), db_type.to_string()));
-            serde_json::to_value(ConnectResult { conn_id: id, version, capabilities: caps }).map_err(estr)
+            to_json_val(ConnectResult { conn_id: id, version, capabilities: caps })
         }
         "db_test_connection" => {
             let a: ConnectArgs = from_arg(&args, "args")?;
             let started = Instant::now();
-            let drv = driver::connect(&a).await.map_err(estr)?;
-            let version = drv.test().await.map_err(estr)?;
+            let drv = driver::connect(&a).await?;
+            let version = drv.test().await?;
             Ok(json!({ "version": version, "latencyMs": started.elapsed().as_millis() as u64 }))
         }
         "db_disconnect" => {
@@ -886,7 +937,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             st.conn_meta.lock().unwrap().remove(conn_id);
             st.sql_files.cancel_connection(conn_id);
             if conns.remove(conn_id).await { Ok(Value::Null) }
-            else { Err("connection not found".into()) }
+            else { Err(InvokeError::not_found()) }
         }
 
         // ── Query / pagination / explain ────────────────────────────────────────
@@ -897,29 +948,29 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let ns = opt_str(&args, "defaultNamespace");
             let started = Instant::now();
             let result = conns.query_in_session(conn_id, sql, max_rows, ns, opt_str(&args, "executionId"),
-                args.get("timeoutMs").and_then(Value::as_u64), opt_str(&args,"querySessionId")).await.map_err(estr)?;
+                args.get("timeoutMs").and_then(Value::as_u64), opt_str(&args,"querySessionId")).await?;
             record_history(st, actor, conn_id, sql, format!("{}ms", started.elapsed().as_millis()), &args);
-            serde_json::to_value(result).map_err(estr)
+            to_json_val(result)
         }
         "db_split_query" => {
-            let driver = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
-            serde_json::to_value(commands::split_query_core(driver.db_type(), require(&args, "sql")?).map_err(estr)?).map_err(estr)
+            let driver = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(commands::split_query_core(driver.db_type(), require(&args, "sql")?)?)
         }
         "db_cancel_query" => {
-            conns.cancel_query_in_session(require(&args, "connId")?, require(&args, "executionId")?, opt_str(&args,"querySessionId")).await.map_err(estr)?;
+            conns.cancel_query_in_session(require(&args, "connId")?, require(&args, "executionId")?, opt_str(&args,"querySessionId")).await?;
             Ok(Value::Null)
         }
-        "db_open_query_session" => serde_json::to_value(conns.open_query_session(require(&args,"connId")?).await.map_err(estr)?).map_err(estr),
+        "db_open_query_session" => to_json_val(conns.open_query_session(require(&args,"connId")?).await?),
         "db_close_query_session" => {
-            conns.close_query_session(require(&args,"connId")?,require(&args,"querySessionId")?).await.map_err(estr)?;Ok(Value::Null)
+            conns.close_query_session(require(&args,"connId")?,require(&args,"querySessionId")?).await?;Ok(Value::Null)
         }
         "db_query_session_ping" => {
-            conns.touch_query_session(require(&args,"connId")?,require(&args,"querySessionId")?).await.map_err(estr)?;Ok(Value::Null)
+            conns.touch_query_session(require(&args,"connId")?,require(&args,"querySessionId")?).await?;Ok(Value::Null)
         }
-        "db_query_session_status" => serde_json::to_value(conns.query_session_status(require(&args,"connId")?,require(&args,"querySessionId")?).await.map_err(estr)?).map_err(estr),
-        "db_query_session_transaction" => serde_json::to_value(conns.query_session_transaction(require(&args,"connId")?,require(&args,"querySessionId")?,from_arg(&args,"action")?).await.map_err(estr)?).map_err(estr),
+        "db_query_session_status" => to_json_val(conns.query_session_status(require(&args,"connId")?,require(&args,"querySessionId")?).await?),
+        "db_query_session_transaction" => to_json_val(conns.query_session_transaction(require(&args,"connId")?,require(&args,"querySessionId")?,from_arg(&args,"action")?).await?),
         "db_query_page" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let sql = require(&args, "sql")?;
             let limit = u32_or(&args, "limit", 1000);
             let offset = u32_or(&args, "offset", 0);
@@ -927,129 +978,129 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let result=if let Some(session)=opt_str(&args,"querySessionId") {
                 conns.query_page_in_session(require(&args,"connId")?,session,sql,limit,offset,ns).await
             } else {drv.paginated_query_with_default_namespace(sql,limit,offset,ns).await};
-            serde_json::to_value(result.map_err(estr)?).map_err(estr)
+            to_json_val(result?)
         }
         "db_explain" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let sql = require(&args, "sql")?;
             let ns = opt_str(&args, "defaultNamespace");
             let built = crate::db::query_explain_sql::build_explain_sql(drv.db_type(), sql);
             match built.sql {
-                Some(explain_sql) => serde_json::to_value(
-                    conns.query_in_session(require(&args,"connId")?,&explain_sql,1000,ns,None,None,opt_str(&args,"querySessionId")).await.map_err(estr)?,
-                ).map_err(estr),
+                Some(explain_sql) => to_json_val(
+                    conns.query_in_session(require(&args,"connId")?,&explain_sql,1000,ns,None,None,opt_str(&args,"querySessionId")).await?,
+                ),
                 None => Err(match built.reason.as_deref() {
-                    Some("unsupported") => "此引擎不支持执行计划".into(),
-                    Some("empty") => "没有可解释的 SQL".into(),
-                    _ => "仅支持解释只读查询(SELECT/WITH/TABLE/VALUES)".into(),
+                    Some("unsupported") => InvokeError::structured("此引擎不支持执行计划", "Unsupported", json!({})),
+                    Some("empty") => InvokeError::structured("没有可解释的 SQL", "QueryFailed", json!({})),
+                    _ => InvokeError::structured("仅支持解释只读查询(SELECT/WITH/TABLE/VALUES)", "QueryFailed", json!({})),
                 }),
             }
         }
 
         // ── Schema / structure introspection ────────────────────────────────────
         "db_schema_catalog" => {
-            let driver=conns.get(require(&args,"connId")?).await.ok_or("connection not found")?;
-            serde_json::to_value(crate::db::metadata::catalog(driver.as_ref()).await.map_err(estr)?).map_err(estr)
+            let driver=conns.get(require(&args,"connId")?).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(crate::db::metadata::catalog(driver.as_ref()).await?)
         }
         "db_schema_namespace" => {
-            let driver=conns.get(require(&args,"connId")?).await.ok_or("connection not found")?;
-            serde_json::to_value(crate::db::metadata::namespace(driver.as_ref(),require(&args,"schema")?).await.map_err(estr)?).map_err(estr)
+            let driver=conns.get(require(&args,"connId")?).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(crate::db::metadata::namespace(driver.as_ref(),require(&args,"schema")?).await?)
         }
-        "db_search_objects" => serde_json::to_value(conns.search_metadata(require(&args,"connId")?,require(&args,"pattern")?,u32_or(&args,"limit",200) as usize,require(&args,"executionId")?).await.map_err(estr)?).map_err(estr),
-        "db_cancel_metadata" => {conns.cancel_metadata(require(&args,"connId")?,require(&args,"executionId")?).await.map_err(estr)?;Ok(Value::Null)}
+        "db_search_objects" => to_json_val(conns.search_metadata(require(&args,"connId")?,require(&args,"pattern")?,u32_or(&args,"limit",200) as usize,require(&args,"executionId")?).await?),
+        "db_cancel_metadata" => {conns.cancel_metadata(require(&args,"connId")?,require(&args,"executionId")?).await?;Ok(Value::Null)}
         "db_schema" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let mut out = Vec::new();
-            for s in drv.list_schemas().await.map_err(estr)? {
+            for s in drv.list_schemas().await? {
                 let tables = drv.list_tables(&s).await.unwrap_or_default();
                 out.push((s, tables));
             }
-            serde_json::to_value(out).map_err(estr)
+            to_json_val(out)
         }
         "db_table_structure" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let schema = opt_str(&args, "schema").unwrap_or("");
-            serde_json::to_value(drv.table_structure(schema, require(&args, "table")?).await.map_err(estr)?).map_err(estr)
+            to_json_val(drv.table_structure(schema, require(&args, "table")?).await?)
         }
         "db_column_catalog" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
-            serde_json::to_value(crate::db::metadata::columns(drv.as_ref(), require(&args, "schema")?).await.map_err(estr)?).map_err(estr)
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(crate::db::metadata::columns(drv.as_ref(), require(&args, "schema")?).await?)
         }
         "db_schema_columns" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
-            serde_json::to_value(drv.schema_columns(require(&args, "schema")?).await.map_err(estr)?).map_err(estr)
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(drv.schema_columns(require(&args, "schema")?).await?)
         }
         "db_schema_functions" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
-            serde_json::to_value(drv.list_functions(require(&args, "schema")?).await.map_err(estr)?).map_err(estr)
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(drv.list_functions(require(&args, "schema")?).await?)
         }
         "db_object_source" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
-            let src = drv.object_source(require(&args, "schema")?, require(&args, "name")?, require(&args, "kind")?).await.map_err(estr)?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            let src = drv.object_source(require(&args, "schema")?, require(&args, "name")?, require(&args, "kind")?).await?;
             Ok(Value::String(src))
         }
         "db_er_model" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
-            serde_json::to_value(drv.er_relations(require(&args, "schema")?).await.map_err(estr)?).map_err(estr)
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(drv.er_relations(require(&args, "schema")?).await?)
         }
         "db_keyspace_info" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
-            serde_json::to_value(drv.keyspace_info(require(&args, "schema")?).await.map_err(estr)?).map_err(estr)
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            to_json_val(drv.keyspace_info(require(&args, "schema")?).await?)
         }
 
         // ── Table data preview / filtered query ─────────────────────────────────
         "db_table_preview" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let schema = opt_str(&args, "schema");
             let table = require(&args, "table")?;
             let limit = u32_or(&args, "limit", 200);
             let offset = u32_or(&args, "offset", 0);
-            serde_json::to_value(drv.table_data(schema, table, limit, offset).await.map_err(estr)?).map_err(estr)
+            to_json_val(drv.table_data(schema, table, limit, offset).await?)
         }
         "db_table_query" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let result = drv.table_query(opt_str(&args, "schema"), require(&args, "table")?,
                 opt_str(&args, "whereClause"), opt_str(&args, "orderBy"),
-                u32_or(&args, "limit", 200), u32_or(&args, "offset", 0)).await.map_err(estr)?;
-            serde_json::to_value(result).map_err(estr)
+                u32_or(&args, "limit", 200), u32_or(&args, "offset", 0)).await?;
+            to_json_val(result)
         }
 
         // ── Grid edits (preview / apply) + Data-Compare sync batch ───────────────
         "db_preview_dml" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let req: EditRequest = from_arg(&args, "req")?;
-            if !drv.capabilities().writable { return Err("read-only engine".into()); }
+            if !drv.capabilities().writable { return Err(InvokeError::structured("read-only engine", "Unsupported", json!({}))); }
             if matches!(drv.db_type(), crate::db::DatabaseType::Mongodb | crate::db::DatabaseType::Elasticsearch | crate::db::DatabaseType::Redis) {
-                return Err("editing via SQL DML is not supported for this engine".into());
+                return Err(InvokeError::structured("editing via SQL DML is not supported for this engine", "Unsupported", json!({})));
             }
-            Ok(Value::String(commands::build_sql(drv.db_type(), &req).map_err(estr)?))
+            Ok(Value::String(commands::build_sql(drv.db_type(), &req)?))
         }
         "db_apply_edits" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let reqs: Vec<EditRequest> = from_arg(&args, "reqs")?;
-            Ok(json!(crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await.map_err(estr)?))
+            Ok(json!(crate::db::write_ops::apply_edits(drv.as_ref(), &reqs).await?))
         }
         "db_exec_batch" => {
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
-            if !drv.capabilities().writable { return Err("read-only engine".into()); }
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
+            if !drv.capabilities().writable { return Err(InvokeError::structured("read-only engine", "Unsupported", json!({}))); }
             if matches!(drv.db_type(), crate::db::DatabaseType::Mongodb | crate::db::DatabaseType::Elasticsearch | crate::db::DatabaseType::Redis) {
-                return Err("transactional batch execution is not supported for this engine".into());
+                return Err(InvokeError::structured("transactional batch execution is not supported for this engine", "Unsupported", json!({})));
             }
             let stmts: Vec<String> = from_arg::<Vec<String>>(&args, "statements")?
                 .into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
             if stmts.is_empty() { return Ok(json!(0u64)); }
-            Ok(json!(drv.exec_batch(&stmts).await.map_err(estr)?))
+            Ok(json!(drv.exec_batch(&stmts).await?))
         }
         "db_redis_edit" => {
             use crate::db::drivers::redis_command::{argv_to_command_string, build_confirmed_edit_argv, rows_affected_from_result};
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             if drv.db_type() != crate::db::DatabaseType::Redis {
-                return Err("db_redis_edit 仅支持 Redis 引擎".into());
+                return Err(InvokeError::structured("db_redis_edit 仅支持 Redis 引擎", "Unsupported", json!({})));
             }
             let edit = from_arg(&args, "edit")?;
             let confirm = args.get("confirm").and_then(Value::as_bool).unwrap_or(false);
-            let argv = build_confirmed_edit_argv(&edit, confirm).map_err(estr)?;
-            let r = drv.query(&argv_to_command_string(&argv), 0).await.map_err(estr)?;
+            let argv = build_confirmed_edit_argv(&edit, confirm)?;
+            let r = drv.query(&argv_to_command_string(&argv), 0).await?;
             Ok(json!(rows_affected_from_result(&r).unwrap_or(0)))
         }
 
@@ -1066,15 +1117,15 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
                 args.get("includeData").and_then(Value::as_bool).unwrap_or(false),
                 args.get("batchSize").and_then(Value::as_u64).map(|n| n as usize),
                 args.get("rowLimit").and_then(Value::as_u64).map(|n| n.min(u32::MAX as u64) as u32),
-            ).await.map_err(estr)?;
+            ).await?;
             Ok(Value::String(sql))
         }
 
         "db_sql_file_preview_bytes" | "db_run_sql_file_bytes" => {
-            crate::server_sql_file::handle(st,&actor.id.to_string(),cmd=="db_run_sql_file_bytes",args).await
+            crate::server_sql_file::handle(st,&actor.id.to_string(),cmd=="db_run_sql_file_bytes",args).await.map_err(InvokeError::from)
         }
         "db_cancel_sql_file" => {
-            st.sql_files.cancel(require(&args,"connId")?,require(&args,"executionId")?).map_err(estr)?;
+            st.sql_files.cancel(require(&args,"connId")?,require(&args,"executionId")?)?;
             Ok(Value::Null)
         }
 
@@ -1092,21 +1143,21 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let options: Option<crate::db::table_import::ImportParseOptions> = serde_json::from_value(args.get("parseOptions").cloned().unwrap_or(Value::Null)).map_err(estr)?;
             let fingerprint: Option<String> = serde_json::from_value(args.get("sourceFingerprint").cloned().unwrap_or(Value::Null)).map_err(estr)?;
             if cmd == "db_import_preview_bytes" {
-                return serde_json::to_value(crate::db::write_ops::import_preview_with_options(name, &bytes, options.as_ref()).map_err(estr)?).map_err(estr);
+                return to_json_val(crate::db::write_ops::import_preview_with_options(name, &bytes, options.as_ref())?);
             }
-            let drv = conns.get(require(&args, "connId")?).await.ok_or("connection not found")?;
+            let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let mappings = from_arg::<Vec<crate::db::table_import::ImportColumnMapping>>(&args, "mappings")?;
             let result = crate::db::write_ops::import_bytes_reviewed(drv.as_ref(), opt_str(&args, "schema"),
                 require(&args, "table")?, name, &bytes, &mappings, require(&args, "mode")?,
                 u32_or(&args, "batchSize", 500) as usize,
-                args.get("allowDestructive").and_then(Value::as_bool).unwrap_or(false), options.as_ref(), fingerprint.as_deref()).await.map_err(estr)?;
-            serde_json::to_value(result).map_err(estr)
+                args.get("allowDestructive").and_then(Value::as_bool).unwrap_or(false), options.as_ref(), fingerprint.as_deref()).await?;
+            to_json_val(result)
         }
         "db_transfer_table" => {
             let source_id = require(&args, "sourceConnId")?;
             let target_id = require(&args, "targetConnId")?;
-            let source = conns.get(source_id).await.ok_or("connection not found")?;
-            let target = conns.get(target_id).await.ok_or("connection not found")?;
+            let source = conns.get(source_id).await.ok_or_else(InvokeError::not_found)?;
+            let target = conns.get(target_id).await.ok_or_else(InvokeError::not_found)?;
             let source_schema = opt_str(&args, "sourceSchema");
             let target_schema = opt_str(&args, "targetSchema");
             let source_table = require(&args, "sourceTable")?;
@@ -1119,8 +1170,8 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let result = crate::db::write_ops::transfer_table(source.as_ref(), source_schema, source_table,
                 target.as_ref(), target_schema, target_table, &mappings, from_arg(&args, "mode")?, &keys,
                 u32_or(&args, "batchSize", 1000) as usize,
-                args.get("allowDestructive").and_then(Value::as_bool).unwrap_or(false), &|_, _| {}).await.map_err(estr)?;
-            serde_json::to_value(result).map_err(estr)
+                args.get("allowDestructive").and_then(Value::as_bool).unwrap_or(false), &|_, _| {}).await?;
+            to_json_val(result)
         }
 
         // ── Whole-grid .xlsx export → bytes (server mode downloads in the browser) ───
@@ -1142,61 +1193,61 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
 
         // ── Object administration (drop / rename / truncate / duplicate / source) ─
         "db_drop_object" => {
-            let drv = commands::writable_drv(require(&args, "connId")?, conns).await.map_err(estr)?;
+            let drv = commands::writable_drv(require(&args, "connId")?, conns).await?;
             let sql = db_admin_sql::build_drop_object_sql(DropObjectSqlOptions {
                 database_type: drv.db_type(),
                 object_type: from_arg::<DatabaseObjectType>(&args, "objectType")?,
                 schema: opt_str(&args, "schema").map(str::to_string),
                 name: require(&args, "name")?.to_string(),
-            }).map_err(estr)?;
-            Ok(json!(commands::drop_or_absent(drv.query(&sql, 0).await).map_err(estr)?))
+            })?;
+            Ok(json!(commands::drop_or_absent(drv.query(&sql, 0).await)?))
         }
         "db_drop_table_child_object" => {
-            let drv = commands::writable_drv(require(&args, "connId")?, conns).await.map_err(estr)?;
+            let drv = commands::writable_drv(require(&args, "connId")?, conns).await?;
             let sql = db_admin_sql::build_drop_table_child_object_sql(DropTableChildObjectSqlOptions {
                 database_type: drv.db_type(),
                 object_type: from_arg::<TableChildObjectType>(&args, "objectType")?,
                 schema: opt_str(&args, "schema").map(str::to_string),
                 table_name: require(&args, "table")?.to_string(),
                 name: require(&args, "name")?.to_string(),
-            }).map_err(estr)?;
-            Ok(json!(commands::drop_or_absent(drv.query(&sql, 0).await).map_err(estr)?))
+            })?;
+            Ok(json!(commands::drop_or_absent(drv.query(&sql, 0).await)?))
         }
         "db_rename_object" => {
-            let drv = commands::writable_drv(require(&args, "connId")?, conns).await.map_err(estr)?;
+            let drv = commands::writable_drv(require(&args, "connId")?, conns).await?;
             let sql = db_admin_sql::build_rename_object_sql(RenameObjectSqlOptions {
                 database_type: drv.db_type(),
                 object_type: from_arg::<DatabaseObjectType>(&args, "objectType")?,
                 schema: opt_str(&args, "schema").map(str::to_string),
                 old_name: require(&args, "oldName")?.to_string(),
                 new_name: require(&args, "newName")?.to_string(),
-            }).map_err(estr)?;
-            let r = drv.query(&sql, 0).await.map_err(estr)?;
+            })?;
+            let r = drv.query(&sql, 0).await?;
             Ok(json!(r.rows_affected.unwrap_or(0)))
         }
         "db_truncate_table" => {
-            let drv = commands::writable_drv(require(&args, "connId")?, conns).await.map_err(estr)?;
+            let drv = commands::writable_drv(require(&args, "connId")?, conns).await?;
             let sql = db_admin_sql::build_truncate_table_sql(TableAdminSqlOptions {
                 database_type: drv.db_type(),
                 schema: opt_str(&args, "schema").map(str::to_string),
                 table_name: require(&args, "table")?.to_string(),
-            }).map_err(estr)?;
-            let r = drv.query(&sql, 0).await.map_err(estr)?;
+            })?;
+            let r = drv.query(&sql, 0).await?;
             Ok(json!(r.rows_affected.unwrap_or(0)))
         }
         "db_duplicate_table_structure" => {
-            let drv = commands::writable_drv(require(&args, "connId")?, conns).await.map_err(estr)?;
+            let drv = commands::writable_drv(require(&args, "connId")?, conns).await?;
             let sql = db_admin_sql::build_duplicate_table_structure_sql(DuplicateTableStructureSqlOptions {
                 database_type: drv.db_type(),
                 schema: opt_str(&args, "schema").map(str::to_string),
                 source_name: require(&args, "source")?.to_string(),
                 target_name: require(&args, "target")?.to_string(),
-            }).map_err(estr)?;
-            let r = drv.query(&sql, 0).await.map_err(estr)?;
+            })?;
+            let r = drv.query(&sql, 0).await?;
             Ok(json!(r.rows_affected.unwrap_or(0)))
         }
         "db_save_object_source" => {
-            let drv = commands::writable_drv(require(&args, "connId")?, conns).await.map_err(estr)?;
+            let drv = commands::writable_drv(require(&args, "connId")?, conns).await?;
             let kind = require(&args, "kind")?;
             let object_type = ObjectSourceKind::parse(kind).ok_or_else(|| format!("unknown object kind: {kind}"))?;
             let sql = object_source_sql::build_executable_object_source_sql(EditableObjectSourceSqlInput {
@@ -1205,14 +1256,14 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
                 schema: opt_str(&args, "schema").map(str::to_string),
                 name: require(&args, "name")?.to_string(),
                 source: require(&args, "source")?.to_string(),
-            }).map_err(estr)?;
-            let r = drv.query(&sql, 0).await.map_err(estr)?;
+            })?;
+            let r = drv.query(&sql, 0).await?;
             Ok(json!(r.rows_affected.unwrap_or(0)))
         }
 
         // ── History / snippets (per-user under the data volume: users/{id}/) ──────
         "db_history" => {
-            Ok(serde_json::to_value(history::load_history(&user_data_dir(st, actor))).map_err(estr)?)
+            to_json_val(history::load_history(&user_data_dir(st, actor)))
         }
         "db_clear_history" => {
             let dir = user_data_dir(st, actor);
@@ -1239,7 +1290,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             Ok(Value::Null)
         }
         "db_snippets" => {
-            Ok(serde_json::to_value(history::load_snippets(&user_data_dir(st, actor))).map_err(estr)?)
+            to_json_val(history::load_snippets(&user_data_dir(st, actor)))
         }
         "db_save_snippet" => {
             let mut snippet: SnippetEntry = from_arg(&args, "snippet")?;
@@ -1258,7 +1309,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         // ── SSH connection lifecycle (HTTP request/response; terminals stream over /ws) ──
         "ssh_test" => {
             let a: SshConnectArgs = from_arg(&args, "args")?;
-            serde_json::to_value(test_connection(a).await).map_err(estr)
+            to_json_val(test_connection(a).await)
         }
         "ssh_connect" => {
             let a: SshConnectArgs = from_arg(&args, "args")?;
@@ -1323,9 +1374,9 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         )),
 
         // ── SFTP browse + file ops (request/response; download/upload are separate routes) ──
-        "sftp_list" => serde_json::to_value(
+        "sftp_list" => to_json_val(
             crate::ssh::sftp::list_directory(&st.ssh, require(&args, "sessionId")?, require(&args, "path")?).await.map_err(estr)?,
-        ).map_err(estr),
+        ),
         "sftp_realpath" => Ok(Value::String(
             crate::ssh::sftp::realpath(&st.ssh, require(&args, "sessionId")?, require(&args, "path")?).await.map_err(estr)?,
         )),
@@ -1345,14 +1396,14 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             crate::ssh::sftp::sftp_touch_core(&st.ssh, require(&args, "sessionId")?, require(&args, "path")?).await.map_err(estr)?;
             Ok(Value::Null)
         }
-        "sftp_read_file" => serde_json::to_value(
+        "sftp_read_file" => to_json_val(
             crate::ssh::sftp::sftp_read_file_core(
                 &st.ssh,
                 require(&args, "sessionId")?.to_string(),
                 require(&args, "path")?.to_string(),
                 args.get("maxBytes").and_then(Value::as_u64),
             ).await.map_err(estr)?,
-        ).map_err(estr),
+        ),
         "sftp_write_file" => {
             let mt = crate::ssh::sftp::sftp_write_file_core(
                 &st.ssh,
@@ -1374,7 +1425,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let defaults = crate::ssh::tunnel::tunnel_defaults_core(session_id, &st.ssh)
                 .await
                 .map_err(estr)?;
-            serde_json::to_value(defaults).map_err(estr)
+            to_json_val(defaults)
         }
         "tunnel_open" => {
             let session_id = require(&args, "sessionId")?.to_string();
@@ -1403,7 +1454,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
                 .into_iter()
                 .filter(|t| actor.is_admin || owners.get(&t.id).is_some_and(|&o| o == actor.id))
                 .collect();
-            serde_json::to_value(visible).map_err(estr)
+            to_json_val(visible)
         }
 
         // Not exposed over web in M1 — the frontend degrades on this error (it keeps the
@@ -1433,7 +1484,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
                 .start_turn(actor_ctx, request, sink)
                 .await
                 .map_err(estr)?;
-            serde_json::to_value(handle).map_err(estr)
+            to_json_val(handle)
         }
         "agent_respond" => {
             let turn_id = require(&args, "turnId")?.to_string();
@@ -1461,7 +1512,7 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             Ok(Value::Null)
         }
 
-        other => Err(format!("command not exposed over web yet: {other}")),
+        other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),
     }
 }
 

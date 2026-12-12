@@ -400,7 +400,7 @@ export function Sidebar({ activeId, onOpen, onDetail, collapsed, onToggleCollaps
           </div>
           <div className="row gap6" style={{ alignItems: 'center' }}>
             <select value={moveTarget} onChange={e => setMoveTarget(e.target.value)}
-              style={{ flex: 1, minWidth: 0, height: 30, padding: '0 8px', borderRadius: 8, border: '1px solid var(--border-hairline)', background: 'var(--surface-card)', fontSize: 12.5, color: 'var(--text-primary)', outline: 'none' }}>
+              style={{ flex: 1, minWidth: 0, height: 30, padding: '0 28px 0 8px', borderRadius: 8, border: '1px solid var(--border-hairline)', backgroundColor: 'var(--surface-card)', fontSize: 12.5, color: 'var(--text-primary)', outline: 'none' }}>
               <option value="">{t('shell.ungrouped')}</option>
               {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
             </select>
@@ -466,7 +466,7 @@ export function ConnRow({ conn, active, onOpen, onDetail, nested, selectable, se
   const isDb = conn.kind === 'db'
   const handlePrimary = () => (selectable ? onSelectToggle?.(conn) : (isDb ? onDetail?.(conn) : onOpen(conn)))
   return (
-    <div onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
+    <div data-testid="conn-row" onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
       onClick={handlePrimary} onDoubleClick={handlePrimary}
       style={{
         display: 'flex', alignItems: 'center', gap: 9, padding: nested ? '6px 9px' : '7px 9px', borderRadius: 10, cursor: 'pointer',

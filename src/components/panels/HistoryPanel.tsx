@@ -159,7 +159,7 @@ function SaveSnippetModal({ row, onClose, onSave }: SaveSnippetModalProps) {
     onSave({ desc: desc.trim(), scope: isSql ? 'SQL' : 'Shell', icon: isSql ? 'database' : 'terminal', code })
   }
   return (
-    <div onClick={onClose} style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'color-mix(in srgb, var(--cta-bg) 42%, transparent)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center', padding: 16 }}>
+    <div onClick={onClose} style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center', padding: 16 }}>
       <div onClick={e => e.stopPropagation()} className="pop-in col" style={{ width: '100%', maxWidth: 320, background: 'var(--surface-card)', border: '1px solid var(--border-hairline)', borderRadius: 16, boxShadow: 'var(--shadow-window)', overflow: 'hidden' }}>
         <div className="row" style={{ justifyContent: 'space-between', padding: '14px 16px 10px' }}>
           <div className="row gap8">
