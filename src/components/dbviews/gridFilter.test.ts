@@ -3,6 +3,7 @@ import {
   filterModeNeedsValue,
   evalRule,
   filterRows,
+  buildDistinctPredicateSql,
   buildWhereFromRules,
   parseWhereToRules,
   buildOrderByClause,
@@ -163,13 +164,14 @@ describe('bidirectional WHERE / ORDER BY SQL sync & dialect escaping', () => {
       rule('name', 'like', 'ali', 'OR'),
       rule('name', 'is-not-null', '', 'AND'),
     ]
-    const pgSql = buildWhereFromRules(rules, 'postgres')
+    const colTypes = { id: 'int', name: 'text', score: 'int' }
+    const pgSql = buildWhereFromRules(rules, 'postgres', undefined, colTypes)
     expect(pgSql).toBe(
       `"name" = 'O''Brien' AND "score" > 80 OR "name" LIKE '%ali%' AND "name" IS NOT NULL`,
     )
-    const mysqlSql = buildWhereFromRules([rule('name', 'not-equals', 'bob')], 'mysql')
+    const mysqlSql = buildWhereFromRules([rule('name', 'not-equals', 'bob')], 'mysql', undefined, colTypes)
     expect(mysqlSql).toBe("`name` != 'bob'")
-    const mssqlSql = buildWhereFromRules([rule('score', 'less-than', '10')], 'sqlserver')
+    const mssqlSql = buildWhereFromRules([rule('score', 'less-than', '10')], 'sqlserver', undefined, colTypes)
     expect(mssqlSql).toBe('[score] < 10')
   })
 
@@ -178,8 +180,32 @@ describe('bidirectional WHERE / ORDER BY SQL sync & dialect escaping', () => {
       [rule('score', 'greater-than', '50')],
       'postgres',
       { name: ['alice', null, "O'Brien"] },
+      { score: 'int', name: 'text' },
     )
     expect(sql).toBe(`"score" > 50 AND ("name" IN ('alice', 'O''Brien') OR "name" IS NULL)`)
+  })
+
+  it('preserves string quotes for numeric-looking strings on VARCHAR/unknown columns while emitting unquoted numbers for INTEGER columns (P1-8)', () => {
+    // Distinct predicate: string values ALWAYS stay quoted even when numeric-looking (e.g. zip codes)
+    expect(buildDistinctPredicateSql('zip_code', ['00123'], 'postgres')).toBe(`"zip_code" = '00123'`)
+    expect(buildDistinctPredicateSql('zip_code', ['00123', '00456'], 'sqlite')).toBe(`"zip_code" IN ('00123', '00456')`)
+    expect(buildDistinctPredicateSql('score', [123, 456], 'postgres')).toBe(`"score" IN (123, 456)`)
+
+    // Filter rules: VARCHAR / TEXT / unknown columns preserve quotes for '00123'
+    expect(
+      buildWhereFromRules([rule('zip_code', 'equals', '00123')], 'postgres', undefined, { zip_code: 'VARCHAR(16)' }),
+    ).toBe(`"zip_code" = '00123'`)
+    expect(
+      buildWhereFromRules([rule('zip_code', 'equals', '00123')], 'sqlite'),
+    ).toBe(`"zip_code" = '00123'`)
+
+    // Filter rules: INTEGER / NUMERIC columns emit unquoted normalized numbers
+    expect(
+      buildWhereFromRules([rule('id', 'equals', '00123')], 'postgres', undefined, { id: 'INTEGER' }),
+    ).toBe(`"id" = 123`)
+    expect(
+      buildWhereFromRules([rule('amount', 'greater-than', '00.50')], 'postgres', undefined, { amount: 'NUMERIC(10,2)' }),
+    ).toBe(`"amount" > 0.50`)
   })
 
   it('parses simple WHERE clauses back into FilterRule[] and returns null for complex custom SQL', () => {

@@ -49,6 +49,10 @@ export interface DataGridProps {
   transactions?: boolean
   /** When set, Save + pagination talk to the backend for this connection. */
   connId?: string
+  connName?: string
+  readOnly?: boolean
+  isProduction?: boolean
+  savePassword?: boolean
   /** Target table for generated DML (defaults to 'orders' to match the seeded mock). */
   table?: string
   /** Header label override (e.g. "Query result") — used when the grid shows ad-hoc
@@ -130,7 +134,7 @@ function colIcon(col: ResultColumn): string {
   return 'type'
 }
 
-export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues, density = 'comfortable', writable = true, transactions, connId, table = connId ? '' : 'orders', schema, engine, sql, defaultNamespace, querySessionId, livePreview, loadColumnMetadata, onRefresh, truncated, loadError, resultLabel, rowKeys, keyColumn, tableIndexes, tableFks, onNavigateToTable, queryEditability }: DataGridProps) {
+export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues, density = 'comfortable', writable = true, transactions, connId, connName, readOnly, isProduction, savePassword, table = connId ? '' : 'orders', schema, engine, sql, defaultNamespace, querySessionId, livePreview, loadColumnMetadata, onRefresh, truncated, loadError, resultLabel, rowKeys, keyColumn, tableIndexes, tableFks, onNavigateToTable, queryEditability }: DataGridProps) {
   const { t } = useTranslation()
   const writeGuard = useWriteGuard()
   const [serverColumns, setServerColumns] = useState<ResultColumn[] | null>(null)
@@ -503,10 +507,21 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   // Tag each row with its original (unsorted) index so keys and edits are stable under sort.
   const tagged = useMemo(() => baseRows.map((row, i) => ({ row, origIdx: i })), [baseRows])
 
-  // 列名 → 列下标(供结构化筛选求值)。
+  // 列名 → 列下标(供结构化筛选求值；首次出现的列优先，避免重名列互相覆写)。
+  const resultIndexByCol = useMemo(() => new Map(columns.map((c, i) => [c, i])), [columns])
   const colIndexOf = useMemo(() => {
-    const map = new Map(columns.map((c, i) => [c.name, i]))
+    const map = new Map<string, number>()
+    columns.forEach((c, i) => {
+      if (!map.has(c.name)) map.set(c.name, i)
+    })
     return (name: string) => (map.has(name) ? map.get(name)! : -1)
+  }, [columns])
+  const columnTypes = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const c of columns) {
+      if (!(c.name in map)) map[c.name] = c.type
+    }
+    return map
   }, [columns])
 
   const hasActiveDistinct = useMemo(
@@ -576,10 +591,9 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     if (!highlightDuplicates) return null
     const result = new Map<number, Set<string>>()
     for (let ci = 0; ci < columns.length; ci++) {
-      const col = columns[ci]
       const counts = new Map<string, number>()
       for (const entry of pageRows) {
-        const k = cellKey(entry.origIdx, col.name)
+        const k = cellKey(entry.origIdx, ci)
         const v = edits[k] !== undefined ? edits[k] : entry.row[ci]
         if (v === null || v === undefined || v === '') continue
         const s = cellText(v)
@@ -618,17 +632,17 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     setDetailIdx(null)
     setCellViewer(null)
   }
-  function buildJsonCompareOptions(origIdx: number, colName: string, ci: number): JsonCompareOption[] {
+  function buildJsonCompareOptions(origIdx: number, _colName: string, ci: number): JsonCompareOption[] {
     const opts: JsonCompareOption[] = []
-    const origVal = originalCellValue(origIdx, colName)
-    const k = cellKey(origIdx, colName)
+    const origVal = originalCellValue(origIdx, ci)
+    const k = cellKey(origIdx, ci)
     if (edits[k] !== undefined && tryParseStructuredJson(origVal) !== undefined) {
       opts.push({ id: 'original', label: t('gridPro.jsonDiffOriginal'), value: origVal })
     }
     for (let r = 0; r < pageRows.length && opts.length < 8; r++) {
       const entry = pageRows[r]
       if (entry.origIdx === origIdx) continue
-      const ek = cellKey(entry.origIdx, colName)
+      const ek = cellKey(entry.origIdx, ci)
       const val = edits[ek] !== undefined ? edits[ek] : entry.row[ci]
       if (tryParseStructuredJson(val) !== undefined) {
         opts.push({
@@ -927,8 +941,14 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     if (hiddenCols.has(columnName)) toggleColumn(columnName)
     const vIdx = visibleColumns.findIndex(c => c.name === columnName)
     if (vIdx >= 0 && scrollRef.current) {
+      if (freezeFirst && vIdx === 0) {
+        scrollRef.current.scrollLeft = 0
+        setScrollPos(prev => ({ ...prev, left: 0 }))
+        return
+      }
+      const startIdx = freezeFirst ? 1 : 0
       let leftOffset = 0
-      for (let i = 0; i < vIdx; i++) {
+      for (let i = startIdx; i < vIdx; i++) {
         const c = visibleColumns[i]
         leftOffset += colWidths[c.name] ?? heuristicWidth(c.name, c.type)
       }
@@ -939,7 +959,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
 
   // --- 列级结构化筛选规则管理 (与 WHERE 双向同步) --------------------------
   function syncWhereDraft(nextRules: FilterRule[], nextDistinct: Record<string, unknown[]> = distinctFilters) {
-    const built = buildWhereFromRules(nextRules, engine, nextDistinct)
+    const built = buildWhereFromRules(nextRules, engine, nextDistinct, columnTypes)
     setWhereInput(built)
     return built
   }
@@ -992,7 +1012,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     if (!col) return
     const entry = tagged.find(e => e.origIdx === sel.r)
     if (!entry) return
-    const k = cellKey(sel.r, col.name)
+    const k = cellKey(sel.r, colIdx)
     const raw = edits[k] !== undefined ? edits[k] : entry.row[colIdx]
     const rule: FilterRule = {
       id: `r${filterRuleSeq.current++}`,
@@ -1057,8 +1077,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   // grid's "copy as SQL" path (copySql.buildInsertSql), so escaping/quoting stays
   // consistent with single-row edits (dml.rs::build_insert).
   function exportRows() {
-    return pageRows.map(({ row, origIdx }) => columns.map((col,c) => {
-      const value = edits[cellKey(origIdx,col.name)]
+    return pageRows.map(({ row, origIdx }) => columns.map((_, c) => {
+      const value = edits[cellKey(origIdx, c)]
       return value !== undefined ? value : row[c]
     }))
   }
@@ -1154,16 +1174,22 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     if (await copyTextToClipboard(text)) { setCopied(true); setTimeout(() => setCopied(false), 1500) }
     else setPageError(t('dbviews.copyFailed'))
   }
-  function cellKey(rowIdx: number, col: string) { return `${rowIdx}-${col}` }
+  function cellKey(rowIdx: number, colIdx: number) { return `${rowIdx}:${colIdx}` }
+  function parseCellKey(key: string): [number, number] | null {
+    const sep = key.indexOf(':')
+    if (sep <= 0) return null
+    const rowIdx = Number(key.slice(0, sep))
+    const colIdx = Number(key.slice(sep + 1))
+    return Number.isFinite(rowIdx) && Number.isFinite(colIdx) ? [rowIdx, colIdx] : null
+  }
 
   // The ORIGINAL (unedited) value of an existing cell, looked up from baseRows by
-  // its origIdx. Used by change-detection so an edit is only recorded when the
-  // committed value actually differs from what's in the underlying data.
-  function originalCellValue(origIdx: number, colName: string): unknown {
+  // its origIdx + result column index. Used by change-detection so an edit is only
+  // recorded when the committed value actually differs from what's in the underlying data.
+  function originalCellValue(origIdx: number, ci: number): unknown {
     const entry = tagged.find(e => e.origIdx === origIdx)
-    if (!entry) return undefined
-    const ci = columns.findIndex(c => c.name === colName)
-    return ci < 0 ? undefined : entry.row[ci]
+    if (!entry || ci < 0 || ci >= columns.length) return undefined
+    return entry.row[ci]
   }
 
   // --- typed editors --------------------------------------------------------
@@ -1229,27 +1255,29 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   // For existing rows, change-detection: only record the edit when the committed
   // value DIFFERS (string-compare) from the original cell value; if it's reverted
   // to the original (or unchanged), remove any existing edit entry for that cell.
-  function commitEdit(rowIdx: number, col: string, overrideValue?: string, forceNull?: boolean) {
+  function commitEdit(rowIdx: number, ci: number, overrideValue?: string, forceNull?: boolean) {
     if (!editTouched.current && overrideValue === undefined && !forceNull) { setEditing(null); return }
     editTouched.current = false
     const kind = activeEditorKind.current
     const rawVal = overrideValue !== undefined ? overrideValue : editVal
     const text = fromEditorValue(kind, rawVal)
-    if (!forceNull && isBinaryCell(rowIdx, colNames.indexOf(col)) && !validBinaryHex(text)) {
+    if (!forceNull && isBinaryCell(rowIdx, ci) && !validBinaryHex(text)) {
       editTouched.current = true; setPageError(t('dbviews.binaryHexInvalid')); return
     }
     setPageError(null)
-    const type = columns.find(c => c.name === col)?.type.toLowerCase() ?? ''
+    const colObj = columns[ci]
+    const colName = colObj?.name ?? ''
+    const type = colObj?.type.toLowerCase() ?? ''
     const value: string | number | boolean | null = forceNull
       ? null
       : /^(bool|boolean|bit)$/.test(type) && /^(true|false)$/i.test(text)
         ? text.toLowerCase() === 'true' : text
     if (rowIdx < 0) {
       const id = -rowIdx - 1
-      setNewRows(rs => rs.map(r => r.id === id ? { ...r, cells: { ...r.cells, [col]: value } } : r))
+      setNewRows(rs => rs.map(r => r.id === id ? { ...r, cells: { ...r.cells, [colName]: value } } : r))
     } else {
-      const orig = originalCellValue(rowIdx, col)
-      const k = cellKey(rowIdx, col)
+      const orig = originalCellValue(rowIdx, ci)
+      const k = cellKey(rowIdx, ci)
       setEdits(e => {
         if ((orig === null && value === null) || (orig != null && value !== null && String(value) === cellText(orig))) {
           if (e[k] === undefined) return e
@@ -1264,8 +1292,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   }
 
   // Revert an already-committed edit on an existing cell back to its original value.
-  function revertCell(origIdx: number, col: string) {
-    const k = cellKey(origIdx, col)
+  function revertCell(origIdx: number, ci: number) {
+    const k = cellKey(origIdx, ci)
     setEdits(e => {
       if (e[k] === undefined) return e
       const next = { ...e }
@@ -1330,7 +1358,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   function displayCellText(origIdx: number, ci: number, raw: unknown): string {
     const col = columns[ci]
     if (!col) return cellText(raw)
-    const k = cellKey(origIdx, col.name)
+    const k = cellKey(origIdx, ci)
     return cellText(edits[k] !== undefined ? edits[k] : raw)
   }
   // 菜单「复制」：行多选 > 单元格矩形 > 单格回显，依次取值并按 TSV 拼接。
@@ -1392,16 +1420,17 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   // 菜单「批量编辑」打开对话框。
   function setSelectedValue(value: null | '') {
     if (!canEdit || refreshing || applying) return
-    const col = columns[ctxMenu?.col ?? sel.c]
+    const colIdx = ctxMenu?.col ?? sel.c
+    const col = columns[colIdx]
     if (!col) return
     if (!binaryMetadataKnown && value !== null && binaryColumn(col.type)) { setPageError(t('dbviews.binaryWriteUnsupported')); setCtxMenu(null); return }
     if (selectedOrigIdxs().some(index => rowPk(index, baseRows[index] ?? []).length === 0)) { setPageError(t('dbviews.noStableRowKey')); setCtxMenu(null); return }
     setEdits(previous => {
       const next = { ...previous }
       for (const row of selectedOrigIdxs()) {
-        const key = cellKey(row, col.name)
-        const typedValue = value === '' && isBinaryCell(row,colNames.indexOf(col.name)) ? '0x' : value
-        if (originalCellValue(row, col.name) === typedValue) delete next[key]
+        const key = cellKey(row, colIdx)
+        const typedValue = value === '' && isBinaryCell(row, colIdx) ? '0x' : value
+        if (originalCellValue(row, colIdx) === typedValue) delete next[key]
         else next[key] = typedValue
       }
       return next
@@ -1416,9 +1445,9 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   function selectedRowValues(): unknown[][] {
     return selectedOrigIdxs().map(origIdx => {
       const entry = tagged.find(e => e.origIdx === origIdx)
-      return columns.map((col, ci) => {
+      return columns.map((_, ci) => {
         if (!entry) return null
-        const k = cellKey(origIdx, col.name)
+        const k = cellKey(origIdx, ci)
         return edits[k] !== undefined ? edits[k] : entry.row[ci]
       })
     })
@@ -1466,7 +1495,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           if (!col) continue
           // 矩形跨越的隐藏列不应被批量编辑(与网格显示一致)。
           if (hiddenCols.has(col.name)) continue
-          const k = cellKey(entry.origIdx, col.name)
+          const k = cellKey(entry.origIdx, c)
           const orig = entry.row[c]
           if (bulkVal === String(orig ?? '')) { delete next[k] }
           else next[k] = bulkVal
@@ -1499,24 +1528,23 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     const reqs: EditRequest[] = []
 
     // --- UPDATEs (skip rows that are also marked for deletion) ---
-    const byRow = new Map<number, [string, unknown][]>()
+    const byRow = new Map<number, [number, unknown][]>()
     for (const key of Object.keys(edits)) {
-      const dash = key.indexOf('-')
-      const origIdx = Number(key.slice(0, dash))
-      const colName = key.slice(dash + 1)
+      const parsed = parseCellKey(key)
+      if (!parsed) continue
+      const [origIdx, ci] = parsed
       const list = byRow.get(origIdx) ?? []
-      list.push([colName, edits[key]])
+      list.push([ci, edits[key]])
       byRow.set(origIdx, list)
     }
-    for (const [origIdx, cells] of byRow) {
+    for (const [origIdx, indexedCells] of byRow) {
       if (deleted.has(origIdx)) continue
       const entry = tagged.find(e => e.origIdx === origIdx)
       if (!entry) continue
       if (isJoinEditable && effectiveEditability) {
-        // Group edits by base table alias for safe JOIN writeback
+        // Group edits by base table alias using resultIndex for safe JOIN writeback (immune to duplicate column names)
         const grouped = new Map<string, { target: typeof effectiveEditability.tables[number]; cells: [string, unknown][]; originalCells: [string, unknown][]; binCols: string[] }>()
-        for (const [colName, newVal] of cells) {
-          const ci = colIndexOf(colName)
+        for (const [ci, newVal] of indexedCells) {
           const mapping = effectiveEditability.columns.find(c => c.resultIndex === ci)
           if (!mapping?.editable || !mapping.tableAlias || !mapping.columnName) continue
           const target = effectiveEditability.tables.find(tb => tb.alias === mapping.tableAlias && tb.editable)
@@ -1531,18 +1559,28 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         }
         for (const bucket of grouped.values()) {
           const pk: [string, unknown][] = []
+          const binaryPkColumns: string[] = []
           if (bucket.target.pkColumns.length > 0 && bucket.target.pkColumns.length === bucket.target.pkResultIndexes.length) {
             let validPk = true
             for (let i = 0; i < bucket.target.pkColumns.length; i++) {
-              const v = entry.row[bucket.target.pkResultIndexes[i]]
+              const pkIdx = bucket.target.pkResultIndexes[i]
+              const v = entry.row[pkIdx]
               if (v == null) { validPk = false; break }
-              pk.push([bucket.target.pkColumns[i], v])
+              const pkCol = bucket.target.pkColumns[i]
+              pk.push([pkCol, v])
+              if (isBinaryCell(origIdx, pkIdx) && !binaryPkColumns.includes(pkCol)) {
+                binaryPkColumns.push(pkCol)
+              }
             }
             if (!validPk) continue
           } else if (bucket.target.rowIdColumn && bucket.target.rowIdResultIndex != null) {
-            const v = entry.row[bucket.target.rowIdResultIndex]
+            const pkIdx = bucket.target.rowIdResultIndex
+            const v = entry.row[pkIdx]
             if (v == null) continue
             pk.push([bucket.target.rowIdColumn, v])
+            if (isBinaryCell(origIdx, pkIdx)) {
+              binaryPkColumns.push(bucket.target.rowIdColumn)
+            }
           } else {
             continue
           }
@@ -1556,7 +1594,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
             ...(binaryMetadataKnown ? {
               binaryColumns: bucket.binCols,
               binaryOriginalColumns: bucket.binCols,
-              binaryPkColumns: [],
+              binaryPkColumns,
             } : {}),
           })
         }
@@ -1564,13 +1602,24 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       }
       const pk = rowPk(origIdx, entry.row)
       if (pk.length === 0) continue
-      const originalCells: [string, unknown][] = cells.map(([colName]) => {
-        const ci = colIndexOf(colName)
-        return [colName, ci >= 0 ? (entry.row[ci] ?? null) : null]
-      })
-      const types = editTypes(origIdx, cells, pk)
-      const binaryOriginalColumns = binaryMetadataKnown
-        ? originalCells.filter(([c]) => isBinaryCell(origIdx, colNames.indexOf(c))).map(([c]) => c)
+      const cells: [string, unknown][] = []
+      const originalCells: [string, unknown][] = []
+      const binaryColumns: string[] = []
+      const binaryOriginalColumns: string[] = []
+      for (const [ci, newVal] of indexedCells) {
+        const col = columns[ci]
+        if (!col) continue
+        const colName = col.sourceName ?? col.name
+        cells.push([colName, newVal])
+        originalCells.push([colName, entry.row[ci] ?? null])
+        if (binaryMetadataKnown && isBinaryCell(origIdx, ci)) {
+          binaryColumns.push(colName)
+          binaryOriginalColumns.push(colName)
+        }
+      }
+      if (cells.length === 0) continue
+      const binaryPkColumns = binaryMetadataKnown
+        ? pk.filter(([c]) => binaryIndexes.has(`${origIdx}:${colNames.indexOf(c)}`)).map(([c]) => c)
         : undefined
       reqs.push({
         schema,
@@ -1579,8 +1628,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         pk,
         cells,
         originalCells,
-        ...types,
-        ...(binaryOriginalColumns && binaryOriginalColumns.length > 0 ? { binaryOriginalColumns } : {}),
+        ...(binaryMetadataKnown ? { binaryColumns, binaryPkColumns } : {}),
+        ...(binaryOriginalColumns.length > 0 ? { binaryOriginalColumns } : {}),
       })
     }
 
@@ -1675,8 +1724,12 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       const outcome = await writeGuard.runGuarded(
         {
           connId: connId ?? '',
+          connName,
           actionLabel: t('dbviews.applyChanges'),
           risk: 'standard',
+          readOnly,
+          isProduction,
+          savePassword,
         },
         () => applyEdits(connId ?? '', preview.reqs),
       )
@@ -1716,7 +1769,10 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   // existing rows marked for deletion. `pendingTotal` gates Save + the chip.
   const editedRowIdxs = useMemo(() => {
     const s = new Set<number>()
-    for (const key of Object.keys(edits)) s.add(Number(key.slice(0, key.indexOf('-'))))
+    for (const key of Object.keys(edits)) {
+      const parsed = parseCellKey(key)
+      if (parsed) s.add(parsed[0])
+    }
     for (const idx of deleted) s.delete(idx)
     return s
   }, [edits, deleted])
@@ -1746,8 +1802,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         const entry = pageRows[r]
         if (!entry) continue
         for (const col of visibleColumns) {
-          const ci = colIndexOf(col.name)
-          const k = cellKey(entry.origIdx, col.name)
+          const ci = resultIndexByCol.get(col) ?? colIndexOf(col.name)
+          const k = cellKey(entry.origIdx, ci)
           vals.push(edits[k] !== undefined ? edits[k] : entry.row[ci])
         }
       }
@@ -1760,14 +1816,14 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
         for (let c = c0; c <= c1; c++) {
           const col = columns[c]
           if (!col || effectiveHiddenCols.has(col.name)) continue
-          const k = cellKey(entry.origIdx, col.name)
+          const k = cellKey(entry.origIdx, c)
           vals.push(edits[k] !== undefined ? edits[k] : entry.row[c])
         }
       }
     }
     if (vals.length <= 1) return null
     return computeSelectionMetrics(vals, rowCountSel)
-  }, [gridSel, pageRows, visibleColumns, columns, colIndexOf, edits, effectiveHiddenCols])
+  }, [gridSel, pageRows, visibleColumns, columns, resultIndexByCol, colIndexOf, edits, effectiveHiddenCols])
 
   useEffect(() => {
     if (!selectionMetrics && metricsPopoverOpen) setMetricsPopoverOpen(false)
@@ -1821,30 +1877,42 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
   const effectiveViewportWidth = viewport.width > 0
     ? viewport.width
     : (visibleColumns.length <= 24 ? 0 : 1200)
+  const freezeActive = freezeFirst && visibleColumns.length > 0
+  const frozenColumn = freezeActive ? visibleColumns[0] : null
+  const frozenColWidth = freezeActive ? visibleColWidths[0] : 0
+  const scrollableColumns = useMemo(
+    () => (freezeActive ? visibleColumns.slice(1) : visibleColumns),
+    [freezeActive, visibleColumns],
+  )
+  const scrollableColWidths = useMemo(
+    () => (freezeActive ? visibleColWidths.slice(1) : visibleColWidths),
+    [freezeActive, visibleColWidths],
+  )
   const hWindow = useMemo(
     () => computeHorizontalWindow({
-      columnWidths: visibleColWidths,
+      columnWidths: scrollableColWidths,
       scrollLeft: scrollPos.left,
       viewportWidth: effectiveViewportWidth,
-      pinnedLeftWidth: 46,
+      pinnedLeftWidth: 46 + frozenColWidth,
     }),
-    [visibleColWidths, scrollPos.left, effectiveViewportWidth],
+    [scrollableColWidths, scrollPos.left, effectiveViewportWidth, frozenColWidth],
   )
-  const renderedColumns = useMemo(
-    () => visibleColumns.slice(hWindow.startCol, hWindow.endCol),
-    [visibleColumns, hWindow.startCol, hWindow.endCol],
+  const renderedScrollableColumns = useMemo(
+    () => scrollableColumns.slice(hWindow.startCol, hWindow.endCol),
+    [scrollableColumns, hWindow.startCol, hWindow.endCol],
   )
   const gridTemplate = useMemo(() => {
     const tracks: string[] = ['46px']
+    if (frozenColumn) tracks.push(`${frozenColWidth}px`)
     if (hWindow.leftSpacerWidth > 0) tracks.push(`${hWindow.leftSpacerWidth}px`)
-    for (const c of renderedColumns) {
+    for (const c of renderedScrollableColumns) {
       tracks.push(`${colWidths[c.name] ?? heuristicWidth(c.name, c.type)}px`)
     }
     if (hWindow.rightSpacerWidth > 0) tracks.push(`${hWindow.rightSpacerWidth}px`)
     if (showActionCol) tracks.push('44px')
     return tracks.join(' ')
-  }, [hWindow.leftSpacerWidth, hWindow.rightSpacerWidth, renderedColumns, colWidths, showActionCol])
-  const totalGridWidth = 46 + hWindow.totalWidth + (showActionCol ? 44 : 0)
+  }, [frozenColumn, frozenColWidth, hWindow.leftSpacerWidth, hWindow.rightSpacerWidth, renderedScrollableColumns, colWidths, showActionCol])
+  const totalGridWidth = 46 + frozenColWidth + hWindow.totalWidth + (showActionCol ? 44 : 0)
 
   // 列宽拖动：在 document 上挂 mousemove/mouseup，避免鼠标移出表头丢事件；
   // 拖动期间根据 clientX 位移动态更新该列宽度，最小 60px。
@@ -1876,8 +1944,8 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     for (let ri = 0; ri < pageRows.length; ri++) {
       const { row, origIdx } = pageRows[ri]
       for (const col of visibleColumns) {
-        const ci = colIndexOf(col.name)
-        const k = cellKey(origIdx, col.name)
+        const ci = resultIndexByCol.get(col) ?? colIndexOf(col.name)
+        const k = cellKey(origIdx, ci)
         const val = edits[k] !== undefined ? edits[k] : row[ci]
         if (val == null) continue
         const txt = cellText(val)
@@ -1886,10 +1954,10 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       }
     }
     return hits
-  }, [findOpen, findQuery, findCaseSensitive, pageRows, visibleColumns, colIndexOf, edits])
+  }, [findOpen, findQuery, findCaseSensitive, pageRows, visibleColumns, resultIndexByCol, colIndexOf, edits])
 
   const findMatchSet = useMemo(
-    () => new Set(findMatches.map(m => cellKey(m.origIdx, m.colName))),
+    () => new Set(findMatches.map(m => cellKey(m.origIdx, m.ci))),
     [findMatches],
   )
 
@@ -1925,7 +1993,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       const entry = pageRows[hit.ri]
       if (!entry) continue
       if (!isJoinEditable && rowPk(hit.origIdx, entry.row).length === 0) continue
-      const k = cellKey(hit.origIdx, hit.colName)
+      const k = cellKey(hit.origIdx, hit.ci)
       const cur = next[k] !== undefined ? next[k] : entry.row[hit.ci]
       if (cur == null) continue
       const nextVal = cellText(cur).replace(re, () => replaceVal)
@@ -2047,9 +2115,9 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       ctxCopy()
     } else if (key === 'z' && !e.shiftKey && sel.r >= 0) {
       const col = columns[sel.c]
-      if (col && edits[cellKey(sel.r, col.name)] !== undefined) {
+      if (col && edits[cellKey(sel.r, sel.c)] !== undefined) {
         e.preventDefault()
-        revertCell(sel.r, col.name)
+        revertCell(sel.r, sel.c)
       }
     } else if (key === 's' && pendingTotal > 0) {
       e.preventDefault()
@@ -2065,7 +2133,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
     const entry = sorted.find(e => e.origIdx === sel.r)
     const col = columns[sel.c]
     if (!entry || !col) return null
-    const k = cellKey(sel.r, col.name)
+    const k = cellKey(sel.r, sel.c)
     const raw = edits[k] !== undefined ? edits[k] : entry.row[sel.c]
     const lv = edits[k] === undefined ? largeValueMap.get(`${sel.r}:${sel.c}`) : undefined
     return { label: col.name, raw, full: cellText(raw), type: col.type, binary: lv ? lv.isBinary : isBinaryCell(sel.r, sel.c), largeValue: lv }
@@ -2424,59 +2492,68 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           {/* header */}
           <div data-grid-header style={{ display: 'grid', gridTemplateColumns: gridTemplate, position: 'sticky', top: 0, zIndex: 4, background: 'var(--surface-subtle)', borderBottom: '1px solid var(--border-hairline-alt)' }}>
             <div data-testid="grid-header-rownum" style={{ ...thStyle, justifyContent: 'center', color: 'var(--text-faint)', position: 'sticky', left: 0, zIndex: 5, background: 'var(--surface-subtle)' }}>#</div>
-            {hWindow.leftSpacerWidth > 0 && <div aria-hidden="true" />}
-            {renderedColumns.map((col, visibleIdx) => {
-              const isFrozen = freezeFirst && hWindow.startCol === 0 && visibleIdx === 0
-              const hasDistinct = (distinctFilters[col.name]?.length ?? 0) > 0
-              const ci = colIndexOf(col.name)
-              return (
-                <div
-                  key={col.name}
-                  data-col-index={hWindow.startCol + visibleIdx}
-                  data-frozen={isFrozen ? 'true' : undefined}
-                  style={{
-                    ...thStyle,
-                    position: isFrozen ? 'sticky' : 'relative',
-                    left: isFrozen ? 46 : undefined,
-                    zIndex: isFrozen ? 5 : undefined,
-                    background: isFrozen ? 'var(--surface-subtle)' : undefined,
-                    boxShadow: isFrozen ? '1px 0 0 var(--border-hairline-alt)' : undefined,
-                  }}
-                  onClick={() => toggleSort(col.name)}
-                  className="gridhead"
-                >
-                  <Icon name={col.icon ?? colIcon(col)} size={12} style={{ color: col.pk ? 'var(--signal-amber)' : 'var(--text-faint)', flex: 'none' }} />
-                  <span className="ell" style={{ color: 'var(--text-secondary)', fontWeight: 600 }}
-                    title={commentMode && col.comment ? col.comment : col.sourceName !== undefined ? t('dbviews.originalColumn', { name: col.sourceName || '""' }) : undefined}>{headLabel(col)}</span>
-                  {col.pk && <span style={{ fontSize: 9, color: 'var(--signal-amber)', fontWeight: 700, flex: 'none' }}>PK</span>}
-                  {fkColSet.has(col.name) && <span style={{ fontSize: 9, color: 'var(--text-tertiary)', fontWeight: 600, flex: 'none' }}>FK</span>}
-                  {sortCol === col.name && <Icon name={sortDir === 'asc' ? 'chevron-up' : 'chevron-down'} size={12} style={{ color: 'var(--accent-primary)', marginLeft: 'auto', flex: 'none' }} />}
-                  <button
-                    type="button"
-                    className="icon-btn bare db-col-distinct-btn"
-                    data-testid={`col-distinct-btn-${col.name}`}
-                    data-active={hasDistinct ? '1' : undefined}
-                    title={t('gridPro.distinctFilterTitle')}
-                    style={{ marginLeft: sortCol === col.name ? 0 : 'auto', color: hasDistinct ? 'var(--accent-primary)' : undefined }}
-                    onClick={e => {
-                      e.stopPropagation()
-                      const rect = e.currentTarget.getBoundingClientRect()
-                      setDistinctPopover({
-                        column: col.name,
-                        columnIndex: ci,
-                        anchorRect: { left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right },
-                      })
+            {(() => {
+              const renderHeaderCol = (col: typeof visibleColumns[number], colPos: number, isFrozen: boolean) => {
+                const hasDistinct = (distinctFilters[col.name]?.length ?? 0) > 0
+                const ci = resultIndexByCol.get(col) ?? colIndexOf(col.name)
+                return (
+                  <div
+                    key={`${ci}:${col.name}`}
+                    data-col-index={colPos}
+                    data-frozen={isFrozen ? 'true' : undefined}
+                    style={{
+                      ...thStyle,
+                      position: isFrozen ? 'sticky' : 'relative',
+                      left: isFrozen ? 46 : undefined,
+                      zIndex: isFrozen ? 5 : undefined,
+                      background: isFrozen ? 'var(--surface-subtle)' : undefined,
+                      boxShadow: isFrozen ? '1px 0 0 var(--border-hairline-alt)' : undefined,
                     }}
+                    onClick={() => toggleSort(col.name)}
+                    className="gridhead"
                   >
-                    <Icon name="filter" size={10} />
-                  </button>
-                  {/* 列宽拖动手柄：列右缘，stopPropagation 避免触发排序 */}
-                  <span title={t('dbviews.resizeColumnHint')} onMouseDown={e => startResize(e, col.name)} onClick={e => e.stopPropagation()}
-                    style={{ position: 'absolute', top: 0, right: 0, width: 5, height: '100%', cursor: 'col-resize', zIndex: 1 }} />
-                </div>
+                    <Icon name={col.icon ?? colIcon(col)} size={12} style={{ color: col.pk ? 'var(--signal-amber)' : 'var(--text-faint)', flex: 'none' }} />
+                    <span className="ell" style={{ color: 'var(--text-secondary)', fontWeight: 600 }}
+                      title={commentMode && col.comment ? col.comment : col.sourceName !== undefined ? t('dbviews.originalColumn', { name: col.sourceName || '""' }) : undefined}>{headLabel(col)}</span>
+                    {col.pk && <span style={{ fontSize: 9, color: 'var(--signal-amber)', fontWeight: 700, flex: 'none' }}>PK</span>}
+                    {fkColSet.has(col.name) && <span style={{ fontSize: 9, color: 'var(--text-tertiary)', fontWeight: 600, flex: 'none' }}>FK</span>}
+                    {sortCol === col.name && <Icon name={sortDir === 'asc' ? 'chevron-up' : 'chevron-down'} size={12} style={{ color: 'var(--accent-primary)', marginLeft: 'auto', flex: 'none' }} />}
+                    <button
+                      type="button"
+                      className="icon-btn bare db-col-distinct-btn"
+                      data-testid={`col-distinct-btn-${col.name}`}
+                      data-active={hasDistinct ? '1' : undefined}
+                      title={t('gridPro.distinctFilterTitle')}
+                      style={{ marginLeft: sortCol === col.name ? 0 : 'auto', color: hasDistinct ? 'var(--accent-primary)' : undefined }}
+                      onClick={e => {
+                        e.stopPropagation()
+                        const rect = e.currentTarget.getBoundingClientRect()
+                        setDistinctPopover({
+                          column: col.name,
+                          columnIndex: ci,
+                          anchorRect: { left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right },
+                        })
+                      }}
+                    >
+                      <Icon name="filter" size={10} />
+                    </button>
+                    {/* 列宽拖动手柄：列右缘，stopPropagation 避免触发排序 */}
+                    <span title={t('dbviews.resizeColumnHint')} onMouseDown={e => startResize(e, col.name)} onClick={e => e.stopPropagation()}
+                      style={{ position: 'absolute', top: 0, right: 0, width: 5, height: '100%', cursor: 'col-resize', zIndex: 1 }} />
+                  </div>
+                )
+              }
+              return (
+                <>
+                  {frozenColumn && renderHeaderCol(frozenColumn, 0, true)}
+                  {hWindow.leftSpacerWidth > 0 && <div aria-hidden="true" />}
+                  {renderedScrollableColumns.map((col, idx) =>
+                    renderHeaderCol(col, (freezeActive ? 1 : 0) + hWindow.startCol + idx, false),
+                  )}
+                  {hWindow.rightSpacerWidth > 0 && <div aria-hidden="true" />}
+                </>
               )
-            })}
-            {hWindow.rightSpacerWidth > 0 && <div aria-hidden="true" />}
+            })()}
             {showActionCol && <div style={{ ...thStyle, justifyContent: 'center', borderRight: 'none' }} />}
           </div>
           {/* top vertical virtualization spacer */}
@@ -2486,6 +2563,167 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
             const ri = vWindow.startIndex + sliceOffset
             const globalIdx = scrollMode === 'infinite' ? ri : (page - 1) * PAGE + ri
             const isDel = deleted.has(origIdx)
+            const renderBodyCol = (col: typeof visibleColumns[number], colPos: number, isFrozen: boolean) => {
+              // ci 取「原始列下标」(进 row/selection/edits 坐标系),不随列显隐或重名列改变。
+              const ci = resultIndexByCol.get(col) ?? colIndexOf(col.name)
+              const k = cellKey(origIdx, ci)
+              const isEdited = edits[k] !== undefined
+              const val = isEdited ? edits[k] : row[ci]
+              const lv = !isEdited ? largeValueMap.get(`${origIdx}:${ci}`) : undefined
+              const isSel = sel.r === origIdx && sel.c === ci
+              // 多选高亮：单元格落在矩形内，或该行被行多选选中。
+              const inRange = isCellInRange(ri, ci, gridSel.anchor && gridSel.focus ? normalizeRange(gridSel.anchor, gridSel.focus) : null)
+              const inMultiSel = inRange || gridSel.rows.has(ri)
+              const isFindHit = findMatchSet.has(k)
+              const isEditing = editing && editing.r === origIdx && editing.c === ci
+              const isFkCol = fkColSet.has(col.name)
+              const isBinary = isBinaryCell(origIdx, ci)
+              const isNullVal = val === null || val === undefined
+              const isNullHighlighted = highlightNulls && isNullVal
+              const isDupHighlighted = !isNullVal && !!duplicateValuesByCol?.get(ci)?.has(cellText(val))
+              const colFmt = columnFormatters[col.name]
+              const renderedText = isNullVal
+                ? ''
+                : colFmt && colFmt.kind !== 'raw'
+                  ? formatCellValue(val, colFmt, isBinary)
+                  : !connId && col.name === 'total_cents'
+                    ? Number(val).toLocaleString()
+                    : cellText(val)
+              const frozenBg = ri % 2 ? 'var(--surface-subtle)' : 'var(--surface-card)'
+              const cellBg = isEditing
+                ? 'var(--surface-card)'
+                : isFindHit
+                  ? 'color-mix(in srgb, var(--signal-amber) 20%, var(--surface-card))'
+                  : isEdited
+                    ? 'color-mix(in srgb, var(--signal-amber) 9%, var(--surface-card))'
+                    : isSel
+                      ? 'var(--accent-soft-alt)'
+                      : inMultiSel
+                        ? 'var(--accent-soft)'
+                        : isDupHighlighted
+                          ? 'color-mix(in srgb, var(--accent-primary) 12%, transparent)'
+                          : isNullHighlighted
+                            ? 'color-mix(in srgb, var(--signal-amber) 10%, transparent)'
+                            : isFrozen
+                              ? frozenBg
+                              : 'transparent'
+              const cellShadow = [
+                isSel && !isEditing ? 'inset 0 0 0 1.5px var(--accent-primary)' : '',
+                isFrozen ? '1px 0 0 var(--border-hairline-alt)' : '',
+              ].filter(Boolean).join(', ') || 'none'
+              return (
+                <div key={`${ci}:${col.name}`} data-col-index={colPos} data-cell-type={lv?.isBinary || isBinary ? 'binary' : undefined}
+                  data-find-hit={isFindHit ? 'true' : undefined}
+                  data-frozen={isFrozen ? 'true' : undefined}
+                  data-dup-hit={isDupHighlighted ? 'true' : undefined}
+                  data-null-hit={isNullHighlighted ? 'true' : undefined}
+                  className={isEdited && !isEditing ? 'db-grid-cell-edited' : undefined}
+                  onClick={e => onCellSelect(ri, ci, origIdx, e)}
+                  onContextMenu={e => onCellContext(ri, ci, origIdx, e)}
+                  onDoubleClick={() => startEdit(origIdx, ci, origIdx, col.name, val)}
+                  style={{
+                    ...tdStyle,
+                    position: isFrozen ? 'sticky' : isEdited && !isEditing ? 'relative' : undefined,
+                    left: isFrozen ? 46 : undefined,
+                    zIndex: isFrozen ? 2 : undefined,
+                    cursor: lv ? 'pointer' : isColumnEditable(ci) ? 'cell' : 'default',
+                    background: cellBg,
+                    boxShadow: cellShadow,
+                    color: 'var(--text-primary)',
+                  }}>
+                  {isEditing ? (
+                    activeEditorKind.current === 'enum' && activeEnumOptions.current ? (
+                      <EnumCellEditor
+                        value={editVal}
+                        options={activeEnumOptions.current}
+                        nullable={col.nullable}
+                        onChange={(v) => { editTouched.current = true; setEditVal(v) }}
+                        onCommit={(v, isNull) => commitEdit(origIdx, ci, v, isNull)}
+                        onCancel={() => { editTouched.current = false; setEditing(null) }}
+                      />
+                    ) : activeEditorKind.current === 'date' || activeEditorKind.current === 'datetime' || activeEditorKind.current === 'time' ? (
+                      <TemporalCellEditor
+                        kind={activeEditorKind.current}
+                        value={editVal}
+                        onChange={v => { editTouched.current = true; setEditVal(v) }}
+                        onCommit={v => commitEdit(origIdx, ci, v)}
+                        onCancel={() => { editTouched.current = false; setEditing(null) }}
+                      />
+                    ) : (
+                      <input autoFocus step="any" type="text"
+                        aria-label={isBinary ? t('dbviews.binaryEditorLabel') : undefined}
+                        placeholder={isBinary ? '0x00ff' : undefined}
+                        value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
+                        onBlur={() => commitEdit(origIdx, ci)}
+                        onKeyDown={e => { if (e.key === 'Enter') commitEdit(origIdx, ci); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
+                        style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', font: 'inherit', color: 'var(--text-primary)' }} />
+                    )
+                  ) : lv ? (
+                    <button
+                      type="button"
+                      className="db-large-val-pill mono"
+                      data-testid="large-value-pill"
+                      data-large-kind={lv.isBinary ? 'binary' : 'text'}
+                      title={t('dbviews.largeValueInspectHint')}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onCellSelect(ri, ci, origIdx, e)
+                        openInspectInDrawer({
+                          label: col.name,
+                          value: val,
+                          type: col.type,
+                          binary: lv.isBinary,
+                          binaryKnown: true,
+                          connId,
+                          largeValue: lv,
+                        }, origIdx, ci)
+                      }}
+                    >
+                      {lv.isBinary ? 'BYTEA' : 'TEXT'} · {formatByteSize(lv.byteLength)}
+                    </button>
+                  ) : isNullVal ? (
+                    <span style={{ color: 'var(--text-faint)', fontStyle: 'italic' }}>NULL</span>
+                  ) : isFkCol ? (
+                    <span className="db-fk-cell">
+                      <span className="ell" title={colFmt && colFmt.kind !== 'raw' ? cellText(val) : undefined}>{renderedText}</span>
+                      <button
+                        type="button"
+                        className="db-fk-jump-btn"
+                        data-testid={`fk-jump-${origIdx}-${col.name}`}
+                        title={t('gridPro.fkJumpButton')}
+                        onClick={e => {
+                          e.stopPropagation()
+                          const rect = e.currentTarget.getBoundingClientRect()
+                          const rowVals = columns.map((_, idx) => {
+                            const rk = cellKey(origIdx, idx)
+                            return edits[rk] !== undefined ? edits[rk] : row[idx]
+                          })
+                          const target = resolveFkTargetForColumn(col.name, val, tableFks, columns, rowVals, schema)
+                          setFkPopover({
+                            target,
+                            anchorRect: { left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right },
+                          })
+                        }}
+                      >
+                        <Icon name="arrow-up-right" size={11} />
+                      </button>
+                    </span>
+                  ) : !connId && col.name === 'total_cents' ? (
+                    <span className="ell" style={{ color: 'var(--text-primary)', fontWeight: 500, marginLeft: 'auto' }}>{renderedText}</span>
+                  ) : (
+                    <span className="ell" title={colFmt && colFmt.kind !== 'raw' ? cellText(val) : undefined} style={{ color: col.name === 'id' ? 'var(--text-secondary)' : 'var(--text-primary)' }}>{renderedText}</span>
+                  )}
+                  {!isEditing && !lv && isBinary && !isNullVal && <span title={t('dbviews.binaryEditorLabel')} style={{ fontSize: 9, color: 'var(--accent-primary)', marginLeft: 'auto' }}>HEX</span>}
+                  {isEdited && !isEditing && (
+                    <button className="icon-btn bare cell-revert" style={{ width: 18, height: 18, marginLeft: 'auto', flex: 'none' }}
+                      title={t('dbviews.revertCell')}
+                      onClick={e => { e.stopPropagation(); revertCell(origIdx, ci) }}>
+                      <Icon name="rotate-ccw" size={12} style={{ color: 'var(--signal-amber)' }} />
+                    </button>
+                  )}
+                </div>
+              )
+            }
             return (
               <div key={origIdx} data-testid="grid-row" data-row-index={globalIdx} style={{ display: 'grid', gridTemplateColumns: gridTemplate, height: rowH, background: isDel ? 'color-mix(in srgb, var(--danger-fg) 12%, transparent)' : ri % 2 ? 'var(--surface-subtle)' : 'transparent', opacity: isDel ? 0.6 : 1, textDecoration: isDel ? 'line-through' : 'none' }}
                 className="gridrow">
@@ -2502,170 +2740,11 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
                     <Icon name="maximize-2" size={13} style={{ color: 'var(--accent-primary)' }} />
                   </button>
                 </div>
+                {frozenColumn && renderBodyCol(frozenColumn, 0, true)}
                 {hWindow.leftSpacerWidth > 0 && <div aria-hidden="true" />}
-                {renderedColumns.map((col, visibleIdx) => {
-                  // ci 取「原始列下标」(进 row/selection 坐标系),不随列显隐改变,
-                  // 与右键复制/批量编辑/复制为 SQL 使用的 columns 下标保持一致。
-                  const ci = colIndexOf(col.name)
-                  const k = cellKey(origIdx, col.name)
-                  const isEdited = edits[k] !== undefined
-                  const val = isEdited ? edits[k] : row[ci]
-                  const lv = !isEdited ? largeValueMap.get(`${origIdx}:${ci}`) : undefined
-                  const isSel = sel.r === origIdx && sel.c === ci
-                  // 多选高亮：单元格落在矩形内，或该行被行多选选中。
-                  const inRange = isCellInRange(ri, ci, gridSel.anchor && gridSel.focus ? normalizeRange(gridSel.anchor, gridSel.focus) : null)
-                  const inMultiSel = inRange || gridSel.rows.has(ri)
-                  const isFindHit = findMatchSet.has(k)
-                  const isEditing = editing && editing.r === origIdx && editing.c === ci
-                  const isFrozen = freezeFirst && hWindow.startCol === 0 && visibleIdx === 0
-                  const isFkCol = fkColSet.has(col.name)
-                  const isBinary = isBinaryCell(origIdx, ci)
-                  const isNullVal = val === null || val === undefined
-                  const isNullHighlighted = highlightNulls && isNullVal
-                  const isDupHighlighted = !isNullVal && !!duplicateValuesByCol?.get(ci)?.has(cellText(val))
-                  const colFmt = columnFormatters[col.name]
-                  const renderedText = isNullVal
-                    ? ''
-                    : colFmt && colFmt.kind !== 'raw'
-                      ? formatCellValue(val, colFmt, isBinary)
-                      : !connId && col.name === 'total_cents'
-                        ? Number(val).toLocaleString()
-                        : cellText(val)
-                  const frozenBg = ri % 2 ? 'var(--surface-subtle)' : 'var(--surface-card)'
-                  const cellBg = isEditing
-                    ? 'var(--surface-card)'
-                    : isFindHit
-                      ? 'color-mix(in srgb, var(--signal-amber) 20%, var(--surface-card))'
-                      : isEdited
-                        ? 'color-mix(in srgb, var(--signal-amber) 9%, var(--surface-card))'
-                        : isSel
-                          ? 'var(--accent-soft-alt)'
-                          : inMultiSel
-                            ? 'var(--accent-soft)'
-                            : isDupHighlighted
-                              ? 'color-mix(in srgb, var(--accent-primary) 12%, transparent)'
-                              : isNullHighlighted
-                                ? 'color-mix(in srgb, var(--signal-amber) 10%, transparent)'
-                                : isFrozen
-                                  ? frozenBg
-                                  : 'transparent'
-                  const cellShadow = [
-                    isSel && !isEditing ? 'inset 0 0 0 1.5px var(--accent-primary)' : '',
-                    isFrozen ? '1px 0 0 var(--border-hairline-alt)' : '',
-                  ].filter(Boolean).join(', ') || 'none'
-                  return (
-                    <div key={col.name} data-col-index={hWindow.startCol + visibleIdx} data-cell-type={lv?.isBinary || isBinary ? 'binary' : undefined}
-                      data-find-hit={isFindHit ? 'true' : undefined}
-                      data-frozen={isFrozen ? 'true' : undefined}
-                      data-dup-hit={isDupHighlighted ? 'true' : undefined}
-                      data-null-hit={isNullHighlighted ? 'true' : undefined}
-                      className={isEdited && !isEditing ? 'db-grid-cell-edited' : undefined}
-                      onClick={e => onCellSelect(ri, ci, origIdx, e)}
-                      onContextMenu={e => onCellContext(ri, ci, origIdx, e)}
-                      onDoubleClick={() => startEdit(origIdx, ci, origIdx, col.name, val)}
-                      style={{
-                        ...tdStyle,
-                        position: isFrozen ? 'sticky' : isEdited && !isEditing ? 'relative' : undefined,
-                        left: isFrozen ? 46 : undefined,
-                        zIndex: isFrozen ? 2 : undefined,
-                        cursor: lv ? 'pointer' : isColumnEditable(ci) ? 'cell' : 'default',
-                        background: cellBg,
-                        boxShadow: cellShadow,
-                        color: 'var(--text-primary)',
-                      }}>
-                      {isEditing ? (
-                        activeEditorKind.current === 'enum' && activeEnumOptions.current ? (
-                          <EnumCellEditor
-                            value={editVal}
-                            options={activeEnumOptions.current}
-                            nullable={col.nullable}
-                            onChange={(v) => { editTouched.current = true; setEditVal(v) }}
-                            onCommit={(v, isNull) => commitEdit(origIdx, col.name, v, isNull)}
-                            onCancel={() => { editTouched.current = false; setEditing(null) }}
-                          />
-                        ) : activeEditorKind.current === 'date' || activeEditorKind.current === 'datetime' || activeEditorKind.current === 'time' ? (
-                          <TemporalCellEditor
-                            kind={activeEditorKind.current}
-                            value={editVal}
-                            onChange={v => { editTouched.current = true; setEditVal(v) }}
-                            onCommit={v => commitEdit(origIdx, col.name, v)}
-                            onCancel={() => { editTouched.current = false; setEditing(null) }}
-                          />
-                        ) : (
-                          <input autoFocus step="any" type="text"
-                            aria-label={isBinary ? t('dbviews.binaryEditorLabel') : undefined}
-                            placeholder={isBinary ? '0x00ff' : undefined}
-                            value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
-                            onBlur={() => commitEdit(origIdx, col.name)}
-                            onKeyDown={e => { if (e.key === 'Enter') commitEdit(origIdx, col.name); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
-                            style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', font: 'inherit', color: 'var(--text-primary)' }} />
-                        )
-                      ) : lv ? (
-                        <button
-                          type="button"
-                          className="db-large-val-pill mono"
-                          data-testid="large-value-pill"
-                          data-large-kind={lv.isBinary ? 'binary' : 'text'}
-                          title={t('dbviews.largeValueInspectHint')}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onCellSelect(ri, ci, origIdx, e)
-                            openInspectInDrawer({
-                              label: col.name,
-                              value: val,
-                              type: col.type,
-                              binary: lv.isBinary,
-                              binaryKnown: true,
-                              connId,
-                              largeValue: lv,
-                            }, origIdx, ci)
-                          }}
-                        >
-                          {lv.isBinary ? 'BYTEA' : 'TEXT'} · {formatByteSize(lv.byteLength)}
-                        </button>
-                      ) : isNullVal ? (
-                        <span style={{ color: 'var(--text-faint)', fontStyle: 'italic' }}>NULL</span>
-                      ) : isFkCol ? (
-                        <span className="db-fk-cell">
-                          <span className="ell" title={colFmt && colFmt.kind !== 'raw' ? cellText(val) : undefined}>{renderedText}</span>
-                          <button
-                            type="button"
-                            className="db-fk-jump-btn"
-                            data-testid={`fk-jump-${origIdx}-${col.name}`}
-                            title={t('gridPro.fkJumpButton')}
-                            onClick={e => {
-                              e.stopPropagation()
-                              const rect = e.currentTarget.getBoundingClientRect()
-                              const rowVals = columns.map((c, idx) => {
-                                const rk = cellKey(origIdx, c.name)
-                                return edits[rk] !== undefined ? edits[rk] : row[idx]
-                              })
-                              const target = resolveFkTargetForColumn(col.name, val, tableFks, columns, rowVals, schema)
-                              setFkPopover({
-                                target,
-                                anchorRect: { left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right },
-                              })
-                            }}
-                          >
-                            <Icon name="arrow-up-right" size={11} />
-                          </button>
-                        </span>
-                      ) : !connId && col.name === 'total_cents' ? (
-                        <span className="ell" style={{ color: 'var(--text-primary)', fontWeight: 500, marginLeft: 'auto' }}>{renderedText}</span>
-                      ) : (
-                        <span className="ell" title={colFmt && colFmt.kind !== 'raw' ? cellText(val) : undefined} style={{ color: col.name === 'id' ? 'var(--text-secondary)' : 'var(--text-primary)' }}>{renderedText}</span>
-                      )}
-                      {!isEditing && !lv && isBinary && !isNullVal && <span title={t('dbviews.binaryEditorLabel')} style={{ fontSize: 9, color: 'var(--accent-primary)', marginLeft: 'auto' }}>HEX</span>}
-                      {isEdited && !isEditing && (
-                        <button className="icon-btn bare cell-revert" style={{ width: 18, height: 18, marginLeft: 'auto', flex: 'none' }}
-                          title={t('dbviews.revertCell')}
-                          onClick={e => { e.stopPropagation(); revertCell(origIdx, col.name) }}>
-                          <Icon name="rotate-ccw" size={12} style={{ color: 'var(--signal-amber)' }} />
-                        </button>
-                      )}
-                    </div>
-                  )
-                })}
+                {renderedScrollableColumns.map((col, idx) =>
+                  renderBodyCol(col, (freezeActive ? 1 : 0) + hWindow.startCol + idx, false),
+                )}
                 {hWindow.rightSpacerWidth > 0 && <div aria-hidden="true" />}
                 {showActionCol && <div style={{ ...tdStyle, justifyContent: 'center', borderRight: 'none', textDecoration: 'none' }} />}
               </div>
@@ -2676,50 +2755,61 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           {/* pending new rows (rendered after existing rows; become INSERTs on Save) */}
           {canInsert && newRows.map(nr => {
             const r = -(nr.id + 1)
+            const renderNewRowCol = (col: typeof visibleColumns[number], isFrozen: boolean) => {
+              const ci = resultIndexByCol.get(col) ?? colIndexOf(col.name)
+              const val = nr.cells[col.name] ?? ''
+              const isEditing = editing && editing.r === r && editing.c === ci
+              return (
+                <div key={`${ci}:${col.name}`} onClick={() => setSel({ r, c: ci })}
+                  onDoubleClick={() => startEdit(r, ci, r, col.name, val)}
+                  style={{
+                    ...tdStyle,
+                    position: isFrozen ? 'sticky' : undefined,
+                    left: isFrozen ? 46 : undefined,
+                    zIndex: isFrozen ? 2 : undefined,
+                    cursor: 'cell',
+                    background: isEditing ? 'var(--surface-card)' : isFrozen ? 'var(--surface-subtle)' : 'transparent',
+                    boxShadow: isFrozen ? '1px 0 0 var(--border-hairline-alt)' : undefined,
+                    color: 'var(--text-secondary)',
+                  }}>
+                  {isEditing ? (
+                    activeEditorKind.current === 'enum' && activeEnumOptions.current ? (
+                      <EnumCellEditor
+                        value={editVal}
+                        options={activeEnumOptions.current}
+                        nullable={col.nullable}
+                        onChange={(v) => { editTouched.current = true; setEditVal(v) }}
+                        onCommit={(v, isNull) => commitEdit(r, ci, v, isNull)}
+                        onCancel={() => { editTouched.current = false; setEditing(null) }}
+                      />
+                    ) : activeEditorKind.current === 'date' || activeEditorKind.current === 'datetime' || activeEditorKind.current === 'time' ? (
+                      <TemporalCellEditor
+                        kind={activeEditorKind.current}
+                        value={editVal}
+                        onChange={v => { editTouched.current = true; setEditVal(v) }}
+                        onCommit={v => commitEdit(r, ci, v)}
+                        onCancel={() => { editTouched.current = false; setEditing(null) }}
+                      />
+                    ) : (
+                      <input autoFocus step="any" type="text"
+                        value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
+                        onBlur={() => commitEdit(r, ci)}
+                        onKeyDown={e => { if (e.key === 'Enter') commitEdit(r, ci); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
+                        style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', font: 'inherit', color: 'var(--text-primary)' }} />
+                    )
+                  ) : (
+                    <span className="ell" style={{ color: cellText(val).length ? 'var(--text-primary)' : 'var(--text-faint)' }}>{cellText(val).length ? cellText(val) : '—'}</span>
+                  )}
+                </div>
+              )
+            }
             return (
               <div key={`new-${nr.id}`} style={{ display: 'grid', gridTemplateColumns: gridTemplate, height: rowH, background: 'color-mix(in srgb, var(--signal-green) 12%, transparent)' }}
                 className="gridrow">
                 <div style={{ ...tdStyle, justifyContent: 'center', color: 'var(--signal-green)', fontSize: 11, background: 'var(--surface-sunken)', borderRight: '1px solid var(--border-hairline)', position: 'sticky', left: 0, zIndex: 2 }}>+</div>
+                {frozenColumn && renderNewRowCol(frozenColumn, true)}
                 {hWindow.leftSpacerWidth > 0 && <div aria-hidden="true" />}
-                {renderedColumns.map((col) => {
-                  const ci = colIndexOf(col.name)
-                  const val = nr.cells[col.name] ?? ''
-                  const isEditing = editing && editing.r === r && editing.c === ci
-                  return (
-                    <div key={col.name} onClick={() => setSel({ r, c: ci })}
-                      onDoubleClick={() => startEdit(r, ci, r, col.name, val)}
-                      style={{ ...tdStyle, cursor: 'cell', background: isEditing ? 'var(--surface-card)' : 'transparent', color: 'var(--text-secondary)' }}>
-                      {isEditing ? (
-                        activeEditorKind.current === 'enum' && activeEnumOptions.current ? (
-                          <EnumCellEditor
-                            value={editVal}
-                            options={activeEnumOptions.current}
-                            nullable={col.nullable}
-                            onChange={(v) => { editTouched.current = true; setEditVal(v) }}
-                            onCommit={(v, isNull) => commitEdit(r, col.name, v, isNull)}
-                            onCancel={() => { editTouched.current = false; setEditing(null) }}
-                          />
-                        ) : activeEditorKind.current === 'date' || activeEditorKind.current === 'datetime' || activeEditorKind.current === 'time' ? (
-                          <TemporalCellEditor
-                            kind={activeEditorKind.current}
-                            value={editVal}
-                            onChange={v => { editTouched.current = true; setEditVal(v) }}
-                            onCommit={v => commitEdit(r, col.name, v)}
-                            onCancel={() => { editTouched.current = false; setEditing(null) }}
-                          />
-                        ) : (
-                          <input autoFocus step="any" type="text"
-                            value={editVal} onChange={e => { editTouched.current = true; setEditVal(e.target.value) }}
-                            onBlur={() => commitEdit(r, col.name)}
-                            onKeyDown={e => { if (e.key === 'Enter') commitEdit(r, col.name); if (e.key === 'Escape') { editTouched.current = false; setEditing(null) } }}
-                            style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', font: 'inherit', color: 'var(--text-primary)' }} />
-                        )
-                      ) : (
-                        <span className="ell" style={{ color: cellText(val).length ? 'var(--text-primary)' : 'var(--text-faint)' }}>{cellText(val).length ? cellText(val) : '—'}</span>
-                      )}
-                    </div>
-                  )
-                })}
+                {renderedScrollableColumns.map((col) => renderNewRowCol(col, false))}
                 {hWindow.rightSpacerWidth > 0 && <div aria-hidden="true" />}
                 <div style={{ ...tdStyle, justifyContent: 'center', borderRight: 'none' }}>
                   <button className="icon-btn bare" style={{ width: 22, height: 22 }}
@@ -2762,7 +2852,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           cells={
             detailEntry
               ? columns.map((col, ci) => {
-                  const k = cellKey(detailEntry.origIdx, col.name)
+                  const k = cellKey(detailEntry.origIdx, ci)
                   const lv = edits[k] === undefined ? largeValueMap.get(`${detailEntry.origIdx}:${ci}`) : undefined
                   return {
                     label: col.name,
@@ -3024,7 +3114,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
           whereClause={(() => {
             const others = { ...distinctFilters }
             delete others[distinctPopover.column]
-            const built = buildWhereFromRules(filterRules, engine, others)
+            const built = buildWhereFromRules(filterRules, engine, others, columnTypes)
             return (built || (Object.keys(distinctFilters).length === 0 ? serverWhere.trim() : '')) || undefined
           })()}
           localRows={baseRows}
@@ -3067,7 +3157,7 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
               { key: 'highlight-nulls', icon: 'eye', label: `${highlightNulls ? '✓ ' : ''}${t('gridPro.ctxHighlightNulls')}`, onClick: () => { setHighlightNulls(v => !v); setCtxMenu(null) }, show: pageRows.length > 0, danger: false },
               { key: 'find-replace', icon: 'search', label: t('gridEdit.ctxFindReplace'), onClick: () => { setCtxMenu(null); setFindOpen(true) }, show: true, danger: false },
               { key: 'paste-new-rows', icon: 'plus', label: t('gridEdit.ctxPasteNewRows'), onClick: () => { void pasteFromClipboardMenu() }, show: canInsert, danger: false },
-              { key: 'revert-cell', icon: 'rotate-ccw', label: t('gridEdit.ctxRevertCell'), onClick: () => { const col = columns[ctxMenu.col]; if (col && sel.r >= 0) revertCell(sel.r, col.name); setCtxMenu(null) }, show: sel.r >= 0 && !!columns[ctxMenu.col] && edits[cellKey(sel.r, columns[ctxMenu.col].name)] !== undefined, danger: false },
+              { key: 'revert-cell', icon: 'rotate-ccw', label: t('gridEdit.ctxRevertCell'), onClick: () => { if (columns[ctxMenu.col] && sel.r >= 0) revertCell(sel.r, ctxMenu.col); setCtxMenu(null) }, show: sel.r >= 0 && !!columns[ctxMenu.col] && edits[cellKey(sel.r, ctxMenu.col)] !== undefined, danger: false },
               { key: 'null', icon: 'minus', label: t('dbviews.setNull'), onClick: () => setSelectedValue(null), show: canEdit && selectedOrigIdxs().length > 0, danger: false },
               { key: 'empty', icon: 'type', label: t(selectedOrigIdxs().some(r=>isBinaryCell(r,ctxMenu.col)) ? 'dbviews.setEmptyTextOrBytes' : 'dbviews.setEmptyString'), onClick: () => setSelectedValue(''), show: canEdit && selectedOrigIdxs().length > 0, danger: false },
               { key: 'delete', icon: 'trash-2', label: t('dbviews.ctxDeleteRows', { count: selectedOrigIdxs().length }), onClick: ctxDeleteRows, show: canEdit && selectedOrigIdxs().length > 0, danger: true },
@@ -3252,9 +3342,13 @@ export function DataGrid({ columns: inputColumns, rows, binaryCells, largeValues
       {importOpen && connId && table && (
         <TableImportDialog
           connId={connId}
+          connName={connName}
           schema={schema}
           table={table}
           engine={engine} transactions={transactions}
+          readOnly={readOnly}
+          isProduction={isProduction}
+          savePassword={savePassword}
           onClose={() => setImportOpen(false)}
           onImported={() => { refresh() }}
         />

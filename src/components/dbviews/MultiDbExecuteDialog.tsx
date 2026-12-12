@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
 import {
   closeQuerySession,
+  dbErrKind,
   dbErrMsg,
   exportFile,
   exportXlsx,
@@ -192,6 +193,18 @@ export function MultiDbExecuteDialog({
   const [useManualTx, setUseManualTx] = useState(false)
   const [running, setRunning] = useState(false)
   const [outcomes, setOutcomes] = useState<MultiDbTargetOutcome[]>([])
+  const outcomesRef = useRef<MultiDbTargetOutcome[]>(outcomes)
+  outcomesRef.current = outcomes
+  const updateOutcomes = useCallback(
+    (next: MultiDbTargetOutcome[] | ((prev: MultiDbTargetOutcome[]) => MultiDbTargetOutcome[])) => {
+      setOutcomes(prev => {
+        const resolved = typeof next === 'function' ? next(prev) : next
+        outcomesRef.current = resolved
+        return resolved
+      })
+    },
+    [],
+  )
   const [exportNote, setExportNote] = useState<string | null>(null)
 
   const riskInfo = useMemo(() => classifyAiSqlExecution(sql), [sql])
@@ -200,6 +213,7 @@ export function MultiDbExecuteDialog({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !running) {
+        if (document.getElementById('modal-unlock')) return
         e.preventDefault()
         e.stopPropagation()
         onClose()
@@ -212,13 +226,12 @@ export function MultiDbExecuteDialog({
   // Close any open manual transactions if modal unmounts
   useEffect(() => {
     return () => {
-      for (const o of outcomes) {
+      for (const o of outcomesRef.current) {
         if (o.querySessionId && o.txPending) {
           void closeQuerySession(o.target.connId, o.querySessionId).catch(() => {})
         }
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const merged = useMemo(() => mergeMultiDbResults(outcomes), [outcomes])
@@ -231,12 +244,12 @@ export function MultiDbExecuteDialog({
     const started = performance.now()
     const runImpl = async (): Promise<MultiDbTargetOutcome> => {
       let querySessionId: string | undefined
-      if (isWriteSql && useManualTx && target.supportsTransactions !== false) {
-        const sess = await openQuerySession(target.connId)
-        querySessionId = sess.id
-        await querySessionTransaction(target.connId, sess.id, 'begin')
-      }
       try {
+        if (isWriteSql && useManualTx && target.supportsTransactions !== false) {
+          const sess = await openQuerySession(target.connId)
+          querySessionId = sess.id
+          await querySessionTransaction(target.connId, sess.id, 'begin')
+        }
         const res = await runQuery(
           target.connId,
           sql,
@@ -259,6 +272,9 @@ export function MultiDbExecuteDialog({
         if (querySessionId) {
           void closeQuerySession(target.connId, querySessionId).catch(() => {})
         }
+        if (dbErrKind(err) === 'ReadOnlyBlocked') {
+          throw err
+        }
         return {
           target,
           status: 'error',
@@ -269,30 +285,80 @@ export function MultiDbExecuteDialog({
     }
 
     if (isWriteSql) {
-      const guardOutcome = await guard.runGuarded(
-        {
-          connId: target.connId,
-          connName: target.name,
-          actionLabel: `${t('sqlPro.multiDbAction')} (${target.name})`,
-          risk: riskInfo.category === 'dangerous' || riskInfo.category === 'schema_change' ? 'high' : 'standard',
-          readOnly: target.readOnly,
-          isProduction: target.isProduction,
-          savePassword: target.savePassword,
-        },
-        runImpl,
-      )
-      if (!guardOutcome.executed) {
+      try {
+        const guardOutcome = await guard.runGuarded(
+          {
+            connId: target.connId,
+            connName: target.name,
+            actionLabel: `${t('sqlPro.multiDbAction')} (${target.name})`,
+            risk: riskInfo.category === 'dangerous' || riskInfo.category === 'schema_change' ? 'high' : 'standard',
+            readOnly: target.readOnly,
+            isProduction: target.isProduction,
+            savePassword: target.savePassword,
+          },
+          runImpl,
+        )
+        if (!guardOutcome.executed) {
+          return {
+            target,
+            status: 'blocked',
+            error: t('sqlPro.multiDbBlockedReadOnly'),
+            durationMs: Math.max(0, Math.round(performance.now() - started)),
+          }
+        }
+        return guardOutcome.result!
+      } catch (err) {
         return {
           target,
-          status: 'blocked',
-          error: t('sqlPro.multiDbBlockedReadOnly'),
+          status: 'error',
+          error: dbErrMsg(err),
           durationMs: Math.max(0, Math.round(performance.now() - started)),
         }
       }
-      return guardOutcome.result!
     }
 
-    return runImpl()
+    try {
+      return await runImpl()
+    } catch (err) {
+      if (dbErrKind(err) === 'ReadOnlyBlocked') {
+        try {
+          const guardOutcome = await guard.runGuarded(
+            {
+              connId: target.connId,
+              connName: target.name,
+              actionLabel: `${t('sqlPro.multiDbAction')} (${target.name})`,
+              risk: 'standard',
+              readOnly: true,
+              isProduction: target.isProduction,
+              savePassword: target.savePassword,
+            },
+            runImpl,
+          )
+          if (!guardOutcome.executed) {
+            return {
+              target,
+              status: 'blocked',
+              error: t('sqlPro.multiDbBlockedReadOnly'),
+              durationMs: Math.max(0, Math.round(performance.now() - started)),
+            }
+          }
+          return guardOutcome.result!
+        } catch (retryErr) {
+          return {
+            target,
+            status: 'error',
+            error: dbErrMsg(retryErr),
+            durationMs: Math.max(0, Math.round(performance.now() - started)),
+          }
+        }
+      }
+      return {
+        target,
+        status: 'error',
+        error: dbErrMsg(err),
+        durationMs: Math.max(0, Math.round(performance.now() - started)),
+      }
+    }
   }
 
   async function handleRunAll() {
@@ -300,7 +366,7 @@ export function MultiDbExecuteDialog({
     if (chosen.length === 0 || !sql.trim() || running) return
     setRunning(true)
     setExportNote(null)
-    setOutcomes(chosen.map(target => ({ target, status: 'running' })))
+    updateOutcomes(chosen.map(target => ({ target, status: 'running' })))
 
     try {
       // Write queries always check read-only guard per target; run sequentially if write + read-only targets exist
@@ -310,13 +376,13 @@ export function MultiDbExecuteDialog({
         const nextList: MultiDbTargetOutcome[] = chosen.map(target => ({ target, status: 'pending' }))
         for (let i = 0; i < chosen.length; i++) {
           nextList[i] = { target: chosen[i], status: 'running' }
-          setOutcomes([...nextList])
+          updateOutcomes([...nextList])
           nextList[i] = await executeSingleTarget(chosen[i])
-          setOutcomes([...nextList])
+          updateOutcomes([...nextList])
         }
       } else {
         const results = await Promise.all(chosen.map(item => executeSingleTarget(item)))
-        setOutcomes(results)
+        updateOutcomes(results)
       }
     } finally {
       setRunning(false)
@@ -349,7 +415,7 @@ export function MultiDbExecuteDialog({
       } else {
         await runTx()
       }
-      setOutcomes(prev =>
+      updateOutcomes(prev =>
         prev.map((entry, idx) =>
           idx === index
             ? {
@@ -362,7 +428,7 @@ export function MultiDbExecuteDialog({
         ),
       )
     } catch (err) {
-      setOutcomes(prev =>
+      updateOutcomes(prev =>
         prev.map((entry, idx) =>
           idx === index ? { ...entry, status: 'error', error: dbErrMsg(err) } : entry,
         ),

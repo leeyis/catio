@@ -10,7 +10,7 @@ vi.mock('./transport', () => ({
   rpc: h.rpc,
 }))
 
-import { clearUserStores, storeLoad, storeUpsertPersisted } from './userStore'
+import { USER_STORES, clearUserStores, hydrateUserStores, storeLoad, storeUpsertPersisted } from './userStore'
 
 interface TestItem {
   id: string
@@ -42,5 +42,20 @@ describe('storeUpsertPersisted', () => {
     resolveWrite()
     await pending
     expect(storeLoad<TestItem>('test-store', 'test-key')).toEqual([{ id: 'item-1', name: 'API' }])
+  })
+
+  it('includes schema-diff-configs, data-compare-configs, and transfer-tasks in USER_STORES for web hydration', async () => {
+    expect(USER_STORES).toContain('schema-diff-configs')
+    expect(USER_STORES).toContain('data-compare-configs')
+    expect(USER_STORES).toContain('transfer-tasks')
+
+    h.rpc.mockImplementation(async (_cmd: string, args: { store: string }) => [
+      { id: `${args.store}-1`, name: `Hydrated ${args.store}` },
+    ])
+    await hydrateUserStores([...USER_STORES])
+
+    expect(storeLoad<TestItem>('schema-diff-configs', 'catio-schema-diff-configs')).toHaveLength(1)
+    expect(storeLoad<TestItem>('data-compare-configs', 'catio-data-compare-configs')).toHaveLength(1)
+    expect(storeLoad<TestItem>('transfer-tasks', 'catio-transfer-tasks')).toHaveLength(1)
   })
 })

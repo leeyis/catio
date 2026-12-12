@@ -1079,6 +1079,7 @@ export async function unlockWrites(
   connId: string,
   durationSecs: number,
   reason?: string,
+  password?: string,
 ): Promise<WriteUnlockState> {
   if (!isTauri() && !isServer()) {
     return {
@@ -1096,6 +1097,7 @@ export async function unlockWrites(
     connId,
     durationSecs,
     ...(reason ? { reason } : {}),
+    ...(password !== undefined ? { password } : {}),
   })
 }
 

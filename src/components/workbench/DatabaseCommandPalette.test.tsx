@@ -32,3 +32,19 @@ it('supports categorized quick-open items and ArrowDown/ArrowUp keyboard navigat
   expect(r1).not.toHaveBeenCalled()
   expect(close).toHaveBeenCalledTimes(1)
 })
+
+it('renders via full-viewport fixed portal to document.body with zIndex >= 120', () => {
+  const { container } = render(
+    <LanguageProvider>
+      <DatabaseCommandPalette
+        onClose={vi.fn()}
+        commands={[{ id: 'a', label: 'Action', icon: 'table-2', run: vi.fn() }]}
+      />
+    </LanguageProvider>,
+  )
+  const backdrop = screen.getByTestId('db-command-palette-backdrop')
+  expect(container.contains(backdrop)).toBe(false)
+  expect(backdrop.parentElement).toBe(document.body)
+  expect(backdrop.style.position).toBe('fixed')
+  expect(Number(backdrop.style.zIndex)).toBeGreaterThanOrEqual(120)
+})

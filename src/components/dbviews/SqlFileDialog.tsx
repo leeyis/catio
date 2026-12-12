@@ -1,10 +1,13 @@
 import { useReportDatabaseWork } from '../../state/databaseDraftWork'
+import { useActiveDbConnections, useDbConnections } from '../../state/dbConnections'
 import { isServer, isTauri } from '../../services/transport'
 import { ConfirmModal } from '../modals/ConfirmModal'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
 import { Btn, IconBtn } from '../atoms'
+import { useWriteGuard } from './WriteUnlockModal'
 import * as dbApi from '../../services/db'
 import {
   sqlFilePreview, sqlFilePreviewBytes, runSqlFile,
@@ -29,6 +32,9 @@ export interface SqlFileDialogProps {
   connId: string
   /** 连接名,用于「正在 X 上执行…」提示。 */
   connName?: string
+  readOnly?: boolean
+  isProduction?: boolean
+  savePassword?: boolean
   onClose: () => void
 }
 
@@ -63,8 +69,21 @@ function triggerDownload(url: string, fileName: string) {
  * 语句切分 + 逐句执行 + Desktop Include 沙箱 + 错误恢复在后端(sql_file.rs / sql_file_io.rs / server_sql_file.rs);
  * 进度折叠在 sqlFileRun.ts(纯函数,已单测),这里只做对话框编排与事件订阅。
  */
-export function SqlFileDialog({ connId, connName, onClose }: SqlFileDialogProps) {
+export function SqlFileDialog({ connId, connName, readOnly, isProduction, savePassword, onClose }: SqlFileDialogProps) {
   const { t } = useTranslation()
+  const guard = useWriteGuard()
+  const activeConns = useActiveDbConnections()
+  const profiles = useDbConnections()
+  const connSafety = useMemo(() => {
+    const active = activeConns.find(c => c.connId === connId)
+    const profile = active ? profiles.find(p => p.id === active.profileId) : undefined
+    return {
+      connName: connName ?? active?.name,
+      readOnly: readOnly ?? (profile?.readOnly ? true : undefined),
+      isProduction: isProduction ?? (profile?.isProduction ? true : undefined),
+      savePassword: savePassword ?? profile?.savePassword,
+    }
+  }, [activeConns, profiles, connId, connName, readOnly, isProduction, savePassword])
   const webMode=isServer()&&!isTauri()
   const [confirmRerun,setConfirmRerun]=useState(false)
   const [fileQueue, setFileQueue] = useState<QueuedSqlFile[]>([])
@@ -184,73 +203,114 @@ export function SqlFileDialog({ connId, connName, onClose }: SqlFileDialogProps)
     setSelectedTables(prev => prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name])
   }
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (document.getElementById('modal-unlock')) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (confirmRerun) {
+        setConfirmRerun(false)
+        return
+      }
+      if (!running && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [confirmRerun, running, busy, onClose])
+
   async function start() {
     if(fileQueue.length===0||totalStatements===0||picking.current||executing.current)return
-    executing.current=true;dispatched.current=false;stopBeforeDispatch.current=false
+    executing.current=true
     const owner=generation.current
-    const executionId=globalThis.crypto?.randomUUID?.()??('sqlfile-'+Date.now()+'-'+Math.random().toString(36).slice(2))
-    execIdRef.current=executionId;setErr(null);setRun(initialRunState());setRunning(true);setCancelling(false)
-    let terminalReceipt=false
-    const receive=(p:SqlFileProgress)=>{
-      if(owner!==generation.current||execIdRef.current!==executionId||p.executionId!==executionId||terminalReceipt)return
-      setRun(prev=>reduceProgress(prev??initialRunState(),p))
-      if(isTerminalStatus(p.status)){terminalReceipt=true;setErr(p.status==='cancelled'?null:p.error)}
-    }
+    setErr(null)
+    const actionTarget = fileQueue.length === 1
+      ? fileQueue[0].preview.fileName
+      : t('dbSqlFileV2.fileListTitle', { count: fileQueue.length })
     try {
-      const unlisten=await onSqlFileProgress(receive)
-      if(owner!==generation.current){unlisten();return}
-      unlistenRef.current=unlisten
-      if(stopBeforeDispatch.current){setRun({...initialRunState(),status:'cancelled'});return}
-      dispatched.current=true
-      if (fileQueue.length === 1) {
-        const single = fileQueue[0]
-        const receipt = await runSqlFile({
-          executionId,
+      const outcome = await guard.runGuarded(
+        {
           connId,
-          filePath: single.path,
-          continueOnError,
-          expectedFingerprint: single.preview.fingerprint,
-          ...(single.bytes ? { webFile: single.bytes } : {}),
-          ...(selectedTables.length > 0 ? { selectedTables } : {}),
-        })
-        if (receipt) receive(receipt)
-      } else {
-        const runMulti = optionalSqlDbFn('runSqlFiles')
-        if (!runMulti) throw new Error('Multi-file SQL runner is unavailable')
-        const multiReceipt = await runMulti({
-          executionId,
-          connId,
-          continueOnError,
-          ...(selectedTables.length > 0 ? { selectedTables } : {}),
-          files: fileQueue.map(item => ({
-            filePath: item.path,
-            expectedFingerprint: item.preview.fingerprint,
-            ...(item.bytes ? { webFile: item.bytes } : {}),
-          })),
-        })
-        if (multiReceipt) {
-          receive({
-            executionId: multiReceipt.executionId,
-            status: multiReceipt.status,
-            statementIndex: multiReceipt.totalStatements,
-            total: multiReceipt.totalStatements,
-            successCount: multiReceipt.successCount,
-            failureCount: multiReceipt.failureCount,
-            affectedRows: multiReceipt.affectedRows,
-            elapsedMs: multiReceipt.elapsedMs,
-            statementSummary: '',
-            fileIndex: multiReceipt.completedFiles,
-            totalFiles: multiReceipt.totalFiles,
-            failureLog: multiReceipt.failureLog,
-            failureLogDownloadToken: multiReceipt.failureLogDownloadToken,
-            failureLogDownloadUrl: multiReceipt.failureLogDownloadUrl,
-            error: multiReceipt.error,
-          })
-        }
+          connName: connSafety.connName,
+          actionLabel: `${t('dbviews.sqlFileTitle')}: ${actionTarget}`,
+          risk: 'standard',
+          readOnly: connSafety.readOnly,
+          isProduction: connSafety.isProduction,
+          savePassword: connSafety.savePassword,
+        },
+        async () => {
+          dispatched.current=false;stopBeforeDispatch.current=false
+          const executionId=globalThis.crypto?.randomUUID?.()??('sqlfile-'+Date.now()+'-'+Math.random().toString(36).slice(2))
+          execIdRef.current=executionId;setRun(initialRunState());setRunning(true);setCancelling(false)
+          let terminalReceipt=false
+          const receive=(p:SqlFileProgress)=>{
+            if(owner!==generation.current||execIdRef.current!==executionId||p.executionId!==executionId||terminalReceipt)return
+            setRun(prev=>reduceProgress(prev??initialRunState(),p))
+            if(isTerminalStatus(p.status)){terminalReceipt=true;setErr(p.status==='cancelled'?null:p.error)}
+          }
+          try {
+            const unlisten=await onSqlFileProgress(receive)
+            if(owner!==generation.current){unlisten();return}
+            unlistenRef.current=unlisten
+            if(stopBeforeDispatch.current){setRun({...initialRunState(),status:'cancelled'});return}
+            dispatched.current=true
+            if (fileQueue.length === 1) {
+              const single = fileQueue[0]
+              const receipt = await runSqlFile({
+                executionId,
+                connId,
+                filePath: single.path,
+                continueOnError,
+                expectedFingerprint: single.preview.fingerprint,
+                ...(single.bytes ? { webFile: single.bytes } : {}),
+                ...(selectedTables.length > 0 ? { selectedTables } : {}),
+              })
+              if (receipt) receive(receipt)
+            } else {
+              const runMulti = optionalSqlDbFn('runSqlFiles')
+              if (!runMulti) throw new Error('Multi-file SQL runner is unavailable')
+              const multiReceipt = await runMulti({
+                executionId,
+                connId,
+                continueOnError,
+                ...(selectedTables.length > 0 ? { selectedTables } : {}),
+                files: fileQueue.map(item => ({
+                  filePath: item.path,
+                  expectedFingerprint: item.preview.fingerprint,
+                  ...(item.bytes ? { webFile: item.bytes } : {}),
+                })),
+              })
+              if (multiReceipt) {
+                receive({
+                  executionId: multiReceipt.executionId,
+                  status: multiReceipt.status,
+                  statementIndex: multiReceipt.totalStatements,
+                  total: multiReceipt.totalStatements,
+                  successCount: multiReceipt.successCount,
+                  failureCount: multiReceipt.failureCount,
+                  affectedRows: multiReceipt.affectedRows,
+                  elapsedMs: multiReceipt.elapsedMs,
+                  statementSummary: '',
+                  fileIndex: multiReceipt.completedFiles,
+                  totalFiles: multiReceipt.totalFiles,
+                  failureLog: multiReceipt.failureLog,
+                  failureLogDownloadToken: multiReceipt.failureLogDownloadToken,
+                  failureLogDownloadUrl: multiReceipt.failureLogDownloadUrl,
+                  error: multiReceipt.error,
+                })
+              }
+            }
+            if(owner===generation.current&&!terminalReceipt)setErr(t('dbviews.sqlFileMissingReceipt'))
+          } finally {
+            if(owner===generation.current){unlistenRef.current?.();unlistenRef.current=null;execIdRef.current=null;dispatched.current=false;setRunning(false);setCancelling(false)}
+          }
+        },
+      )
+      if (owner === generation.current && !outcome.executed) {
+        setRun(null)
       }
-      if(owner===generation.current&&!terminalReceipt)setErr(t('dbviews.sqlFileMissingReceipt'))
     }catch(e){if(owner===generation.current)setErr(dbErrMsg(e))}
-    finally{if(owner===generation.current){unlistenRef.current?.();unlistenRef.current=null;execIdRef.current=null;executing.current=false;dispatched.current=false;setRunning(false);setCancelling(false)}}
+    finally{if(owner===generation.current){executing.current=false}}
   }
 
   async function cancel() {
@@ -281,10 +341,11 @@ export function SqlFileDialog({ connId, connName, onClose }: SqlFileDialogProps)
   const pct = run ? progressPercent(run) : 0
   const hasFailureExport = !!run && (run.failureCount > 0 || !!run.failureLog || !!run.failureLogDownloadUrl)
 
-  return (<>
+  return createPortal(<>
     <div data-modal-backdrop="true" onClick={running || busy ? undefined : onClose}
-      style={{ position: 'absolute', inset: 0, zIndex: 70, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
-      <div role="dialog" aria-modal="true" data-testid="sqlfile-dialog" onClick={e => e.stopPropagation()} className="pop-in"
+      onKeyDown={e => { e.stopPropagation() }}
+      style={{ position: 'fixed', inset: 0, zIndex: 100, background: 'var(--backdrop-bg)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center' }}>
+      <div role="dialog" aria-modal="true" data-testid="sqlfile-dialog" tabIndex={-1} onClick={e => e.stopPropagation()} className="pop-in"
         style={{ width: 660, maxWidth: '92%', maxHeight: '88%', background: 'var(--surface-card)', borderRadius: 18, border: '1px solid var(--border-hairline)', boxShadow: 'var(--shadow-window)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
         {/* header */}
         <div className="row" style={{ justifyContent: 'space-between', padding: '18px 20px 14px', borderBottom: '1px solid var(--border-hairline)', flex: 'none' }}>
@@ -475,6 +536,10 @@ export function SqlFileDialog({ connId, connName, onClose }: SqlFileDialogProps)
         </div>
       </div>
     </div>
-    {confirmRerun&&<ConfirmModal title={t('dbviews.sqlFileRerunTitle')} message={t('dbviews.sqlFileRerunBody')} confirmLabel={t('dbviews.sqlFileRerunConfirm')} danger confirmIcon="play" onCancel={()=>setConfirmRerun(false)} onConfirm={()=>{setConfirmRerun(false);void start()}}/>}
-  </>)
+    {confirmRerun&&(
+      <div style={{ position: 'fixed', inset: 0, zIndex: 110 }} onKeyDown={e => { e.stopPropagation() }}>
+        <ConfirmModal title={t('dbviews.sqlFileRerunTitle')} message={t('dbviews.sqlFileRerunBody')} confirmLabel={t('dbviews.sqlFileRerunConfirm')} danger confirmIcon="play" onCancel={()=>setConfirmRerun(false)} onConfirm={()=>{setConfirmRerun(false);void start()}}/>
+      </div>
+    )}
+  </>, document.body)
 }

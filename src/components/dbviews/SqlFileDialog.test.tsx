@@ -1,12 +1,13 @@
 import {act,fireEvent,render,screen,waitFor} from '@testing-library/react'
 import {afterEach,beforeAll,beforeEach,expect,it,vi} from 'vitest'
 import {SqlFileDialog} from './SqlFileDialog'
+import {WriteGuardProvider} from './WriteUnlockModal'
 import {LanguageProvider} from '../../state/LanguageContext'
 import i18n from '../../i18n'
 import type {SqlFileProgress} from './sqlFileRun'
-const api=vi.hoisted(()=>({pick:vi.fn(),preview:vi.fn(),previewBytes:vi.fn(),run:vi.fn(),cancel:vi.fn(),listen:vi.fn(),off:vi.fn(),callback:null as ((p:SqlFileProgress)=>void)|null}))
+const api=vi.hoisted(()=>({pick:vi.fn(),preview:vi.fn(),previewBytes:vi.fn(),run:vi.fn(),cancel:vi.fn(),listen:vi.fn(),off:vi.fn(),unlock:vi.fn(),callback:null as ((p:SqlFileProgress)=>void)|null}))
 vi.mock('@tauri-apps/plugin-dialog',()=>({open:api.pick}))
-vi.mock('../../services/db',()=>({sqlFilePreview:api.preview,sqlFilePreviewBytes:api.previewBytes,runSqlFile:api.run,cancelSqlFile:api.cancel,onSqlFileProgress:api.listen,dbErrMsg:(e:unknown)=>String(e)}))
+vi.mock('../../services/db',()=>({sqlFilePreview:api.preview,sqlFilePreviewBytes:api.previewBytes,runSqlFile:api.run,cancelSqlFile:api.cancel,onSqlFileProgress:api.listen,unlockWrites:api.unlock,dbErrKind:(e:unknown)=>typeof e==='object'&&e!==null&&'kind' in e?String((e as {kind?:unknown}).kind):null,dbErrMsg:(e:unknown)=>e instanceof Error?e.message:typeof e==='object'&&e!==null&&'message' in e?String((e as {message?:unknown}).message):String(e)}))
 beforeAll(async()=>{await i18n.changeLanguage('en')})
 beforeEach(()=>{for(const [key,value] of Object.entries(api))if(key!=='callback')(value as ReturnType<typeof vi.fn>).mockReset();api.callback=null;api.pick.mockResolvedValue('fixture.sql');api.preview.mockResolvedValue({fileName:'fixture.sql',sizeBytes:12,statementCount:2});api.listen.mockImplementation(async(cb:(p:SqlFileProgress)=>void)=>{api.callback=cb;return api.off});api.cancel.mockResolvedValue(undefined)})
 afterEach(()=>{delete (window as unknown as Record<string,unknown>).__CATIO_SERVER__;vi.unstubAllGlobals()})
@@ -69,4 +70,53 @@ it('shows desktop include sandbox notice and web include disabled notice, and ex
   ;(window as unknown as Record<string,unknown>).__CATIO_SERVER__=true
   show()
   expect(screen.getByTestId('sqlfile-include-notice')).toHaveTextContent(/disabled/i)
+})
+
+it('renders via full-viewport fixed portal to document.body, closes on Escape when idle, and stops keyboard shortcuts from leaking to parent',async()=>{
+  const parentKeyDown=vi.fn()
+  const close=vi.fn()
+  const {container}=render(
+    <LanguageProvider>
+      <div onKeyDown={parentKeyDown}>
+        <SqlFileDialog connId="isolated" onClose={close}/>
+      </div>
+    </LanguageProvider>,
+  )
+  const dialog=screen.getByTestId('sqlfile-dialog')
+  const backdrop=dialog.closest('[data-modal-backdrop="true"]') as HTMLElement
+  expect(backdrop).toBeTruthy()
+  expect(container.contains(backdrop)).toBe(false)
+  expect(backdrop.parentElement).toBe(document.body)
+  expect(backdrop.style.position).toBe('fixed')
+  expect(Number(backdrop.style.zIndex)).toBeGreaterThanOrEqual(100)
+
+  fireEvent.keyDown(dialog,{key:'Enter',ctrlKey:true})
+  expect(parentKeyDown).not.toHaveBeenCalled()
+
+  fireEvent.keyDown(window,{key:'Escape'})
+  expect(close).toHaveBeenCalledTimes(1)
+})
+
+it('guards SQL file execution with useWriteGuard on read-only connections and retries after unlock',async()=>{
+  api.unlock.mockResolvedValue({
+    connId:'ro-conn',readOnly:true,isProduction:true,unlocked:true,
+    remainingSecs:900,expiresAtUnixMs:Date.now()+900_000,reason:null,auditId:'u1',
+  })
+  api.run
+    .mockRejectedValueOnce({kind:'ReadOnlyBlocked',message:'connection is read-only'})
+    .mockImplementationOnce(async(args)=>({executionId:args.executionId,status:'done',statementIndex:2,total:2,successCount:2,failureCount:0,affectedRows:2,elapsedMs:4,statementSummary:'',error:null}))
+  render(
+    <LanguageProvider>
+      <WriteGuardProvider>
+        <SqlFileDialog connId="ro-conn" onClose={vi.fn()}/>
+      </WriteGuardProvider>
+    </LanguageProvider>,
+  )
+  await choose()
+  fireEvent.click(screen.getByRole('button',{name:'Run (2)'}))
+  expect(await screen.findByTestId('modal-unlock')).toBeInTheDocument()
+  fireEvent.click(screen.getByTestId('unlock-confirm-btn'))
+  await screen.findByText('Done — 2 succeeded, 0 failed')
+  expect(api.unlock).toHaveBeenCalledTimes(1)
+  expect(api.run).toHaveBeenCalledTimes(2)
 })

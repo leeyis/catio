@@ -177,7 +177,7 @@ function TableContent({ conn, connId, caps, schema, table, density }: TablePaneP
               binaryCells={live?.binaryCells}
               largeValues={live?.largeValues}
               statusTones={D.statusTones} density={density} key={`${connId}.${schema ?? ''}.${table}`}
-              writable={caps.writable && sqlDml} transactions={caps.transactions} connId={connId} table={table} schema={schema} engine={conn.engine}
+              writable={caps.writable && sqlDml} transactions={caps.transactions} connId={connId} connName={conn.name} readOnly={conn.readOnly} isProduction={conn.prod} savePassword={conn.savePassword} table={table} schema={schema} engine={conn.engine}
               rowKeys={rowKeys ?? undefined} keyColumn={rowKeyColumn ?? undefined} tableIndexes={live?.indexes} tableFks={live?.fks}
               loadColumnMetadata={sqlDml ? async () => (await tableStructure(connId, schema ?? '', table)).columns.map(c => ({
                 name: c.name, type: c.type, pk: c.key === 'PK' && supportsPk, fk: c.key === 'FK', nullable: c.nullable, comment: c.comment || undefined,

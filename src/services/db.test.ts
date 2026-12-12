@@ -366,4 +366,38 @@ describe('services/db', () => {
     })
     expect('transport' in fileArgs).toBe(false)
   })
+
+  it('unlockWrites forwards optional password parameter to db_unlock_writes when provided', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
+    invokeMock.mockResolvedValue({
+      connId: 'conn-1',
+      readOnly: true,
+      isProduction: true,
+      unlocked: true,
+      remainingSecs: 900,
+      expiresAtUnixMs: Date.now() + 900_000,
+      reason: 'hotfix',
+      auditId: 'a1',
+    })
+    const { unlockWrites } = await import('./db')
+    await (unlockWrites as (c: string, d: number, r?: string, p?: string) => Promise<unknown>)(
+      'conn-1',
+      900,
+      'hotfix',
+      'real-secret',
+    )
+    expect(invokeMock).toHaveBeenCalledWith('db_unlock_writes', {
+      connId: 'conn-1',
+      durationSecs: 900,
+      reason: 'hotfix',
+      password: 'real-secret',
+    })
+    invokeMock.mockClear()
+    await unlockWrites('conn-1', 300)
+    expect(invokeMock).toHaveBeenCalledWith('db_unlock_writes', {
+      connId: 'conn-1',
+      durationSecs: 300,
+    })
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+  })
 })

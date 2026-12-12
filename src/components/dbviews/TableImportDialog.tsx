@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useReportDatabaseWork } from '../../state/databaseDraftWork'
-import { useActiveDbConnections } from '../../state/dbConnections'
+import { useActiveDbConnections, useDbConnections } from '../../state/dbConnections'
 import { Icon } from '../Icon'
 import { Btn } from '../atoms'
+import { useWriteGuard } from './WriteUnlockModal'
 import * as dbApi from '../../services/db'
 import {
   importPreview, importTable, importPreviewBytes, importTableBytes,
@@ -31,10 +32,14 @@ import { ImportParsingOptions, ImportParsingSummary } from './ImportParsingOptio
 
 export interface TableImportDialogProps {
   connId: string
+  connName?: string
   schema?: string
   table: string
   engine?: string
   transactions?: boolean
+  readOnly?: boolean
+  isProduction?: boolean
+  savePassword?: boolean
   onClose: () => void
   onImported?: (rowsImported: number) => void
 }
@@ -104,10 +109,17 @@ export function TableImportDialog(props: TableImportDialogProps) {
   return <TableImportFlow key={JSON.stringify([props.connId, props.schema ?? '', props.table, props.engine])} {...props}/>
 }
 
-function TableImportFlow({ connId, schema, table, engine, transactions, onClose, onImported }: TableImportDialogProps) {
+function TableImportFlow({ connId, connName, schema, table, engine, transactions, readOnly, isProduction, savePassword, onClose, onImported }: TableImportDialogProps) {
   const { t } = useTranslation()
+  const guard = useWriteGuard()
   const active = useActiveDbConnections()
-  const connectionName = active.find(c => c.connId === connId)?.name ?? connId
+  const profiles = useDbConnections()
+  const activeConn = active.find(c => c.connId === connId)
+  const connProfile = activeConn ? profiles.find(p => p.id === activeConn.profileId) : undefined
+  const connectionName = connName ?? activeConn?.name ?? connId
+  const resolvedReadOnly = readOnly ?? (connProfile?.readOnly ? true : undefined)
+  const resolvedIsProduction = isProduction ?? (connProfile?.isProduction ? true : undefined)
+  const resolvedSavePassword = savePassword ?? connProfile?.savePassword
   const noRollback = !(transactions ?? engineSupportsImportTransaction(engine))
   const [step, setStep] = useState(0)
   const [filePath, setFilePath] = useState<string | null>(null)
@@ -305,7 +317,7 @@ function TableImportFlow({ connId, schema, table, engine, transactions, onClose,
 
   async function runImport() {
     if (lock.current || step !== 2 || !canRun || !filePath || !preview) return
-    lock.current = true; setBusy(true); setStep(3); setErr(null); setCancelling(false)
+    lock.current = true; setBusy(true); setErr(null); setCancelling(false)
     const token = ++generation.current
     const canTrackOp = !!optionalDbFn('cancelDbTask') && (isTauri() || isServer())
     const operationId = canTrackOp
@@ -330,14 +342,33 @@ function TableImportFlow({ connId, schema, table, engine, transactions, onClose,
         ...(continueOnError ? { continueOnError: true } : {}),
         ...(operationId ? { operationId } : {}),
       }
-      const result = webFile ? await importTableBytes({...args,...webFile}) : await importTable({...args,filePath})
+      const outcome = await guard.runGuarded(
+        {
+          connId,
+          connName: connectionName,
+          actionLabel: `${t('dbviews.importTitle')}: ${displayTable}`,
+          risk: effectiveMode === 'truncate' ? 'high' : 'standard',
+          readOnly: resolvedReadOnly,
+          isProduction: resolvedIsProduction,
+          savePassword: resolvedSavePassword,
+        },
+        async () => {
+          setStep(3)
+          return webFile ? await importTableBytes({ ...args, ...webFile }) : await importTable({ ...args, filePath })
+        },
+      )
       if (token !== generation.current) return
-      if (!Number.isSafeInteger(result?.rowsImported) || result.rowsImported < 0) throw new Error(t('dbflow.noReceipt'))
-      setSummary(result)
+      if (!outcome.executed) {
+        setStep(2)
+        return
+      }
+      const result = outcome.result
+      if (!Number.isSafeInteger(result?.rowsImported) || result!.rowsImported < 0) throw new Error(t('dbflow.noReceipt'))
+      setSummary(result!)
       // Refresh failure must not turn a confirmed write into a retryable import failure.
-      try { await onImported?.(result.rowsImported) }
+      try { await onImported?.(result!.rowsImported) }
       catch (error) { if (token === generation.current) setRefreshError(dbErrMsg(error)) }
-    } catch (error) { if (token === generation.current) setErr(dbErrMsg(error)) }
+    } catch (error) { if (token === generation.current) { setStep(3); setErr(dbErrMsg(error)) } }
     finally {
       if (token === generation.current) {
         lock.current = false; setBusy(false); setCancelling(false); opIdRef.current = null

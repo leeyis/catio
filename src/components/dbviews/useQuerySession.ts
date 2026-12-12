@@ -45,18 +45,27 @@ export function useQuerySession(connId: string | undefined, enabled: boolean,
     }
   },[connId,enabled,publish])
   const markBusy=useCallback((busy:boolean)=>{if(current.current)publish({...current.current,busy})},[publish])
-  const transact=useCallback(async(action:TransactionAction)=>{
+  const transact=useCallback(async(action:TransactionAction,opts?:{rethrowReadOnly?:boolean})=>{
     if(actionLock.current||!connId||!enabled)return
     actionLock.current=true;setActionBusy(true);setError(null)
     const version=generation.current
     let failure: string | null=null
+    let readOnlyErr: unknown = null
     try{
       const session=await ensure();if(!session||version!==generation.current)return
       publish({...session,busy:true})
       const updated=await querySessionTransaction(connId,session.id,action)
       if(version===generation.current)publish(updated)
-    }catch(e){failure=dbErrMsg(e)}
+    }catch(e){
+      const isRo =
+        (typeof e === 'object' && e !== null && 'kind' in e && (e as { kind?: unknown }).kind === 'ReadOnlyBlocked') ||
+        (typeof e === 'string' && e.includes('"ReadOnlyBlocked"')) ||
+        (e instanceof Error && e.message.includes('"ReadOnlyBlocked"'))
+      if(opts?.rethrowReadOnly&&isRo){readOnlyErr=e}
+      else{failure=dbErrMsg(e)}
+    }
     finally{if(version===generation.current){await refresh();if(failure)setError(failure);actionLock.current=false;setActionBusy(false)}}
+    if(readOnlyErr)throw readOnlyErr
   },[connId,enabled,ensure,publish,refresh])
   const reconnect=useCallback(async()=>{
     if(actionLock.current||!connId||!enabled)return

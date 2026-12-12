@@ -863,7 +863,7 @@ export function NewConnectionModal({
       ...(!isFileDb && cleanTransport ? { transport: cleanTransport } : {}),
       ...(dbIsProduction ? { isProduction: true } : {}),
       ...(dbReadOnly ? { readOnly: true } : {}),
-      ...(dbWatermark ? { watermark: true } : {}),
+      ...(dbIsProduction || dbWatermark ? { watermark: dbWatermark } : {}),
       ...(!dbSavePassword ? { savePassword: false } : {}),
       ...(prodDbs.length ? { productionDatabases: prodDbs } : {}),
       ...(visiblePatterns.length ? { visibleDatabasePatterns: visiblePatterns } : {}),

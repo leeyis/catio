@@ -144,18 +144,37 @@ export function escapeSqlStringLiteral(raw: string, engine?: string): string {
   return `'${escaped}'`
 }
 
-function sqlLiteralForFilterValue(value: unknown, engine?: string): string {
+export function isNumericColumnType(columnType?: string): boolean {
+  if (!columnType) return false
+  const base = columnType.trim().toLowerCase().replace(/\(.*\)/, '').trim()
+  const firstToken = base.split(/\s+/)[0] ?? ''
+  return /^(?:tiny|small|medium|big)?(?:int|integer|serial)(?:2|4|8|16|32|64|128|256)?$|^u?int(?:8|16|32|64|128|256)?$|^(?:numeric|decimal|dec|fixed|number|float|float4|float8|double|real|money|smallmoney)$/.test(
+    firstToken,
+  )
+}
+
+function normalizeNumericLiteral(text: string): string {
+  return text.replace(/^([+-]?)0+(?=\d)/, '$1')
+}
+
+function sqlLiteralForDistinctValue(value: unknown, engine?: string): string {
   if (value === null || value === undefined) return 'NULL'
   if (typeof value === 'boolean') {
     return dialectQuoteFamily(engine) === 'mssql' ? (value ? '1' : '0') : (value ? 'TRUE' : 'FALSE')
   }
   if (typeof value === 'number' && Number.isFinite(value)) return String(value)
-  const text = String(value)
-  if (isNumericLiteral(text)) return text
-  return escapeSqlStringLiteral(text, engine)
+  // Strings (including numeric-looking strings like zip code '00123') MUST keep single quotes.
+  return escapeSqlStringLiteral(String(value), engine)
 }
 
-function buildRuleSql(rule: FilterRule, engine?: string): string {
+function sqlLiteralForRuleValue(rawValue: string, engine?: string, columnType?: string): string {
+  if (isNumericColumnType(columnType) && isNumericLiteral(rawValue)) {
+    return normalizeNumericLiteral(rawValue)
+  }
+  return escapeSqlStringLiteral(rawValue, engine)
+}
+
+function buildRuleSql(rule: FilterRule, engine?: string, columnType?: string): string {
   const col = quoteSqlIdent(rule.columnName, engine)
   switch (rule.mode) {
     case 'is-null':
@@ -163,13 +182,13 @@ function buildRuleSql(rule: FilterRule, engine?: string): string {
     case 'is-not-null':
       return `${col} IS NOT NULL`
     case 'equals':
-      return `${col} = ${sqlLiteralForFilterValue(rule.rawValue, engine)}`
+      return `${col} = ${sqlLiteralForRuleValue(rule.rawValue, engine, columnType)}`
     case 'not-equals':
-      return `${col} != ${sqlLiteralForFilterValue(rule.rawValue, engine)}`
+      return `${col} != ${sqlLiteralForRuleValue(rule.rawValue, engine, columnType)}`
     case 'greater-than':
-      return `${col} > ${sqlLiteralForFilterValue(rule.rawValue, engine)}`
+      return `${col} > ${sqlLiteralForRuleValue(rule.rawValue, engine, columnType)}`
     case 'less-than':
-      return `${col} < ${sqlLiteralForFilterValue(rule.rawValue, engine)}`
+      return `${col} < ${sqlLiteralForRuleValue(rule.rawValue, engine, columnType)}`
     case 'like':
       return `${col} LIKE ${escapeSqlStringLiteral(`%${rule.rawValue}%`, engine)}`
     case 'not-like':
@@ -188,9 +207,9 @@ export function buildDistinctPredicateSql(
   const nonNulls = values.filter(v => v !== null && v !== undefined)
   const parts: string[] = []
   if (nonNulls.length === 1) {
-    parts.push(`${col} = ${sqlLiteralForFilterValue(nonNulls[0], engine)}`)
+    parts.push(`${col} = ${sqlLiteralForDistinctValue(nonNulls[0], engine)}`)
   } else if (nonNulls.length > 1) {
-    parts.push(`${col} IN (${nonNulls.map(v => sqlLiteralForFilterValue(v, engine)).join(', ')})`)
+    parts.push(`${col} IN (${nonNulls.map(v => sqlLiteralForDistinctValue(v, engine)).join(', ')})`)
   }
   if (hasNull) {
     parts.push(`${col} IS NULL`)
@@ -207,11 +226,12 @@ export function buildWhereFromRules(
   rules: readonly FilterRule[],
   engine?: string,
   distinctFilters?: Record<string, readonly unknown[]>,
+  columnTypes?: Record<string, string>,
 ): string {
   const active = rules.filter(isRuleComplete)
   let sql = ''
   active.forEach((rule, idx) => {
-    const frag = buildRuleSql(rule, engine)
+    const frag = buildRuleSql(rule, engine, columnTypes?.[rule.columnName])
     sql = idx === 0 ? frag : `${sql} ${rule.conjunction} ${frag}`
   })
   if (distinctFilters) {

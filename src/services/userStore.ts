@@ -129,7 +129,7 @@ export function clearUserStores(): void {
 export const USER_STORES = [
   'connections', 'db-connections', 'vnc-connections', 'rdp-connections',
   'tunnel-connections', 'groups', 'connection-favorites', 'snippets', 'history', 'conversations',
-  'db-workspaces',
+  'db-workspaces', 'schema-diff-configs', 'data-compare-configs', 'transfer-tasks',
 ] as const
 
 /** Ephemeral per-browser UI blobs (open tabs, recent sessions) that are NOT per-item collections.

@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, it, expect } from 'vitest'
 import i18n from '../src/i18n'
 import zh from '../src/i18n/zh.json'
@@ -91,5 +93,44 @@ describe('i18n', () => {
 
     expect(placeholderMismatches).toEqual([])
     expect(invalidValues).toEqual([])
+  })
+
+  it('static scan guard: every static literal t("...") call in src/ exists in both zh.json and en.json', () => {
+    const zhTree = collectNodes(zh)
+    const enTree = collectNodes(en)
+    const srcRoot = path.resolve(process.cwd(), 'src')
+
+    function walkTsFiles(dir: string, out: string[] = []): string[] {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walkTsFiles(full, out)
+        } else if (
+          /\.(?:ts|tsx)$/.test(entry.name) &&
+          !/\.(?:test|spec)\.(?:ts|tsx)$/.test(entry.name)
+        ) {
+          out.push(full)
+        }
+      }
+      return out
+    }
+
+    const staticCallRe = /(?<![A-Za-z0-9_$.])(?:i18n\.)?t\(\s*(['"])([a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)+)\1(?:\s*,|\s*\))/g
+    const missing: string[] = []
+
+    for (const file of walkTsFiles(srcRoot)) {
+      const rel = path.relative(process.cwd(), file)
+      const content = fs.readFileSync(file, 'utf8')
+      for (const m of content.matchAll(staticCallRe)) {
+        const key = m[2]
+        const inZh = zhTree.kinds.has(key)
+        const inEn = enTree.kinds.has(key)
+        if (!inZh || !inEn) {
+          missing.push(`${rel}: ${key} (zh=${inZh}, en=${inEn})`)
+        }
+      }
+    }
+
+    expect(missing, `Missing i18n keys referenced in src/:\n${missing.join('\n')}`).toEqual([])
   })
 })

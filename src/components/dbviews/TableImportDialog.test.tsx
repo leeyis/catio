@@ -3,11 +3,14 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { LanguageProvider } from '../../state/LanguageContext'
 import i18n from '../../i18n'
 import { TableImportDialog } from './TableImportDialog'
+import { WriteGuardProvider } from './WriteUnlockModal'
 
-const importPreview=vi.fn(), importTable=vi.fn(), tableStructure=vi.fn(), dialogOpen=vi.fn()
+const importPreview=vi.fn(), importTable=vi.fn(), tableStructure=vi.fn(), dialogOpen=vi.fn(), unlockWrites=vi.fn()
 vi.mock('../../services/db',()=>({
   importPreview:(...a:unknown[])=>importPreview(...a),importTable:(...a:unknown[])=>importTable(...a),
-  tableStructure:(...a:unknown[])=>tableStructure(...a),dbErrMsg:(e:unknown)=>e instanceof Error?e.message:String(e),
+  tableStructure:(...a:unknown[])=>tableStructure(...a),unlockWrites:(...a:unknown[])=>unlockWrites(...a),
+  dbErrKind:(e:unknown)=>typeof e==='object'&&e!==null&&'kind' in e?String((e as {kind?:unknown}).kind):null,
+  dbErrMsg:(e:unknown)=>e instanceof Error?e.message:typeof e==='object'&&e!==null&&'message' in e?String((e as {message?:unknown}).message):String(e),
 }))
 vi.mock('@tauri-apps/plugin-dialog',()=>({open:(...a:unknown[])=>dialogOpen(...a)}))
 const wrap=(ui:React.ReactNode)=>render(<LanguageProvider>{ui}</LanguageProvider>)
@@ -16,7 +19,7 @@ const next=()=>fireEvent.click(screen.getByTestId('dbflow-next'))
 describe('TableImportDialog',()=>{
   beforeAll(async()=>{await i18n.changeLanguage('en')})
   beforeEach(()=>{
-    importPreview.mockReset();importTable.mockReset();tableStructure.mockReset();dialogOpen.mockReset()
+    importPreview.mockReset();importTable.mockReset();tableStructure.mockReset();dialogOpen.mockReset();unlockWrites.mockReset()
     tableStructure.mockResolvedValue({comment:'',indexes:[],fks:[],columns:[
       {name:'user_id',type:'int',nullable:false,default:null,key:'PK',extra:'',comment:''},
       {name:'display_name',type:'text',nullable:true,default:null,key:'',extra:'',comment:''},
@@ -107,5 +110,39 @@ describe('TableImportDialog',()=>{
     expect(importTable.mock.calls[0][0]).toMatchObject({conflictStrategy:'skip',continueOnError:true,sourceFingerprint:'d'.repeat(64)})
     // Step 4 MUST NEVER render a second run button
     expect(screen.queryByTestId('dbimport-run')).not.toBeInTheDocument()
+  })
+
+  it('guards import execution via useWriteGuard on ReadOnlyBlocked and retries after unlock', async () => {
+    dialogOpen.mockResolvedValue('/data/users.csv')
+    importPreview.mockResolvedValue({
+      fileName: 'users.csv', fileType: 'csv', sourceFingerprint: 'a'.repeat(64),
+      parseOptions: { delimiter: ',', headerRow: 1, dataStartRow: 2, trimValues: false, emptyStringAsNull: true },
+      sizeBytes: 100, columns: ['user_id', 'display_name'], rows: [['1', 'Ada']], totalRows: 1, truncated: false,
+    })
+    importTable
+      .mockRejectedValueOnce({ kind: 'ReadOnlyBlocked', message: 'connection is read-only' })
+      .mockResolvedValueOnce({ rowsImported: 1, totalRows: 1 })
+    unlockWrites.mockResolvedValue({
+      connId: 'ro-imp', readOnly: true, isProduction: true, unlocked: true,
+      remainingSecs: 900, expiresAtUnixMs: Date.now() + 900_000, reason: null, auditId: 'u-imp',
+    })
+
+    render(
+      <LanguageProvider>
+        <WriteGuardProvider>
+          <TableImportDialog connId="ro-imp" schema="public" table="users" onClose={() => {}} />
+        </WriteGuardProvider>
+      </LanguageProvider>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Choose file' }))
+    await screen.findByText('Ada')
+    next()
+    next()
+    fireEvent.click(screen.getByTestId('dbimport-run'))
+    expect(await screen.findByTestId('modal-unlock')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('unlock-confirm-btn'))
+    expect(await screen.findByText(/Imported 1 row/i)).toBeInTheDocument()
+    expect(unlockWrites).toHaveBeenCalledTimes(1)
+    expect(importTable).toHaveBeenCalledTimes(2)
   })
 })

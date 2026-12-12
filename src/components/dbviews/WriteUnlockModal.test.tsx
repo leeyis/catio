@@ -1,8 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import '../../i18n'
 import { WriteGuardProvider, useWriteGuard } from './WriteUnlockModal'
+import * as dbSvc from '../../services/db'
 
 vi.mock('../../services/db', async () => {
   const actual = await vi.importActual<typeof import('../../services/db')>('../../services/db')
@@ -93,6 +94,10 @@ describe('WriteUnlockModal & useWriteGuard', () => {
     vi.clearAllMocks()
   })
 
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('opens top-layer unlock modal without unmounting underlying preview and auto-resumes standard risk write', async () => {
     const executed = vi.fn()
     render(
@@ -158,5 +163,84 @@ describe('WriteUnlockModal & useWriteGuard', () => {
     fireEvent.click(confirmBtn)
 
     await waitFor(() => expect(executed).toHaveBeenCalledTimes(1))
+    expect(dbSvc.unlockWrites).toHaveBeenCalledWith('conn-prod-1', 900, undefined, 'ephemeral-secret')
+  })
+
+  it('rejects unlock and shows error in modal when backend AuthFailed denies wrong password', async () => {
+    const executed = vi.fn()
+    vi.mocked(dbSvc.unlockWrites).mockRejectedValueOnce({
+      kind: 'AuthFailed',
+      message: 'Authentication failed: invalid password',
+    })
+    render(
+      <WriteGuardProvider>
+        <Harness risk="standard" savePassword={false} onExecuted={executed} />
+      </WriteGuardProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('trigger-write'))
+    await screen.findByTestId('modal-unlock')
+    fireEvent.change(screen.getByTestId('unlock-password-input'), { target: { value: 'x' } })
+    fireEvent.click(screen.getByTestId('unlock-confirm-btn'))
+
+    expect(await screen.findByText(/Authentication failed/i)).toBeInTheDocument()
+    expect(screen.getByTestId('modal-unlock')).toBeInTheDocument()
+    expect(executed).not.toHaveBeenCalled()
+  })
+
+  it('anchors unlock countdown to local monotonic Date.now() + remainingSecs*1000 regardless of server clock skew', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-06-01T12:00:00.000Z'))
+    // Simulate server clock 1 hour behind browser clock: expiresAtUnixMs is already in the past!
+    vi.mocked(dbSvc.unlockWrites).mockResolvedValueOnce({
+      connId: 'conn-prod-1',
+      readOnly: true,
+      isProduction: true,
+      unlocked: true,
+      remainingSecs: 60,
+      expiresAtUnixMs: Date.now() - 3_600_000,
+      reason: null,
+      auditId: 'skew-test',
+    })
+
+    function CountdownProbe() {
+      const guard = useWriteGuard()
+      const st = guard.getState('conn-prod-1', { readOnly: true })
+      return (
+        <div>
+          <span data-testid="probe-unlocked">{String(st.unlocked)}</span>
+          <span data-testid="probe-remaining">{st.remainingSecs}</span>
+          <button
+            type="button"
+            data-testid="probe-unlock"
+            onClick={() => { void guard.openUnlockModal({ connId: 'conn-prod-1', actionLabel: 'edit' }) }}
+          >
+            Unlock
+          </button>
+        </div>
+      )
+    }
+
+    render(
+      <WriteGuardProvider>
+        <CountdownProbe />
+      </WriteGuardProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('probe-unlock'))
+    expect(screen.getByTestId('modal-unlock')).toBeInTheDocument()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('unlock-confirm-btn'))
+      await Promise.resolve()
+    })
+
+    expect(screen.getByTestId('probe-unlocked').textContent).toBe('true')
+    expect(screen.getByTestId('probe-remaining').textContent).toBe('60')
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000)
+    })
+    expect(screen.getByTestId('probe-unlocked').textContent).toBe('true')
+    expect(Number(screen.getByTestId('probe-remaining').textContent)).toBe(59)
   })
 })

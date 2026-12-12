@@ -842,4 +842,36 @@ describe('NewConnectionModal — WU-01 dual-mode shell & SSH / Proxy transport',
     expect(screen.getByTestId('custom-jdbc-section')).toBeTruthy()
     expect(screen.queryByText(/未安装 JDBC 驱动/)).toBeNull()
   })
+
+  it('persists watermark: false when disabling canvas watermark on a PROD connection and keeps it off in edit mode', async () => {
+    const { unmount } = render(<NewConnectionModal onClose={() => {}} initialKind="db" />)
+    fireEvent.click(screen.getByTestId('btn-paste-uri'))
+    fireEvent.change(screen.getByTestId('uri-paste-input'), {
+      target: { value: 'postgresql://readonly@10.0.0.12:5432/orders' },
+    })
+    fireEvent.click(screen.getByTestId('uri-paste-apply'))
+
+    fireEvent.click(screen.getByTestId('db-tab-safety'))
+    const prodSwitch = screen.getByTestId('toggle-is-production').querySelector('[role="switch"]')!
+    const wmSwitch = screen.getByTestId('toggle-watermark').querySelector('[role="switch"]')!
+
+    // Turning on PROD auto-enables watermark; then user explicitly disables watermark
+    fireEvent.click(prodSwitch)
+    expect(wmSwitch.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(wmSwitch)
+    expect(wmSwitch.getAttribute('aria-checked')).toBe('false')
+
+    fireEvent.click(screen.getByRole('button', { name: /保存并连接/ }))
+    await waitFor(() => expect(h.saveDbConnection).toHaveBeenCalledTimes(1))
+    const saved = h.saveDbConnection.mock.calls[0][0]
+    expect(saved.isProduction).toBe(true)
+    expect(saved.watermark).toBe(false)
+    unmount()
+
+    // Reopen edit mode with saved profile -> watermark switch must stay OFF
+    render(<NewConnectionModal onClose={() => {}} editProfile={saved} />)
+    fireEvent.click(screen.getByTestId('db-tab-safety'))
+    const reopenedWmSwitch = screen.getByTestId('toggle-watermark').querySelector('[role="switch"]')!
+    expect(reopenedWmSwitch.getAttribute('aria-checked')).toBe('false')
+  })
 })

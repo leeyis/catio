@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
 
@@ -69,18 +70,21 @@ export function DatabaseCommandPalette({
     }
   }
 
-  return (
+  return createPortal(
     <div
       id="modal-cmdk"
       data-modal-backdrop="true"
       data-testid="db-command-palette-backdrop"
+      onKeyDown={event => {
+        event.stopPropagation()
+      }}
       onMouseDown={event => {
         if (event.target === event.currentTarget) onClose()
       }}
       style={{
-        position: 'absolute',
+        position: 'fixed',
         inset: 0,
-        zIndex: 100,
+        zIndex: 120,
         background: 'var(--backdrop-bg)',
         backdropFilter: 'blur(2px)',
         padding: 'min(10vh, 60px) 12px 12px',
@@ -258,6 +262,7 @@ export function DatabaseCommandPalette({
           <span>{t('cmdk.hintRestoreTab')}</span>
         </div>
       </section>
-    </div>
+    </div>,
+    document.body,
   )
 }

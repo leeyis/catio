@@ -57,11 +57,22 @@ const getSchemaMock = vi.fn((): Promise<{schemas:StubNs[];defaultNamespace?:stri
 
 const runQueryMock = vi.fn()
 const transferQueryResultMock = vi.fn()
+const unlockWritesMock = vi.fn()
+const openQuerySessionMock = vi.fn()
+const querySessionTransactionMock = vi.fn()
+const querySessionStatusMock = vi.fn()
+const closeQuerySessionMock = vi.fn()
 
 vi.mock('../../services/db', async original => ({
   ...await original<typeof import('../../services/db')>(),
   runQuery: (...args: unknown[]) => runQueryMock(...(args as [])),
   transferQueryResult: (...args: unknown[]) => transferQueryResultMock(...(args as [])),
+  unlockWrites: (...args: unknown[]) => unlockWritesMock(...(args as [])),
+  openQuerySession: (...args: unknown[]) => openQuerySessionMock(...(args as [])),
+  querySessionTransaction: (...args: unknown[]) => querySessionTransactionMock(...(args as [])),
+  querySessionStatus: (...args: unknown[]) => querySessionStatusMock(...(args as [])),
+  closeQuerySession: (...args: unknown[]) => closeQuerySessionMock(...(args as [])),
+  pingQuerySession: vi.fn(() => Promise.resolve()),
   splitQuery: vi.fn((_id: string, sql: string) => Promise.resolve([sql])),
   cancelQuery: vi.fn(() => Promise.resolve()),
   runExplain: (...args: unknown[]) => runExplainMock(...(args as [])),
@@ -69,7 +80,7 @@ vi.mock('../../services/db', async original => ({
   schemaColumns: vi.fn(() => Promise.resolve([])),
   erRelations: vi.fn(() => Promise.resolve([])),
   tablePreview: vi.fn(() => Promise.resolve({ columns: [], rows: [] })),
-  dbErrMsg: (e: unknown) => (e instanceof Error ? e.message : String(e)),
+  dbErrMsg: (e: unknown) => (e instanceof Error ? e.message : typeof e === 'object' && e !== null && 'message' in e ? String((e as { message?: unknown }).message) : String(e)),
 }))
 
 const wrap = (ui: React.ReactNode) =>
@@ -323,5 +334,124 @@ describe('SqlConsole 输出栏「传至目标表」(WU-15)', () => {
     expect(reqArg.columns).toHaveLength(2)
     expect(reqArg.rows).toHaveLength(2)
     removeActiveDbConnection('c1')
+  })
+})
+
+describe('SqlConsole useWriteGuard 接线 (P1-4)', () => {
+  beforeAll(async () => { await i18n.changeLanguage('en') })
+
+  beforeEach(() => {
+    runQueryMock.mockReset()
+    unlockWritesMock.mockReset()
+    openQuerySessionMock.mockReset()
+    querySessionTransactionMock.mockReset()
+    querySessionStatusMock.mockReset()
+    closeQuerySessionMock.mockReset()
+    getSchemaMock.mockResolvedValue({ schemas: [] })
+    unlockWritesMock.mockResolvedValue({
+      connId: 'c-ro',
+      readOnly: true,
+      isProduction: true,
+      unlocked: true,
+      remainingSecs: 900,
+      expiresAtUnixMs: Date.now() + 900_000,
+      reason: null,
+      auditId: 'u-sql',
+    })
+  })
+
+  it('guards write SQL in run() on read-only connection and retries after unlock', async () => {
+    runQueryMock.mockResolvedValue({ columns: [], rows: [], rowsAffected: 1, durationMs: 5 })
+    render(
+      <LanguageProvider>
+        <DataProvider>
+          <WriteGuardProvider>
+            <SqlConsole
+              fresh
+              connId="c-ro"
+              connName="prod-ro"
+              engine="postgres"
+              readOnly
+              isProduction
+              initialCode="UPDATE users SET name = 'a' WHERE id = 1"
+            />
+          </WriteGuardProvider>
+        </DataProvider>
+      </LanguageProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /Run current/i }))
+    expect(await screen.findByTestId('modal-unlock')).toBeInTheDocument()
+    expect(runQueryMock).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByTestId('unlock-confirm-btn'))
+    await waitFor(() => expect(runQueryMock).toHaveBeenCalledTimes(1))
+    expect(unlockWritesMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('opens #modal-unlock and retries when a read-classified query hits backend ReadOnlyBlocked', async () => {
+    runQueryMock
+      .mockRejectedValueOnce({ kind: 'ReadOnlyBlocked', message: 'connection is read-only' })
+      .mockResolvedValueOnce({ columns: [{ name: 'ok', type: 'int4' }], rows: [[1]], durationMs: 4 })
+    render(
+      <LanguageProvider>
+        <DataProvider>
+          <WriteGuardProvider>
+            <SqlConsole
+              fresh
+              connId="c-ro"
+              connName="prod-ro"
+              engine="postgres"
+              readOnly
+              initialCode="SELECT do_write()"
+            />
+          </WriteGuardProvider>
+        </DataProvider>
+      </LanguageProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /Run current/i }))
+    expect(await screen.findByTestId('modal-unlock')).toBeInTheDocument()
+    expect(runQueryMock).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByTestId('unlock-confirm-btn'))
+    await waitFor(() => expect(runQueryMock).toHaveBeenCalledTimes(2))
+  })
+
+  it('guards Begin transaction on read-only connection via useWriteGuard', async () => {
+    const idleInfo = { id: 'sess-1', transactionState: 'idle' as const, busy: false, canCancel: true, supportsTransactions: true, leaseSeconds: 1800 }
+    const activeInfo = { ...idleInfo, transactionState: 'active' as const }
+    openQuerySessionMock.mockResolvedValue(idleInfo)
+    querySessionStatusMock.mockResolvedValue(idleInfo)
+    querySessionTransactionMock.mockResolvedValue(activeInfo)
+    closeQuerySessionMock.mockResolvedValue(undefined)
+
+    render(
+      <LanguageProvider>
+        <DataProvider>
+          <WriteGuardProvider>
+            <SqlConsole
+              connId="c-ro"
+              connName="prod-ro"
+              engine="postgres"
+              querySessions
+              readOnly
+              initialCode="SELECT 1"
+            />
+          </WriteGuardProvider>
+        </DataProvider>
+      </LanguageProvider>,
+    )
+
+    const txTrigger = await screen.findByRole('button', { name: /Transaction actions/i })
+    await waitFor(() => expect(openQuerySessionMock).toHaveBeenCalledTimes(1))
+    fireEvent.click(txTrigger)
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Begin transaction/i }))
+
+    expect(await screen.findByTestId('modal-unlock')).toBeInTheDocument()
+    expect(querySessionTransactionMock).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByTestId('unlock-confirm-btn'))
+    await waitFor(() => expect(querySessionTransactionMock).toHaveBeenCalledWith('c-ro', 'sess-1', 'begin'))
   })
 })

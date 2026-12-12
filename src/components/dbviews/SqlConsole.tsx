@@ -23,6 +23,7 @@ import {
   schemaColumnCatalog,
   tablePreview,
   erRelations,
+  dbErrKind,
   dbErrMsg,
   previewDmlChanges,
   expandWildcard,
@@ -545,18 +546,18 @@ export function SqlConsole({
 
   async function handleTransactionAction(action: TransactionAction) {
     if (!connId) return
-    if (action === 'commit') {
+    if (action === 'commit' || action === 'begin') {
       const outcome = await guard.runGuarded(
         {
           connId,
           connName,
-          actionLabel: t('dbviews.txCommit'),
-          risk: 'high',
+          actionLabel: t(action === 'commit' ? 'dbviews.txCommit' : 'dbviews.txBegin'),
+          risk: action === 'commit' ? 'high' : 'standard',
           readOnly,
           isProduction,
           savePassword,
         },
-        () => session.transact(action),
+        () => session.transact(action, { rethrowReadOnly: true }),
       )
       if (!outcome.executed) return
       return
@@ -994,18 +995,77 @@ export function SqlConsole({
             setStatementProgress({ current: index + 1, total: statements.length })
             let entry: CompletedStatement
             const started = performance.now()
-            try {
-              const res = await runQuery(connId, statements[index], runDefaultNamespace, { name: connName, engine, profileId }, resultLimit, {
+            const stmtText = statements[index]
+            const stmtPreview = stmtText.replace(/\s+/g, ' ').trim().slice(0, 80)
+            const riskInfo = plain ? null : classifyAiSqlExecution(stmtText)
+            const isWriteStmt = !!riskInfo && riskInfo.category !== 'read'
+            const stmtRisk: 'standard' | 'high' =
+              riskInfo?.category === 'dangerous' || riskInfo?.category === 'schema_change' ? 'high' : 'standard'
+            const execStatement = () =>
+              runQuery(connId, stmtText, runDefaultNamespace, { name: connName, engine, profileId }, resultLimit, {
                 executionId,
                 timeoutMs: nativeCancellation ? timeoutMs : 0,
                 ...(ownedSession ? { querySessionId: ownedSession.id } : {}),
               })
-              entry = { sql: statements[index], defaultNamespace: runDefaultNamespace, querySessionId: ownedSession?.id, result: res }
+            try {
+              let res: QueryResult
+              if (isWriteStmt) {
+                const outcome = await guard.runGuarded(
+                  {
+                    connId,
+                    connName,
+                    actionLabel: stmtPreview || t('dbviews.runSql'),
+                    risk: stmtRisk,
+                    readOnly,
+                    isProduction,
+                    savePassword,
+                  },
+                  execStatement,
+                )
+                if (!outcome.executed) {
+                  if (myToken === runToken.current) {
+                    setRunErr(
+                      outcome.requiresReconfirm
+                        ? t('safety.unlockHighRiskReconfirm', { action: stmtPreview || t('dbviews.runSql') })
+                        : null,
+                    )
+                  }
+                  break
+                }
+                res = outcome.result!
+              } else {
+                try {
+                  res = await execStatement()
+                } catch (firstErr) {
+                  if (dbErrKind(firstErr) === 'ReadOnlyBlocked') {
+                    const outcome = await guard.runGuarded(
+                      {
+                        connId,
+                        connName,
+                        actionLabel: stmtPreview || t('dbviews.runSql'),
+                        risk: 'standard',
+                        readOnly: true,
+                        isProduction,
+                        savePassword,
+                      },
+                      execStatement,
+                    )
+                    if (!outcome.executed) {
+                      if (myToken === runToken.current) setRunErr(null)
+                      break
+                    }
+                    res = outcome.result!
+                  } else {
+                    throw firstErr
+                  }
+                }
+              }
+              entry = { sql: stmtText, defaultNamespace: runDefaultNamespace, querySessionId: ownedSession?.id, result: res }
             } catch (e) {
               const errMsg = dbErrMsg(e)
-              const ep = parseClientErrorPosition(statements[index], errMsg)
+              const ep = parseClientErrorPosition(stmtText, errMsg)
               entry = {
-                sql: statements[index],
+                sql: stmtText,
                 defaultNamespace: runDefaultNamespace,
                 querySessionId: ownedSession?.id,
                 error: errMsg,
@@ -2128,6 +2188,9 @@ export function SqlConsole({
         <SqlFileDialog
           connId={connId}
           connName={connName}
+          readOnly={readOnly}
+          isProduction={isProduction}
+          savePassword={savePassword}
           onClose={() => setSqlFileOpen(false)}
         />
       )}

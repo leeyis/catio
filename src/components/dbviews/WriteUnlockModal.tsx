@@ -1,14 +1,28 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '../Icon'
-import {
-  dbErrKind,
-  dbErrMsg,
-  getWriteUnlockState,
-  lockWrites,
-  unlockWrites,
-  type WriteUnlockState,
-} from '../../services/db'
+import * as dbApi from '../../services/db'
+import type { WriteUnlockState } from '../../services/db'
+
+function safeDbErrKind(err: unknown): string | null {
+  try {
+    if (typeof dbApi.dbErrKind === 'function') return dbApi.dbErrKind(err) ?? null
+  } catch { /* partial mock fallback */ }
+  if (typeof err === 'object' && err !== null && 'kind' in err) {
+    const k = (err as { kind?: unknown }).kind
+    return typeof k === 'string' ? k : null
+  }
+  return null
+}
+
+function safeDbErrMsg(err: unknown): string {
+  try {
+    if (typeof dbApi.dbErrMsg === 'function') return dbApi.dbErrMsg(err)
+  } catch { /* partial mock fallback */ }
+  if (err instanceof Error) return err.message
+  if (typeof err === 'object' && err !== null && 'message' in err) return String((err as { message?: unknown }).message)
+  return String(err)
+}
 
 export type WriteGuardRisk = 'standard' | 'high'
 
@@ -37,6 +51,7 @@ export interface WriteUnlockClientState {
   unlocked: boolean
   remainingSecs: number
   expiresAtUnixMs: number | null
+  localExpiresAtMs?: number | null
   reason: string | null
 }
 
@@ -76,16 +91,20 @@ const DEFAULT_CLIENT_STATE: WriteUnlockClientState = {
   unlocked: false,
   remainingSecs: 0,
   expiresAtUnixMs: null,
+  localExpiresAtMs: null,
   reason: null,
 }
 
 function toClientState(dto: WriteUnlockState): WriteUnlockClientState {
+  const remainingSecs = Math.max(0, Math.floor(dto.remainingSecs))
+  const unlocked = Boolean(dto.unlocked && remainingSecs > 0)
   return {
     readOnly: dto.readOnly,
     isProduction: dto.isProduction,
-    unlocked: dto.unlocked,
-    remainingSecs: dto.remainingSecs,
+    unlocked,
+    remainingSecs: unlocked ? remainingSecs : 0,
     expiresAtUnixMs: dto.expiresAtUnixMs,
+    localExpiresAtMs: unlocked ? Date.now() + remainingSecs * 1000 : null,
     reason: dto.reason,
   }
 }
@@ -129,12 +148,12 @@ export function WriteGuardProvider({ children }: { children: React.ReactNode }) 
         const now = Date.now()
         for (const [cid, st] of Object.entries(prev)) {
           if (st.unlocked) {
-            const left = st.expiresAtUnixMs
-              ? Math.max(0, Math.ceil((st.expiresAtUnixMs - now) / 1000))
+            const left = st.localExpiresAtMs != null
+              ? Math.max(0, Math.ceil((st.localExpiresAtMs - now) / 1000))
               : Math.max(0, st.remainingSecs - 1)
             if (left <= 0) {
               changed = true
-              next[cid] = { ...st, unlocked: false, remainingSecs: 0, expiresAtUnixMs: null, reason: null }
+              next[cid] = { ...st, unlocked: false, remainingSecs: 0, expiresAtUnixMs: null, localExpiresAtMs: null, reason: null }
             } else if (left !== st.remainingSecs) {
               changed = true
               next[cid] = { ...st, remainingSecs: left }
@@ -170,7 +189,7 @@ export function WriteGuardProvider({ children }: { children: React.ReactNode }) 
       fallback?: { readOnly?: boolean; isProduction?: boolean },
     ): Promise<WriteUnlockClientState> => {
       try {
-        const dto = await getWriteUnlockState(connId)
+        const dto = await dbApi.getWriteUnlockState(connId)
         const mapped: WriteUnlockClientState = {
           ...toClientState(dto),
           readOnly: dto.readOnly || !!fallback?.readOnly,
@@ -242,11 +261,10 @@ export function WriteGuardProvider({ children }: { children: React.ReactNode }) 
       if (!prompt.savePassword && prompt.verifyPassword) {
         await prompt.verifyPassword(password)
       }
-      const dto = await unlockWrites(
-        prompt.connId,
-        durationMins * 60,
-        reason.trim() || undefined,
-      )
+      const trimmedReason = reason.trim() || undefined
+      const dto = !prompt.savePassword
+        ? await dbApi.unlockWrites(prompt.connId, durationMins * 60, trimmedReason, password)
+        : await dbApi.unlockWrites(prompt.connId, durationMins * 60, trimmedReason)
       const nextState: WriteUnlockClientState = {
         ...toClientState(dto),
         readOnly: true,
@@ -259,13 +277,13 @@ export function WriteGuardProvider({ children }: { children: React.ReactNode }) 
       done(true)
     } catch (err) {
       setBusy(false)
-      setModalError(dbErrMsg(err))
+      setModalError(safeDbErrMsg(err))
     }
   }, [prompt, busy, password, durationMins, reason, t])
 
   const lockNow = useCallback(async (connId: string) => {
     try {
-      const dto = await lockWrites(connId)
+      const dto = await dbApi.lockWrites(connId)
       setStates(prev => ({
         ...prev,
         [connId]: {
@@ -282,6 +300,7 @@ export function WriteGuardProvider({ children }: { children: React.ReactNode }) 
           unlocked: false,
           remainingSecs: 0,
           expiresAtUnixMs: null,
+          localExpiresAtMs: null,
           reason: null,
         },
       }))
@@ -323,7 +342,7 @@ export function WriteGuardProvider({ children }: { children: React.ReactNode }) 
         return { executed: true, result }
       } catch (err) {
         // Backend structural gate rejected the write (e.g. lease expired right before execution).
-        if (dbErrKind(err) === 'ReadOnlyBlocked') {
+        if (safeDbErrKind(err) === 'ReadOnlyBlocked') {
           setStates(prev => ({
             ...prev,
             [req.connId]: {
@@ -332,6 +351,7 @@ export function WriteGuardProvider({ children }: { children: React.ReactNode }) 
               unlocked: false,
               remainingSecs: 0,
               expiresAtUnixMs: null,
+              localExpiresAtMs: null,
             },
           }))
           const unlocked = await openUnlockModal({
@@ -383,7 +403,7 @@ export function WriteGuardProvider({ children }: { children: React.ReactNode }) 
   return (
     <WriteGuardContext.Provider value={value}>
       {children}
-      {/* Top-layer unlock modal (`z-index: 120`): NEVER unmounts underlying preview modals */}
+      {/* Top-layer unlock modal (`z-index: 1200`): NEVER unmounts underlying preview/file-flow modals */}
       {prompt && (
         <div
           id="modal-unlock"
@@ -393,7 +413,7 @@ export function WriteGuardProvider({ children }: { children: React.ReactNode }) 
           style={{
             position: 'fixed',
             inset: 0,
-            zIndex: 120,
+            zIndex: 1200,
             background: 'var(--backdrop-bg)',
             backdropFilter: 'blur(3px)',
             display: 'grid',

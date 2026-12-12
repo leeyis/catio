@@ -1411,5 +1411,44 @@ describe('DataGrid generic rows', () => {
       const header2 = document.querySelector('[data-grid-header]') as HTMLElement
       expect(header2.querySelector('[data-frozen="true"]')).not.toBeNull()
     })
+
+    it('keeps column 0 mounted and sticky when horizontally scrolling a >30-column table with freezeFirst enabled (P1-6)', () => {
+      const wideCols: ResultColumn[] = Array.from({ length: 32 }, (_, i) => ({
+        name: `col_${i}`,
+        type: i === 0 ? 'int' : 'text',
+        pk: i === 0,
+      }))
+      const wideRows: unknown[][] = [
+        Array.from({ length: 32 }, (_, i) => (i === 0 ? 'PINNED_ROW_0' : `val_${i}`)),
+      ]
+
+      wrap(<DataGrid columns={wideCols} rows={wideRows} />)
+      fireEvent.click(screen.getByTitle('Column visibility'))
+      fireEvent.click(screen.getByTestId('dg-freeze-first-btn'))
+
+      const scroller = screen.getByTestId('grid-scroll-container') as HTMLDivElement
+      Object.defineProperty(scroller, 'scrollLeft', { configurable: true, writable: true, value: 3200 })
+      fireEvent.scroll(scroller)
+
+      const header = document.querySelector('[data-grid-header]') as HTMLElement
+      const frozenHeader = header.querySelector('[data-col-index="0"][data-frozen="true"]') as HTMLElement | null
+      expect(frozenHeader).not.toBeNull()
+      expect(frozenHeader?.textContent).toContain('col_0')
+      expect(frozenHeader?.style.position).toBe('sticky')
+      expect(frozenHeader?.style.left).toBe('46px')
+
+      const firstRow = screen.getAllByTestId('grid-row')[0]
+      const frozenCell = firstRow.querySelector('[data-col-index="0"][data-frozen="true"]') as HTMLElement | null
+      expect(frozenCell).not.toBeNull()
+      expect(frozenCell?.textContent).toContain('PINNED_ROW_0')
+      expect(frozenCell?.style.position).toBe('sticky')
+      expect(frozenCell?.style.left).toBe('46px')
+
+      // Horizontal virtualization must still slice early scrollable columns and mount far-right columns
+      expect(header.querySelector('[data-col-index="1"]')).toBeNull()
+      expect(header.querySelector('[data-col-index="25"]')).not.toBeNull()
+      // Header and body row gridTemplateColumns stay strictly aligned
+      expect(firstRow.style.gridTemplateColumns).toBe(header.style.gridTemplateColumns)
+    })
   })
 })
