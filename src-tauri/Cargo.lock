@@ -1012,6 +1012,7 @@ dependencies = [
  "des 0.8.1",
  "dirs",
  "duckdb",
+ "encoding_rs",
  "futures-util",
  "ipnet",
  "libc",

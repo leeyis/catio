@@ -371,7 +371,11 @@ pub fn run() {
             // ── WU-15: Multi-object transfer & query-result transfer ─────────
             db::commands::db_plan_transfer,
             db::commands::db_start_transfer,
-            db::commands::db_transfer_query_result
+            db::commands::db_transfer_query_result,
+            // ── WU-14: Import DDL preview, SQL dump table inspection & multi-file SQL ─
+            db::commands::db_preview_import_ddl,
+            db::commands::db_inspect_sql_file_tables,
+            db::commands::db_run_sql_files
         ])
         .on_window_event(|window, event| {
             #[cfg(desktop)]

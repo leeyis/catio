@@ -2,7 +2,7 @@ import {beforeEach,expect,it,vi} from 'vitest'
 const api=vi.hoisted(()=>({native:false,server:true,rpc:vi.fn(),invalidate:vi.fn(),subscribe:vi.fn(),ready:vi.fn(),off:vi.fn()}))
 vi.mock('./transport',()=>({rpc:api.rpc,isTauri:()=>api.native,isServer:()=>api.server,subscribe:api.subscribe,ensureSubscription:api.ready}))
 vi.mock('./dbMetadata',async importOriginal=>({...await importOriginal<typeof import('./dbMetadata')>(),invalidateSchemaCache:api.invalidate}))
-import {cancelSqlFile,onSqlFileProgress,runSqlFile,sqlFilePreview,sqlFilePreviewBytes} from './db'
+import {cancelSqlFile,inspectSqlFileTables,inspectSqlFileTablesBytes,onSqlFileProgress,runSqlFile,runSqlFiles,sqlFilePreview,sqlFilePreviewBytes} from './db'
 beforeEach(()=>{api.native=false;api.server=true;api.rpc.mockReset().mockResolvedValue(undefined);api.invalidate.mockReset();api.subscribe.mockReset().mockResolvedValue(api.off);api.ready.mockReset().mockResolvedValue(undefined);api.off.mockReset()})
 it('web execution uploads previewed bytes, never the desktop filePath',async()=>{
   const webFile={fileName:'query.sql',dataBase64:btoa('SELECT 1;')}
@@ -40,4 +40,17 @@ it('waits for the real web subscription receipt and cleans up failed subscriptio
   release();expect(await listening).toBe(api.off)
   api.ready.mockRejectedValueOnce(new Error('subscription failed'))
   await expect(onSqlFileProgress(()=>{})).rejects.toThrow('subscription failed');expect(api.off).toHaveBeenCalledOnce()
+})
+it('inspects dump tables and executes multi-file SQL batches safely in both web and desktop modes',async()=>{
+  const webFile={fileName:'dump.sql',dataBase64:btoa('CREATE TABLE a(id INT); INSERT INTO a VALUES (1);')}
+  await inspectSqlFileTablesBytes('owned',webFile)
+  expect(api.rpc).toHaveBeenLastCalledWith('db_inspect_sql_file_tables_bytes',{connId:'owned',...webFile})
+  await runSqlFiles({executionId:'batch-1',connId:'owned',continueOnError:true,selectedTables:['a'],files:[{filePath:'/never/sent.sql',expectedFingerprint:'fp1',webFile}]})
+  expect(api.rpc).toHaveBeenLastCalledWith('db_run_sql_files_bytes',{executionId:'batch-1',connId:'owned',continueOnError:true,selectedTables:['a'],files:[{fileName:'dump.sql',dataBase64:webFile.dataBase64,expectedFingerprint:'fp1'}]})
+  expect(api.invalidate).toHaveBeenCalledWith('owned')
+  api.native=true;api.server=false
+  await inspectSqlFileTables('owned','/local/dump.sql')
+  expect(api.rpc).toHaveBeenLastCalledWith('db_inspect_sql_file_tables',{connId:'owned',filePath:'/local/dump.sql'})
+  await runSqlFiles({executionId:'batch-2',connId:'owned',continueOnError:false,files:[{filePath:'/local/a.sql',expectedFingerprint:'fp1'},{filePath:'/local/b.sql',expectedFingerprint:'fp2'}]})
+  expect(api.rpc).toHaveBeenLastCalledWith('db_run_sql_files',{req:{executionId:'batch-2',connId:'owned',continueOnError:false,files:[{filePath:'/local/a.sql',expectedFingerprint:'fp1'},{filePath:'/local/b.sql',expectedFingerprint:'fp2'}]}})
 })

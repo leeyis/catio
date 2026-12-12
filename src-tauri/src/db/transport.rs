@@ -523,6 +523,21 @@ impl Driver for ManagedDriver {
     async fn list_extended_objects(&self, schema: &str) -> Result<ExtendedObjects, DbError> {
         self.inner.list_extended_objects(schema).await
     }
+    async fn copy_in(
+        &self,
+        copy_sql: &str,
+        chunks: Vec<bytes::Bytes>,
+        cancel: CancellationToken,
+    ) -> Result<u64, DbError> {
+        self.inner.copy_in(copy_sql, chunks, cancel).await
+    }
+    async fn bulk_import(
+        &self,
+        req: &crate::db::driver::BulkImportRequest,
+        cancel: CancellationToken,
+    ) -> Result<u64, DbError> {
+        self.inner.bulk_import(req, cancel).await
+    }
     async fn begin_read_only_snapshot(
         &self,
         cancel: CancellationToken,

@@ -649,6 +649,19 @@ async fn web_server_all_write_routes_enforce_read_only_gate() {
                 "operationId": "op-ro-qr-1"
             }),
         ),
+        // WU-14: Multi-file SQL execution MUST enforce the read-only gate!
+        (
+            "db_run_sql_files_bytes",
+            json!({
+                "connId": ro_conn,
+                "executionId": "exec-ro-multi-1",
+                "files": [{
+                    "fileName": "seed.sql",
+                    "dataBase64": sql_b64,
+                    "expectedFingerprint": sql_fp
+                }]
+            }),
+        ),
     ];
 
     for (cmd, args) in write_routes {
@@ -895,4 +908,50 @@ async fn data_compare_apply_sync_enforces_read_only_gate_desktop_and_web() {
     })).await;
     assert_eq!(st_ok, 200, "web db_apply_data_compare_sync must pass after unlock: {ok_body}");
     assert_eq!(ok_body["affectedRows"], 1);
+}
+
+#[tokio::test]
+async fn wu14_guarded_driver_blocks_copy_in_and_bulk_import_while_read_only() {
+    use catio_lib::db::driver::BulkImportRequest;
+    use tokio_util::sync::CancellationToken;
+
+    let raw = connect(&sqlite_args(false)).await.unwrap();
+    let safety = ConnectionSafetyState::new(
+        "ro-bulk-conn".into(),
+        ConnectionSafetyConfig {
+            read_only: true,
+            is_production: true,
+            ..Default::default()
+        },
+    );
+    let guarded = GuardedDriver::new(raw, safety);
+
+    let copy_err = guarded
+        .copy_in("COPY t FROM STDIN", vec![bytes::Bytes::from_static(b"1\ta\n")], CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(copy_err, DbError::ReadOnlyBlocked { ref conn_id, .. } if conn_id == "ro-bulk-conn"),
+        "expected ReadOnlyBlocked for copy_in, got {copy_err:?}"
+    );
+
+    let bulk_err = guarded
+        .bulk_import(
+            &BulkImportRequest {
+                schema: Some("public".into()),
+                table: "orders".into(),
+                columns: vec!["id".into()],
+                truncate_first: false,
+                create_table_ddl: None,
+                rows: vec![vec![json!(1)]],
+                binary_cells: vec![],
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bulk_err, DbError::ReadOnlyBlocked { ref conn_id, .. } if conn_id == "ro-bulk-conn"),
+        "expected ReadOnlyBlocked for bulk_import, got {bulk_err:?}"
+    );
 }

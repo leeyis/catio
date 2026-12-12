@@ -563,6 +563,18 @@ pub(crate) fn check_expected_rows(
 /// transaction without buffering the full dataset or fetching source rows under a target lock.
 pub type StatementBatch = Box<dyn Iterator<Item = Result<String, DbError>> + Send>;
 
+/// Engine-native bulk row import payload (e.g. PostgreSQL `COPY ... FROM STDIN`).
+#[derive(Debug, Clone)]
+pub struct BulkImportRequest {
+    pub schema: Option<String>,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub truncate_first: bool,
+    pub create_table_ddl: Option<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub binary_cells: Vec<[usize; 2]>,
+}
+
 /// 所有引擎统一抽象。把 dbx 各模块自由函数的函数体搬进这些方法。
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -851,6 +863,32 @@ pub trait Driver: Send + Sync {
     /// List extended schema objects (materialized views, sequences, custom types, extensions, rules, events, synonyms).
     async fn list_extended_objects(&self, _schema: &str) -> Result<ExtendedObjects, DbError> {
         Ok(ExtendedObjects::default())
+    }
+
+    /// Execute a raw `COPY ... FROM STDIN` streaming write using `bytes::Bytes` chunks.
+    /// Implemented natively by PostgreSQL; other engines return `DbError::Unsupported`.
+    async fn copy_in(
+        &self,
+        _copy_sql: &str,
+        _chunks: Vec<bytes::Bytes>,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<u64, DbError> {
+        Err(DbError::Unsupported(
+            "COPY FROM STDIN is not supported for this engine".into(),
+        ))
+    }
+
+    /// High-speed engine-native bulk row import fast path (e.g. PostgreSQL `COPY FROM STDIN`
+    /// inside a single transaction with optional `CREATE TABLE` / atomic `DELETE`).
+    /// Default returns `DbError::Unsupported` so callers fall back to batched SQL.
+    async fn bulk_import(
+        &self,
+        _req: &BulkImportRequest,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<u64, DbError> {
+        Err(DbError::Unsupported(
+            "Native bulk import is not supported for this engine".into(),
+        ))
     }
 
     /// Begin a strictly READ-ONLY consistent snapshot transaction on this dedicated forked session.

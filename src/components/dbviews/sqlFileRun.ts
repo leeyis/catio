@@ -30,6 +30,12 @@ export interface SqlFileProgress {
   statementSummary: string
   phase?: string | null
   bytesRead?: number
+  currentFile?: string | null
+  fileIndex?: number
+  totalFiles?: number
+  failureLog?: string | null
+  failureLogDownloadToken?: string | null
+  failureLogDownloadUrl?: string | null
   error: string | null
 }
 
@@ -45,6 +51,11 @@ export interface SqlFileRunState {
   currentStatement: string
   phase?: string | null
   bytesRead?: number
+  currentFile?: string | null
+  fileIndex?: number
+  totalFiles?: number
+  failureLog?: string | null
+  failureLogDownloadUrl?: string | null
   /** 失败的语句明细（continue_on_error 下可累积多条）。 */
   errors: { statementIndex: number; summary: string; message: string }[]
 }
@@ -87,6 +98,11 @@ export function reduceProgress(state: SqlFileRunState, ev: SqlFileProgress): Sql
     elapsedMs: ev.elapsedMs,
     phase: ev.phase,
     bytesRead: ev.bytesRead,
+    currentFile: ev.currentFile ?? state.currentFile,
+    fileIndex: ev.fileIndex ?? state.fileIndex,
+    totalFiles: ev.totalFiles ?? state.totalFiles,
+    failureLog: ev.failureLog ?? state.failureLog,
+    failureLogDownloadUrl: ev.failureLogDownloadUrl ?? state.failureLogDownloadUrl,
     errors: state.errors,
   }
   if (ev.status === 'running' && ev.statementSummary) {

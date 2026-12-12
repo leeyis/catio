@@ -1141,48 +1141,161 @@ pub struct ImportPreview {
     pub total_rows: usize,
     /// 预览是否被 DEFAULT_PREVIEW_LIMIT 截断（用于 UI 提示「仅展示前 N 行」）。
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_names: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sheet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_columns: Option<Vec<crate::db::table_import::InferredColumn>>,
 }
 
 /// 读取并预览导入文件。读文件 I/O 在此接线，解析为纯函数（table_import,已单测）。
 #[tauri::command]
-pub async fn db_import_preview(file_path: String, parse_options: Option<crate::db::table_import::ImportParseOptions>) -> Result<ImportPreview, DbError> {
+pub async fn db_import_preview(
+    file_path: String,
+    parse_options: Option<crate::db::table_import::ImportParseOptions>,
+    db_type: Option<crate::db::DatabaseType>,
+) -> Result<ImportPreview, DbError> {
     use crate::db::table_import as ti;
     ti::import_file_kind(&file_path).map_err(DbError::QueryFailed)?;
     // 读盘前先按元数据校验大小,超限直接拒绝（避免把过大文件读入内存导致 OOM）。
     let meta = tokio::fs::metadata(&file_path).await.map_err(|e| DbError::Io(e.to_string()))?;
     ti::check_import_size(meta.len() as usize).map_err(DbError::QueryFailed)?;
     let bytes = tokio::fs::read(&file_path).await.map_err(|e| DbError::Io(e.to_string()))?;
-    crate::db::write_ops::import_preview_with_options(&file_path, &bytes, parse_options.as_ref())
+    crate::db::write_ops::import_preview_with_options_for_db(
+        &file_path,
+        &bytes,
+        parse_options.as_ref(),
+        db_type,
+    )
 }
 
 /// 导入执行结果。
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportSummary {
     pub rows_imported: usize,
     pub total_rows: usize,
+    #[serde(default)]
+    pub rows_failed: usize,
+    #[serde(default)]
+    pub rows_skipped: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_rows: Vec<crate::db::table_import::ImportErrorRow>,
+    #[serde(default)]
+    pub error_rows_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_csv_download_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_csv_download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_csv_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub used_copy: bool,
+    #[serde(default)]
+    pub created_table: bool,
 }
 
-/// 把文件按列映射导入目标表：解析全部行 → 校验映射 → 生成批量 INSERT → 逐批执行。
+/// 把文件按列映射导入目标表：解析全部行 → 校验映射 → 生成批量 INSERT / COPY → 执行。
 ///
-/// `mode` 为 "truncate" 时先清空目标表（SQLite 用 DELETE）。语句生成为纯函数
-/// （table_import,已单测）；执行走驱动 query I/O,照搬 db_export_database 的 mgr 取连接模式,
-/// 需真机验证执行落库。
+/// 接入 WU-02 只读门禁与 WU-13 `OperationRegistry`（`operation_id` 取消 + `db://task-progress`）。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn db_import_table(
-    conn_id: String, schema: Option<String>, table: String, file_path: String,
-    mappings: Vec<crate::db::table_import::ImportColumnMapping>, mode: String,
-    batch_size: Option<usize>, allow_destructive: Option<bool>,
-    parse_options: Option<crate::db::table_import::ImportParseOptions>, source_fingerprint: Option<String>, mgr: tauri::State<'_, ConnManager>,
+    conn_id: String,
+    schema: Option<String>,
+    table: String,
+    file_path: String,
+    mappings: Vec<crate::db::table_import::ImportColumnMapping>,
+    mode: String,
+    batch_size: Option<usize>,
+    allow_destructive: Option<bool>,
+    parse_options: Option<crate::db::table_import::ImportParseOptions>,
+    source_fingerprint: Option<String>,
+    target_mode: Option<crate::db::table_import::ImportTargetMode>,
+    create_columns: Option<Vec<crate::db::table_import::InferredColumn>>,
+    conflict_strategy: Option<crate::db::table_import::ImportConflictStrategy>,
+    conflict_keys: Option<Vec<String>>,
+    continue_on_error: Option<bool>,
+    operation_id: Option<String>,
+    app: tauri::AppHandle,
+    mgr: tauri::State<'_, ConnManager>,
 ) -> Result<ImportSummary, DbError> {
     mgr.assert_write_allowed(&conn_id, "import table", schema.as_deref()).await?;
-    let drv = mgr.get(&conn_id).await.ok_or(DbError::NotFound(conn_id))?;
+    let drv = mgr.get(&conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
     let meta = tokio::fs::metadata(&file_path).await.map_err(|e| DbError::Io(e.to_string()))?;
     crate::db::table_import::check_import_size(meta.len() as usize).map_err(DbError::QueryFailed)?;
     let bytes = tokio::fs::read(&file_path).await.map_err(|e| DbError::Io(e.to_string()))?;
-    crate::db::write_ops::import_bytes_reviewed(drv.as_ref(), schema.as_deref(), &table, &file_path, &bytes,
-        &mappings, &mode, batch_size.unwrap_or(500), allow_destructive.unwrap_or(false), parse_options.as_ref(), source_fingerprint.as_deref()).await
+
+    let history_dir = app_data_dir(&app).ok();
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app));
+    let op_handle = mgr.operations().register(crate::db::task_history::RegisterOperation {
+        operation_id,
+        kind: crate::db::task_history::TaskKind::Import,
+        title: format!("Import {table}"),
+        conn_id: Some(conn_id.clone()),
+        owner_id: None,
+        history_dir,
+        sink: Some(sink),
+    })?;
+    let op_id = op_handle.operation_id().to_string();
+    let cancel = op_handle.token();
+    let exec_opts = crate::db::write_ops::ImportExecutionOptions {
+        target_mode: target_mode.unwrap_or_default(),
+        create_columns,
+        conflict_strategy: conflict_strategy.unwrap_or_default(),
+        conflict_keys: conflict_keys.unwrap_or_default(),
+        continue_on_error: continue_on_error.unwrap_or(false),
+        operation_id: Some(op_id.clone()),
+    };
+    let progress = |processed: u64, total: u64| {
+        op_handle.report_progress("importing", processed, Some(total), None);
+    };
+    match crate::db::write_ops::import_bytes_advanced(
+        drv.as_ref(),
+        schema.as_deref(),
+        &table,
+        &file_path,
+        &bytes,
+        &mappings,
+        &mode,
+        batch_size.unwrap_or(500),
+        allow_destructive.unwrap_or(false),
+        parse_options.as_ref(),
+        source_fingerprint.as_deref(),
+        &exec_opts,
+        cancel,
+        &progress,
+    )
+    .await
+    {
+        Ok(mut summary) => {
+            summary.operation_id = Some(op_id);
+            op_handle.complete(
+                summary.rows_imported as u64,
+                Some(summary.total_rows as u64),
+                Some(bytes.len() as u64),
+                std::path::Path::new(&file_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string),
+                None,
+                None,
+            );
+            Ok(summary)
+        }
+        Err(DbError::Cancelled) => {
+            op_handle.cancel_and_finish(Some("importing".into()), 0, None);
+            Err(DbError::Cancelled)
+        }
+        Err(err) => {
+            op_handle.fail(Some("importing".into()), 0, None, err.to_string());
+            Err(err)
+        }
+    }
 }
 
 // ── 跨库/跨表数据迁移（源表 → 列映射 → 按模式写目标表）──────────────────────────
@@ -1418,17 +1531,98 @@ pub async fn db_cancel_sql_file(conn_id: String, execution_id: String,
 }
 
 #[tauri::command]
-pub async fn db_run_sql_file(req: crate::db::sql_file::SqlFileRequest,
-    mgr: tauri::State<'_, ConnManager>, state: tauri::State<'_, crate::db::SqlFileState>,
-    app: tauri::AppHandle) -> Result<crate::db::sql_file::SqlFileProgress,DbError> {
+pub async fn db_run_sql_file(
+    req: crate::db::sql_file::SqlFileRequest,
+    mgr: tauri::State<'_, ConnManager>,
+    state: tauri::State<'_, crate::db::SqlFileState>,
+    app: tauri::AppHandle,
+) -> Result<crate::db::sql_file::SqlFileProgress, DbError> {
     use tauri::Emitter;
-    mgr.assert_write_allowed(&req.conn_id, "run SQL file", None).await?;
+    mgr.assert_write_allowed(&req.conn_id, "run SQL file", None)
+        .await?;
     // Keep this RAII guard alive through preparation, execution AND physical cleanup.
-    let guard=state.register(&req.conn_id,&req.execution_id)?;
-    let drv=mgr.get(&req.conn_id).await.ok_or_else(||DbError::NotFound(req.conn_id.clone()))?;
-    Ok(crate::db::sql_file_io::execute_sql_file(drv,&req,guard.token.clone(),|progress|{
-        let _=app.emit("db://sql-file-progress",progress);
-    }).await)
+    let guard = state.register(&req.conn_id, &req.execution_id)?;
+    let drv = mgr
+        .get(&req.conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(req.conn_id.clone()))?;
+    let history_dir = app_data_dir(&app).ok();
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app.clone()));
+    let file_title = std::path::Path::new(&req.file_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("query.sql")
+        .to_string();
+    let op_handle = mgr
+        .operations()
+        .register(crate::db::task_history::RegisterOperation {
+            operation_id: req.operation_id.clone(),
+            kind: crate::db::task_history::TaskKind::SqlFile,
+            title: format!("Run SQL file {file_title}"),
+            conn_id: Some(req.conn_id.clone()),
+            owner_id: None,
+            history_dir,
+            sink: Some(sink),
+        })?;
+    let combined = tokio_util::sync::CancellationToken::new();
+    if guard.token.is_cancelled() || op_handle.is_cancelled() {
+        combined.cancel();
+    }
+    let bridge_dst = combined.clone();
+    let t1 = guard.token.clone();
+    let t2 = op_handle.token();
+    let bridge = tokio::spawn(async move {
+        tokio::select! {
+            _ = t1.cancelled() => bridge_dst.cancel(),
+            _ = t2.cancelled() => bridge_dst.cancel(),
+            _ = bridge_dst.cancelled() => {}
+        }
+    });
+    let receipt = crate::db::sql_file_io::execute_sql_file(drv, &req, combined, |progress| {
+        if progress.total > 0 {
+            op_handle.report_progress(
+                progress.phase.as_deref().unwrap_or("executing"),
+                (progress.success_count + progress.failure_count) as u64,
+                Some(progress.total as u64),
+                progress.bytes_read,
+            );
+        }
+        let _ = app.emit("db://sql-file-progress", progress);
+    })
+    .await;
+    bridge.abort();
+    match receipt.status {
+        crate::db::sql_file::SqlFileStatus::Done => {
+            op_handle.complete(
+                receipt.success_count as u64,
+                Some(receipt.total as u64),
+                receipt.bytes_read,
+                Some(file_title),
+                None,
+                None,
+            );
+        }
+        crate::db::sql_file::SqlFileStatus::Cancelled => {
+            op_handle.cancel_and_finish(
+                Some("executing".into()),
+                receipt.success_count as u64,
+                Some(receipt.total as u64),
+            );
+        }
+        _ => {
+            op_handle.fail(
+                Some("executing".into()),
+                receipt.success_count as u64,
+                Some(receipt.total as u64),
+                receipt
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "SQL file execution failed".into()),
+            );
+        }
+    }
+    Ok(receipt)
 }
 
 // qualified-table tests moved to dialect.rs (`qualified_table`).
@@ -3066,4 +3260,173 @@ pub async fn db_transfer_query_result(
         Some(sink),
     )
     .await
+}
+
+// ── WU-14: Import DDL preview, SQL dump table inspection & multi-file SQL execution ──
+
+pub async fn preview_import_ddl_core(
+    conn_id: &str,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[crate::db::table_import::InferredColumn],
+    mgr: &ConnManager,
+) -> Result<String, DbError> {
+    let drv = mgr
+        .get(conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.to_string()))?;
+    let adapted: Vec<crate::db::table_import::InferredColumn> = columns
+        .iter()
+        .map(|c| {
+            let mut copy = c.clone();
+            if copy.sql_type.trim().is_empty() {
+                copy.sql_type =
+                    crate::db::table_import::sql_type_for_inferred(drv.db_type(), copy.inferred_type)
+                        .to_string();
+            }
+            copy
+        })
+        .collect();
+    crate::db::table_import::build_inferred_create_table_ddl(
+        drv.db_type(),
+        drv.capabilities().schemas || drv.db_type() == crate::db::DatabaseType::Mysql,
+        schema.filter(|s| !s.trim().is_empty()),
+        table,
+        &adapted,
+    )
+    .map_err(DbError::QueryFailed)
+}
+
+#[tauri::command]
+pub async fn db_preview_import_ddl(
+    conn_id: String,
+    schema: Option<String>,
+    table: String,
+    columns: Vec<crate::db::table_import::InferredColumn>,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<String, DbError> {
+    preview_import_ddl_core(&conn_id, schema.as_deref(), &table, &columns, &mgr).await
+}
+
+#[tauri::command]
+pub async fn db_inspect_sql_file_tables(
+    conn_id: String,
+    file_path: String,
+    mgr: tauri::State<'_, ConnManager>,
+) -> Result<crate::db::sql_file::SqlFileTablesInspection, DbError> {
+    let drv = mgr
+        .get(&conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
+    crate::db::sql_file_io::inspect_sql_file_tables(
+        std::path::Path::new(&file_path),
+        None,
+        drv.db_type(),
+        &crate::db::sql_file_io::SqlFilePrepareOptions::default(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn db_run_sql_files(
+    req: crate::db::sql_file::SqlFilesRequest,
+    mgr: tauri::State<'_, ConnManager>,
+    state: tauri::State<'_, crate::db::SqlFileState>,
+    app: tauri::AppHandle,
+) -> Result<crate::db::sql_file::SqlFilesReceipt, DbError> {
+    use tauri::Emitter;
+    mgr.assert_write_allowed(&req.conn_id, "run SQL files", None)
+        .await?;
+    let guard = state.register(&req.conn_id, &req.execution_id)?;
+    let drv = mgr
+        .get(&req.conn_id)
+        .await
+        .ok_or_else(|| DbError::NotFound(req.conn_id.clone()))?;
+    let history_dir = app_data_dir(&app).ok();
+    let sink: std::sync::Arc<dyn crate::events::EventSink> =
+        std::sync::Arc::new(crate::events::TauriSink(app.clone()));
+    let op_handle = mgr
+        .operations()
+        .register(crate::db::task_history::RegisterOperation {
+            operation_id: req.operation_id.clone(),
+            kind: crate::db::task_history::TaskKind::SqlFile,
+            title: format!("Run {} SQL file(s)", req.files.len()),
+            conn_id: Some(req.conn_id.clone()),
+            owner_id: None,
+            history_dir,
+            sink: Some(sink),
+        })?;
+    let combined = tokio_util::sync::CancellationToken::new();
+    if guard.token.is_cancelled() || op_handle.is_cancelled() {
+        combined.cancel();
+    }
+    let bridge_dst = combined.clone();
+    let t1 = guard.token.clone();
+    let t2 = op_handle.token();
+    let bridge = tokio::spawn(async move {
+        tokio::select! {
+            _ = t1.cancelled() => bridge_dst.cancel(),
+            _ = t2.cancelled() => bridge_dst.cancel(),
+            _ = bridge_dst.cancelled() => {}
+        }
+    });
+    let mut req_with_op = req;
+    req_with_op.operation_id = Some(op_handle.operation_id().to_string());
+    let prep_opts = crate::db::sql_file_io::SqlFilePrepareOptions {
+        allow_includes: true,
+        max_include_depth: crate::db::sql_file::MAX_INCLUDE_DEPTH,
+        selected_tables: req_with_op.selected_tables.clone(),
+    };
+    let receipt = crate::db::sql_file_io::execute_sql_files_with_options(
+        drv,
+        &req_with_op,
+        None,
+        &prep_opts,
+        combined,
+        |progress| {
+            if progress.total > 0 {
+                op_handle.report_progress(
+                    progress.phase.as_deref().unwrap_or("executing"),
+                    (progress.success_count + progress.failure_count) as u64,
+                    Some(progress.total as u64),
+                    progress.bytes_read,
+                );
+            }
+            let _ = app.emit("db://sql-file-progress", progress);
+        },
+    )
+    .await;
+    bridge.abort();
+    match receipt.status {
+        crate::db::sql_file::SqlFileStatus::Done => {
+            op_handle.complete(
+                receipt.success_count as u64,
+                Some(receipt.total_statements as u64),
+                None,
+                Some(format!("{} files", receipt.total_files)),
+                None,
+                None,
+            );
+        }
+        crate::db::sql_file::SqlFileStatus::Cancelled => {
+            op_handle.cancel_and_finish(
+                Some("executing".into()),
+                receipt.success_count as u64,
+                Some(receipt.total_statements as u64),
+            );
+        }
+        _ => {
+            op_handle.fail(
+                Some("executing".into()),
+                receipt.success_count as u64,
+                Some(receipt.total_statements as u64),
+                receipt
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "SQL file batch execution failed".into()),
+            );
+        }
+    }
+    Ok(receipt)
 }

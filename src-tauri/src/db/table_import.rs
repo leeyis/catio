@@ -19,6 +19,12 @@ use serde_json::Value;
 
 /// 预览默认行数上限（与 dbx DEFAULT_PREVIEW_LIMIT 一致）。
 pub const DEFAULT_PREVIEW_LIMIT: usize = 50;
+/// 流式解码单块大小（64 KiB），通过 encoding_rs::Decoder 状态机正确跨越块边界。
+pub const STREAM_DECODE_CHUNK_BYTES: usize = 64 * 1024;
+/// 自动推断新建表列类型时扫描的前 N 行样本。
+pub const TYPE_INFERENCE_SAMPLE_ROWS: usize = 100;
+/// `continue_on_error` 模式下最多收集的错误行明细条数（超出截断并置 error_rows_truncated=true）。
+pub const MAX_IMPORT_ERROR_ROWS: usize = 1000;
 /// 导入时单条多值 INSERT 的默认行数（与 dbx DEFAULT_BATCH_SIZE 一致）。
 pub const DEFAULT_BATCH_SIZE: usize = 500;
 /// 导入文件大小上限（200 MiB）。CSV/TSV 走流式逐行解析，JSON 需整体反序列化为
@@ -73,6 +79,14 @@ pub struct ParsedImportFile {
     pub rows: Vec<Vec<Value>>,
     pub total_rows: usize,
     pub binary_cells: Option<Vec<[usize; 2]>>,
+}
+
+/// 解析结果附加工作簿元数据（用于多 Sheet Excel 预览，保持 `ParsedImportFile` 向后兼容）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedImportDetailed {
+    pub file: ParsedImportFile,
+    pub sheet_names: Option<Vec<String>>,
+    pub active_sheet: Option<String>,
 }
 
 /// 一批 INSERT 语句及其覆盖的行数。
@@ -176,7 +190,12 @@ pub fn parse_delimited_bytes(bytes: &[u8], delimiter: u8, preview_limit: usize) 
         rows.push(row);
     }
 
-    Ok(ParsedImportFile { binary_cells: None, columns, rows, total_rows })
+    Ok(ParsedImportFile {
+        binary_cells: None,
+        columns,
+        rows,
+        total_rows,
+    })
 }
 
 pub fn parse_csv_bytes(bytes: &[u8], preview_limit: usize) -> Result<ParsedImportFile, String> {
@@ -291,46 +310,134 @@ pub fn xlsx_cell_label(cell: &Data) -> String {
     }
 }
 
-/// 解析 Excel 字节（.xlsx/.xlsm/.xls）：取首个工作表,首行为表头,其余为数据行。
+/// 解析 Excel 字节（.xlsx/.xlsm/.xls）：默认取首个工作表,首行为表头,其余为数据行。
 /// 用 Cursor 包裹字节走 open_workbook_auto_from_rs（自动探测格式,无需落盘）,与
 /// CSV/JSON 的 bytes 解析风格一致。列映射 + 批量 INSERT 由下游共用路径处理。
 pub fn parse_xlsx_bytes(bytes: &[u8], preview_limit: usize) -> Result<ParsedImportFile, String> {
-    // Cursor<&[u8]> 已满足 open_workbook_auto_from_rs 的 Read + Seek + Clone 约束,
-    // 直接借用切片,避免 .to_vec() 把整文件再拷一份(否则峰值内存翻倍,削弱 check_import_size 的体积闸门)。
+    parse_xlsx_bytes_with_options(bytes, preview_limit, None)
+}
+
+/// 解析 Excel 字节并支持多工作表选择与起止行范围控制，返回包含工作表清单的完整结果。
+pub fn parse_xlsx_bytes_detailed(
+    bytes: &[u8],
+    preview_limit: usize,
+    options: Option<&ImportParseOptions>,
+) -> Result<ParsedImportDetailed, String> {
     let cursor = Cursor::new(bytes);
     let mut workbook = open_workbook_auto_from_rs(cursor).map_err(|e| e.to_string())?;
-    let sheet_name = workbook
-        .sheet_names()
-        .first()
-        .cloned()
-        .ok_or_else(|| "工作簿没有工作表".to_string())?;
-    let range = workbook.worksheet_range(&sheet_name).map_err(|e| e.to_string())?;
-    let mut rows_iter = range.rows();
-    let header = rows_iter.next().ok_or_else(|| "导入文件没有数据行".to_string())?;
-    let columns = header
-        .iter()
-        .enumerate()
-        .map(|(index, cell)| normalize_header(&xlsx_cell_label(cell), index))
-        .collect::<Vec<_>>();
-    if columns.is_empty() {
-        return Err("导入文件没有列".to_string());
+    let sheet_names = workbook.sheet_names().to_vec();
+    if sheet_names.is_empty() {
+        return Err("工作簿没有工作表".to_string());
     }
+    let sheet_name = match options
+        .and_then(|o| o.sheet_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(requested) => {
+            if !sheet_names.iter().any(|s| s == requested) {
+                return Err(format!("工作表不存在: {requested}"));
+            }
+            requested.to_string()
+        }
+        None => sheet_names[0].clone(),
+    };
+    let range = workbook.worksheet_range(&sheet_name).map_err(|e| e.to_string())?;
+    let header_row = options.map(|o| o.header_row).unwrap_or(1);
+    let data_start_row = options.and_then(|o| o.data_start_row).unwrap_or(header_row + 1);
+    let end_row = options.and_then(|o| o.end_row);
+    let trim_values = options.map(|o| o.trim_values).unwrap_or(false);
+    let empty_as_null = options.map(|o| o.empty_string_as_null).unwrap_or(true);
 
+    let mut columns = Vec::new();
     let mut rows = Vec::new();
     let mut total_rows = 0;
-    for source_row in rows_iter {
+
+    for (index, source_row) in range.rows().enumerate() {
+        let number = index + 1;
+        if number == header_row {
+            columns = source_row
+                .iter()
+                .enumerate()
+                .map(|(i, cell)| normalize_header(&xlsx_cell_label(cell), i))
+                .collect();
+            if options.is_some()
+                && columns.iter().collect::<HashSet<_>>().len() != columns.len()
+            {
+                return Err("Duplicate source headers; correct the header record or use no-header mode".into());
+            }
+        }
+        if number < data_start_row {
+            continue;
+        }
+        if let Some(limit_row) = end_row {
+            if number > limit_row {
+                break;
+            }
+        }
+        if header_row == 0 && columns.is_empty() {
+            columns = (0..source_row.len())
+                .map(|i| format!("column_{}", i + 1))
+                .collect();
+        }
+        if columns.is_empty() {
+            return Err("导入文件没有列".to_string());
+        }
         total_rows += 1;
         if rows.len() >= preview_limit {
             continue;
         }
         let mut row = Vec::with_capacity(columns.len());
-        for index in 0..columns.len() {
-            row.push(source_row.get(index).map(xlsx_cell_value).unwrap_or(Value::Null));
+        for col_idx in 0..columns.len() {
+            let val = match source_row.get(col_idx) {
+                Some(cell) => match xlsx_cell_value(cell) {
+                    Value::String(s) => {
+                        let s = if trim_values { s.trim().to_string() } else { s };
+                        if s.is_empty() && empty_as_null {
+                            Value::Null
+                        } else {
+                            Value::String(s)
+                        }
+                    }
+                    Value::Null => {
+                        if matches!(cell, Data::String(_)) && !empty_as_null {
+                            Value::String(String::new())
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    other => other,
+                },
+                None => Value::Null,
+            };
+            row.push(val);
         }
         rows.push(row);
     }
 
-    Ok(ParsedImportFile { binary_cells: None, columns, rows, total_rows })
+    if columns.is_empty() {
+        return Err("导入文件没有数据行".to_string());
+    }
+
+    Ok(ParsedImportDetailed {
+        file: ParsedImportFile {
+            binary_cells: None,
+            columns,
+            rows,
+            total_rows,
+        },
+        sheet_names: Some(sheet_names),
+        active_sheet: Some(sheet_name),
+    })
+}
+
+/// 解析 Excel 字节并支持多工作表选择与起止行范围控制。
+pub fn parse_xlsx_bytes_with_options(
+    bytes: &[u8],
+    preview_limit: usize,
+    options: Option<&ImportParseOptions>,
+) -> Result<ParsedImportFile, String> {
+    parse_xlsx_bytes_detailed(bytes, preview_limit, options).map(|d| d.file)
 }
 
 /// 按文件类型解析字节（CSV/TSV/JSON/Xlsx）。文件读取在 commands.rs 接线。
@@ -343,28 +450,178 @@ pub fn parse_import_bytes(kind: ImportFileKind, bytes: &[u8], preview_limit: usi
     }
 }
 
-/// CSV record numbers, not physical lines: quoted newlines stay inside one record.
+/// CSV/Excel record numbers, not physical lines: quoted newlines stay inside one record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportParseOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delimiter: Option<String>,
     pub header_row: usize,
+    #[serde(alias = "startRow")]
     pub data_start_row: Option<usize>,
     pub trim_values: bool,
     pub empty_string_as_null: bool,
+    /// Source character encoding for CSV/TSV: `utf-8` (default) | `gbk` | `gb18030` | `utf-16le` | `shift_jis`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    /// Excel worksheet name (only valid for `.xlsx` / `.xlsm` / `.xls`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sheet_name: Option<String>,
+    /// Optional 1-based inclusive ending record number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_row: Option<usize>,
 }
 impl Default for ImportParseOptions {
     fn default() -> Self {
-        Self { delimiter: None, header_row: 1, data_start_row: None, trim_values: false, empty_string_as_null: true }
+        Self {
+            delimiter: None,
+            header_row: 1,
+            data_start_row: None,
+            trim_values: false,
+            empty_string_as_null: true,
+            encoding: None,
+            sheet_name: None,
+            end_row: None,
+        }
     }
 }
 
+/// Normalize optional source encoding label (`None` means canonical default UTF-8).
+pub fn canonical_encoding_name(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(enc) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match enc.to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" => Ok(None),
+        "gbk" => Ok(Some("gbk".into())),
+        "gb18030" => Ok(Some("gb18030".into())),
+        "utf-16le" | "utf16le" => Ok(Some("utf-16le".into())),
+        "shift_jis" | "shift-jis" | "sjis" => Ok(Some("shift_jis".into())),
+        other => Err(format!(
+            "Unsupported encoding '{other}'; supported encodings: utf-8, gbk, gb18030, utf-16le, shift_jis"
+        )),
+    }
+}
+
+/// Incrementally decode raw CSV/TSV bytes in 64 KiB chunks using `encoding_rs::Decoder`
+/// without lossy U+FFFD replacement. Correctly handles multi-byte sequences (including
+/// 4-byte GB18030 CJK Ext-B characters and UTF-16LE surrogate pairs) split across 64 KiB
+/// chunk boundaries, as well as UTF-8 and UTF-16LE BOMs.
+pub fn decode_bytes_streaming(bytes: &[u8], encoding_name: Option<&str>) -> Result<String, String> {
+    decode_bytes_streaming_with_chunk_size(bytes, encoding_name, STREAM_DECODE_CHUNK_BYTES)
+}
+
+fn decode_bytes_streaming_with_chunk_size(
+    bytes: &[u8],
+    encoding_name: Option<&str>,
+    chunk_size: usize,
+) -> Result<String, String> {
+    let canonical = canonical_encoding_name(encoding_name)?;
+    let step = chunk_size.max(1);
+
+    let (enc, input): (&'static encoding_rs::Encoding, &[u8]) = match canonical.as_deref() {
+        None => {
+            let stripped = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+            let s = std::str::from_utf8(stripped)
+                .map_err(|_| "CSV/TSV must be valid UTF-8 (BOM is allowed)".to_string())?;
+            return Ok(s.to_string());
+        }
+        Some("utf-16le") => {
+            let stripped = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
+            if stripped.len() % 2 != 0 {
+                return Err("Invalid UTF-16LE input: odd trailing byte".into());
+            }
+            (encoding_rs::UTF_16LE, stripped)
+        }
+        Some("gbk") => (encoding_rs::GBK, bytes),
+        Some("gb18030") => (encoding_rs::GB18030, bytes),
+        Some("shift_jis") => (encoding_rs::SHIFT_JIS, bytes),
+        Some(other) => return Err(format!("Unsupported encoding '{other}'")),
+    };
+
+    let mut decoder = enc.new_decoder_without_bom_handling();
+    let mut out = String::with_capacity(input.len().saturating_add(64));
+    let total = input.len();
+    let mut pos = 0usize;
+
+    loop {
+        let end = (pos + step).min(total);
+        let is_last = end == total;
+        let mut slice = &input[pos..end];
+        loop {
+            let needed = decoder
+                .max_utf8_buffer_length_without_replacement(slice.len())
+                .unwrap_or(slice.len().saturating_mul(4).saturating_add(16));
+            if out.capacity() - out.len() < needed {
+                out.reserve(needed);
+            }
+            let (result, read) = decoder.decode_to_string_without_replacement(slice, &mut out, is_last);
+            match result {
+                encoding_rs::DecoderResult::InputEmpty => break,
+                encoding_rs::DecoderResult::OutputFull => {
+                    slice = &slice[read..];
+                    out.reserve(slice.len().saturating_mul(4).saturating_add(256));
+                }
+                encoding_rs::DecoderResult::Malformed(_, _) => {
+                    let label = canonical.as_deref().unwrap_or("utf-8");
+                    return Err(format!(
+                        "Invalid byte sequence for encoding '{label}'; verify the selected file encoding"
+                    ));
+                }
+            }
+        }
+        pos = end;
+        if is_last {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 pub fn resolve_import_options(kind: ImportFileKind, options: Option<&ImportParseOptions>) -> Result<Option<ImportParseOptions>, String> {
-    if !matches!(kind, ImportFileKind::Csv | ImportFileKind::Tsv) {
-        if options.is_some() { return Err("Parsing options are currently available for CSV/TSV only".into()); }
+    if kind == ImportFileKind::Json {
+        if options.is_some() {
+            return Err("Parsing options are currently available for CSV/TSV and Excel only".into());
+        }
         return Ok(None);
     }
+    if kind == ImportFileKind::Xlsx {
+        let Some(raw) = options else {
+            return Ok(None);
+        };
+        let mut o = raw.clone();
+        if o.delimiter.is_some() {
+            return Err("Delimiter is only supported for CSV/TSV files".into());
+        }
+        if o.encoding.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+            return Err("Encoding selection is only supported for CSV/TSV files".into());
+        }
+        o.encoding = None;
+        if let Some(ref s) = o.sheet_name {
+            let trimmed = s.trim();
+            o.sheet_name = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        }
+        if o.header_row > 1_000_000 {
+            return Err("Header record must be between 0 and 1000000".into());
+        }
+        let start = o.data_start_row.unwrap_or(o.header_row + 1);
+        if start == 0 || start > 1_000_001 || start <= o.header_row {
+            return Err("Data start record must follow the header record (or start at 1 without a header)".into());
+        }
+        if let Some(end) = o.end_row {
+            if end < start || end > 10_000_000 {
+                return Err("End record must be greater than or equal to the data start record".into());
+            }
+        }
+        o.data_start_row = Some(start);
+        return Ok(Some(o));
+    }
+
     let mut o = options.cloned().unwrap_or_default();
+    if o.sheet_name.is_some() {
+        return Err("Sheet selection is only supported for Excel (.xlsx/.xlsm/.xls) files".into());
+    }
+    o.encoding = canonical_encoding_name(o.encoding.as_deref())?;
     let delimiter = o.delimiter.get_or_insert_with(|| if kind == ImportFileKind::Tsv { "\t".into() } else { ",".into() });
     if delimiter.len() != 1 || !delimiter.is_ascii() || matches!(delimiter.as_bytes()[0], 0 | b'\r' | b'\n' | b'"') {
         return Err("Delimiter must be one ASCII character other than a quote, newline or NUL".into());
@@ -374,16 +631,43 @@ pub fn resolve_import_options(kind: ImportFileKind, options: Option<&ImportParse
     if start == 0 || start > 1_000_001 || start <= o.header_row {
         return Err("Data start record must follow the header record (or start at 1 without a header)".into());
     }
+    if let Some(end) = o.end_row {
+        if end < start || end > 10_000_000 {
+            return Err("End record must be greater than or equal to the data start record".into());
+        }
+    }
     o.data_start_row = Some(start);
     Ok(Some(o))
 }
 
+pub fn parse_import_bytes_detailed(
+    kind: ImportFileKind,
+    bytes: &[u8],
+    preview_limit: usize,
+    options: Option<&ImportParseOptions>,
+) -> Result<ParsedImportDetailed, String> {
+    let resolved = resolve_import_options(kind, options)?;
+    if kind == ImportFileKind::Xlsx {
+        return parse_xlsx_bytes_detailed(bytes, preview_limit, resolved.as_ref());
+    }
+    let file = parse_import_bytes_with_options(kind, bytes, preview_limit, options)?;
+    Ok(ParsedImportDetailed {
+        file,
+        sheet_names: None,
+        active_sheet: None,
+    })
+}
+
 pub fn parse_import_bytes_with_options(kind: ImportFileKind, bytes: &[u8], preview_limit: usize, options: Option<&ImportParseOptions>) -> Result<ParsedImportFile, String> {
-    let Some(o) = resolve_import_options(kind, options)? else { return parse_import_bytes(kind, bytes, preview_limit); };
-    // Do not accept invalid UTF-8 even in skipped records or beyond the preview.
-    std::str::from_utf8(bytes).map_err(|_| "CSV/TSV must be valid UTF-8 (BOM is allowed)")?;
+    let Some(o) = resolve_import_options(kind, options)? else {
+        return parse_import_bytes(kind, bytes, preview_limit);
+    };
+    if kind == ImportFileKind::Xlsx {
+        return parse_xlsx_bytes_with_options(bytes, preview_limit, Some(&o));
+    }
+    let decoded = decode_bytes_streaming(bytes, o.encoding.as_deref())?;
     let mut reader = csv::ReaderBuilder::new().delimiter(o.delimiter.as_ref().unwrap().as_bytes()[0])
-        .has_headers(false).flexible(true).from_reader(bytes);
+        .has_headers(false).flexible(true).from_reader(decoded.as_bytes());
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     let mut total_rows = 0;
@@ -398,6 +682,9 @@ pub fn parse_import_bytes_with_options(kind: ImportFileKind, bytes: &[u8], previ
             }
         }
         if number < o.data_start_row.unwrap() { continue; }
+        if let Some(end_row) = o.end_row {
+            if number > end_row { break; }
+        }
         if o.header_row == 0 && columns.is_empty() {
             columns = (0..record.len()).map(|i| format!("column_{}", i+1)).collect();
         }
@@ -413,7 +700,7 @@ pub fn parse_import_bytes_with_options(kind: ImportFileKind, bytes: &[u8], previ
         }
     }
     if columns.is_empty() { return Err("No columns at the selected header/data record".into()); }
-    Ok(ParsedImportFile { columns, rows, total_rows, binary_cells:None })
+    Ok(ParsedImportFile { columns, rows, total_rows, binary_cells: None })
 }
 
 /// Binds a review to bytes, format and canonical options, not to a mutable file path.
@@ -568,6 +855,663 @@ pub fn truncate_sql(db: DatabaseType, has_schemas: bool, schema: Option<&str>, t
         DatabaseType::Sqlite | DatabaseType::Mysql | DatabaseType::Duckdb => format!("DELETE FROM {tbl}"),
         _ => format!("TRUNCATE TABLE {tbl}"),
     }
+}
+
+// ── WU-14: Target mode, conflict strategy, 100-row type inference & error CSV ──
+
+/// Import target mode: write into an existing table or auto-infer & create a new table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportTargetMode {
+    #[default]
+    Existing,
+    CreateNewTable,
+}
+
+/// Row conflict handling strategy during table import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportConflictStrategy {
+    #[default]
+    Abort,
+    Skip,
+    Upsert,
+}
+
+/// Engine-neutral inferred column type derived from scanning up to `TYPE_INFERENCE_SAMPLE_ROWS` rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InferredType {
+    Boolean,
+    Integer,
+    BigInt,
+    Double,
+    Date,
+    Timestamp,
+    Json,
+    Text,
+}
+
+/// Inferred column definition (used for reviewable `CREATE TABLE` DDL generation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferredColumn {
+    pub name: String,
+    pub inferred_type: InferredType,
+    pub sql_type: String,
+    pub nullable: bool,
+}
+
+/// Map an inferred type to the target engine's idiomatic SQL type.
+pub fn sql_type_for_inferred(db: DatabaseType, ty: InferredType) -> &'static str {
+    match db {
+        DatabaseType::Postgres => match ty {
+            InferredType::Boolean => "BOOLEAN",
+            InferredType::Integer => "INTEGER",
+            InferredType::BigInt => "BIGINT",
+            InferredType::Double => "DOUBLE PRECISION",
+            InferredType::Date => "DATE",
+            InferredType::Timestamp => "TIMESTAMPTZ",
+            InferredType::Json => "JSONB",
+            InferredType::Text => "TEXT",
+        },
+        DatabaseType::Mysql => match ty {
+            InferredType::Boolean => "TINYINT(1)",
+            InferredType::Integer => "INT",
+            InferredType::BigInt => "BIGINT",
+            InferredType::Double => "DOUBLE",
+            InferredType::Date => "DATE",
+            InferredType::Timestamp => "DATETIME",
+            InferredType::Json => "JSON",
+            InferredType::Text => "TEXT",
+        },
+        DatabaseType::Sqlite | DatabaseType::Rqlite => match ty {
+            InferredType::Boolean | InferredType::Integer | InferredType::BigInt => "INTEGER",
+            InferredType::Double => "REAL",
+            InferredType::Date | InferredType::Timestamp | InferredType::Json | InferredType::Text => "TEXT",
+        },
+        DatabaseType::Duckdb => match ty {
+            InferredType::Boolean => "BOOLEAN",
+            InferredType::Integer => "INTEGER",
+            InferredType::BigInt => "BIGINT",
+            InferredType::Double => "DOUBLE",
+            InferredType::Date => "DATE",
+            InferredType::Timestamp => "TIMESTAMP",
+            InferredType::Json => "JSON",
+            InferredType::Text => "VARCHAR",
+        },
+        DatabaseType::Sqlserver => match ty {
+            InferredType::Boolean => "BIT",
+            InferredType::Integer => "INT",
+            InferredType::BigInt => "BIGINT",
+            InferredType::Double => "FLOAT",
+            InferredType::Date => "DATE",
+            InferredType::Timestamp => "DATETIME2",
+            InferredType::Json | InferredType::Text => "NVARCHAR(MAX)",
+        },
+        DatabaseType::Clickhouse => match ty {
+            InferredType::Boolean => "Bool",
+            InferredType::Integer => "Int32",
+            InferredType::BigInt => "Int64",
+            InferredType::Double => "Float64",
+            InferredType::Date => "Date",
+            InferredType::Timestamp => "DateTime",
+            InferredType::Json | InferredType::Text => "String",
+        },
+        _ => match ty {
+            InferredType::Boolean => "BOOLEAN",
+            InferredType::Integer => "INTEGER",
+            InferredType::BigInt => "BIGINT",
+            InferredType::Double => "DOUBLE",
+            InferredType::Date => "DATE",
+            InferredType::Timestamp => "TIMESTAMP",
+            InferredType::Json | InferredType::Text => "TEXT",
+        },
+    }
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let m: u32 = s[5..7].parse().unwrap_or(0);
+    let d: u32 = s[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&m) && (1..=31).contains(&d)
+}
+
+fn is_iso_timestamp(s: &str) -> bool {
+    if s.len() < 19 || !is_iso_date(&s[..10]) {
+        return false;
+    }
+    let sep = s.as_bytes()[10];
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return false;
+    }
+    let t = &s[11..];
+    let b = t.as_bytes();
+    if b.len() < 8 || b[2] != b':' || b[5] != b':' {
+        return false;
+    }
+    if !b[0..2].iter().all(u8::is_ascii_digit)
+        || !b[3..5].iter().all(u8::is_ascii_digit)
+        || !b[6..8].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let h: u32 = t[0..2].parse().unwrap_or(99);
+    let min: u32 = t[3..5].parse().unwrap_or(99);
+    let sec: u32 = t[6..8].parse().unwrap_or(99);
+    if h > 23 || min > 59 || sec > 60 {
+        return false;
+    }
+    let rest = &t[8..];
+    if rest.is_empty() {
+        return true;
+    }
+    // Optional fractional seconds `.digits` and optional timezone `Z` / `+HH:MM` / `-HH:MM` / `+HHMM`
+    let rest = if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return false;
+        }
+        &after_dot[digits..]
+    } else {
+        rest
+    };
+    if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
+        return true;
+    }
+    let rb = rest.as_bytes();
+    if matches!(rb.first(), Some(b'+' | b'-')) {
+        let tz = &rest[1..];
+        let tb = tz.as_bytes();
+        return (tb.len() == 5 && tb[2] == b':' && tb[0..2].iter().all(u8::is_ascii_digit) && tb[3..5].iter().all(u8::is_ascii_digit))
+            || (tb.len() == 4 && tb.iter().all(u8::is_ascii_digit))
+            || (tb.len() == 2 && tb.iter().all(u8::is_ascii_digit));
+    }
+    false
+}
+
+fn has_leading_zero_code(digits: &str) -> bool {
+    let unsigned = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+    unsigned.len() > 1 && unsigned.starts_with('0') && !unsigned.starts_with("0.")
+}
+
+fn classify_scalar_value(v: &Value) -> Option<InferredType> {
+    match v {
+        Value::Null => None,
+        Value::Bool(_) => Some(InferredType::Boolean),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i32::try_from(i).is_ok() {
+                    Some(InferredType::Integer)
+                } else {
+                    Some(InferredType::BigInt)
+                }
+            } else if n.as_u64().is_some() {
+                Some(InferredType::BigInt)
+            } else {
+                Some(InferredType::Double)
+            }
+        }
+        Value::Array(_) | Value::Object(_) => Some(InferredType::Json),
+        Value::String(raw) => {
+            let s = raw.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") {
+                return Some(InferredType::Boolean);
+            }
+            if is_iso_date(s) {
+                return Some(InferredType::Date);
+            }
+            if is_iso_timestamp(s) {
+                return Some(InferredType::Timestamp);
+            }
+            if !has_leading_zero_code(s) {
+                if let Ok(i) = s.parse::<i64>() {
+                    return Some(if i32::try_from(i).is_ok() {
+                        InferredType::Integer
+                    } else {
+                        InferredType::BigInt
+                    });
+                }
+                if let Ok(f) = s.parse::<f64>() {
+                    if f.is_finite() {
+                        return Some(InferredType::Double);
+                    }
+                }
+            }
+            if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
+                if serde_json::from_str::<Value>(s).is_ok() {
+                    return Some(InferredType::Json);
+                }
+            }
+            Some(InferredType::Text)
+        }
+    }
+}
+
+fn widen_inferred_type(a: InferredType, b: InferredType) -> InferredType {
+    use InferredType as T;
+    if a == b {
+        return a;
+    }
+    match (a, b) {
+        (T::Integer, T::BigInt) | (T::BigInt, T::Integer) => T::BigInt,
+        (T::Integer | T::BigInt, T::Double) | (T::Double, T::Integer | T::BigInt) => T::Double,
+        (T::Date, T::Timestamp) | (T::Timestamp, T::Date) => T::Timestamp,
+        _ => T::Text,
+    }
+}
+
+/// Scan up to the first `TYPE_INFERENCE_SAMPLE_ROWS` (100) rows to infer column types and nullability.
+pub fn infer_columns_from_sample(
+    db: DatabaseType,
+    columns: &[String],
+    rows: &[Vec<Value>],
+) -> Vec<InferredColumn> {
+    let sample = &rows[..rows.len().min(TYPE_INFERENCE_SAMPLE_ROWS)];
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, name)| {
+            let mut acc: Option<InferredType> = None;
+            let mut nullable = sample.is_empty();
+            for row in sample {
+                let cell = row.get(col_idx).unwrap_or(&Value::Null);
+                match classify_scalar_value(cell) {
+                    None => {
+                        nullable = true;
+                    }
+                    Some(ty) => {
+                        acc = Some(match acc {
+                            None => ty,
+                            Some(prev) => widen_inferred_type(prev, ty),
+                        });
+                    }
+                }
+            }
+            let inferred_type = acc.unwrap_or(InferredType::Text);
+            let sql_type = sql_type_for_inferred(db, inferred_type).to_string();
+            InferredColumn {
+                name: name.clone(),
+                inferred_type,
+                sql_type,
+                nullable,
+            }
+        })
+        .collect()
+}
+
+/// Generate a reviewable dialect-compatible `CREATE TABLE` DDL statement from inferred columns.
+pub fn build_inferred_create_table_ddl(
+    db: DatabaseType,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[InferredColumn],
+) -> Result<String, String> {
+    let tbl_trimmed = table.trim();
+    if tbl_trimmed.is_empty() {
+        return Err("New table name must not be empty".into());
+    }
+    if columns.is_empty() {
+        return Err("At least one column is required to create a table".into());
+    }
+    let mut seen = HashSet::new();
+    let mut lines = Vec::with_capacity(columns.len());
+    for col in columns {
+        let cname = col.name.trim();
+        if cname.is_empty() {
+            return Err("Column name must not be empty".into());
+        }
+        if !seen.insert(cname.to_ascii_lowercase()) {
+            return Err(format!("Duplicate column name in new table definition: {cname}"));
+        }
+        let raw_type = col.sql_type.trim();
+        if raw_type.is_empty() || raw_type.contains(';') || raw_type.contains("--") || raw_type.contains("/*") {
+            return Err(format!("Invalid SQL column type for '{cname}'"));
+        }
+        let col_type = if db == DatabaseType::Clickhouse && col.nullable && !raw_type.starts_with("Nullable(") {
+            format!("Nullable({raw_type})")
+        } else {
+            raw_type.to_string()
+        };
+        let not_null = if !col.nullable && db != DatabaseType::Clickhouse {
+            " NOT NULL"
+        } else {
+            ""
+        };
+        lines.push(format!("  {} {}{}", quote_ident(db, cname), col_type, not_null));
+    }
+    let qualified = qualified_table(db, has_schemas, schema, tbl_trimmed);
+    let suffix = if db == DatabaseType::Clickhouse {
+        " ENGINE = MergeTree() ORDER BY tuple()"
+    } else {
+        ""
+    };
+    Ok(format!("CREATE TABLE {qualified} (\n{}\n){suffix};", lines.join(",\n")))
+}
+
+/// Build one INSERT / Skip / Upsert statement for a slice of rows.
+#[allow(clippy::too_many_arguments)]
+pub fn build_import_statement_for_rows(
+    db: DatabaseType,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    mapped: &[(usize, String)],
+    rows: &[(usize, &Vec<Value>)],
+    binary: &HashSet<[usize; 2]>,
+    strategy: ImportConflictStrategy,
+    conflict_keys: &[String],
+) -> Result<String, String> {
+    if mapped.is_empty() {
+        return Err("没有可导入的列映射".into());
+    }
+    if rows.is_empty() {
+        return Ok(String::new());
+    }
+    let target_columns: Vec<String> = mapped.iter().map(|(_, t)| t.clone()).collect();
+    if strategy == ImportConflictStrategy::Upsert {
+        if conflict_keys.is_empty() {
+            return Err("Upsert 策略必须指定至少一个冲突键列".into());
+        }
+        for key in conflict_keys {
+            if !target_columns.iter().any(|c| c == key) {
+                return Err(format!("冲突键列未在映射目标列中: {key}"));
+            }
+        }
+    }
+
+    let tbl = qualified_table(db, has_schemas, schema, table);
+    let col_list = target_columns
+        .iter()
+        .map(|c| quote_ident(db, c))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let values = rows
+        .iter()
+        .map(|(orig_row_idx, row)| {
+            let cells = mapped
+                .iter()
+                .map(|(source_index, _)| {
+                    crate::db::typed_value::sql_value(
+                        db,
+                        row.get(*source_index).unwrap_or(&Value::Null),
+                        binary.contains(&[*orig_row_idx, *source_index]),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(format!("({})", cells.join(", ")))
+        })
+        .collect::<Result<Vec<_>, String>>()?
+        .join(", ");
+
+    match strategy {
+        ImportConflictStrategy::Abort => Ok(format!("INSERT INTO {tbl} ({col_list}) VALUES {values};")),
+        ImportConflictStrategy::Skip => match db {
+            DatabaseType::Postgres | DatabaseType::Sqlite | DatabaseType::Duckdb | DatabaseType::Rqlite => {
+                if conflict_keys.is_empty() {
+                    Ok(format!(
+                        "INSERT INTO {tbl} ({col_list}) VALUES {values} ON CONFLICT DO NOTHING;"
+                    ))
+                } else {
+                    let keys = conflict_keys
+                        .iter()
+                        .map(|k| quote_ident(db, k))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Ok(format!(
+                        "INSERT INTO {tbl} ({col_list}) VALUES {values} ON CONFLICT ({keys}) DO NOTHING;"
+                    ))
+                }
+            }
+            DatabaseType::Mysql => Ok(format!("INSERT IGNORE INTO {tbl} ({col_list}) VALUES {values};")),
+            DatabaseType::Sqlserver => {
+                if conflict_keys.is_empty() {
+                    return Err("SQL Server Skip strategy requires at least one conflict key column".into());
+                }
+                let on = conflict_keys
+                    .iter()
+                    .map(|c| {
+                        let q = quote_ident(db, c);
+                        format!("target.{q} = src.{q}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let insert_vals = target_columns
+                    .iter()
+                    .map(|c| format!("src.{}", quote_ident(db, c)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(format!(
+                    "MERGE INTO {tbl} AS target USING (VALUES {values}) AS src ({col_list}) ON {on} WHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({insert_vals});"
+                ))
+            }
+            _ => Err(format!("Conflict strategy Skip is not supported for {db:?}")),
+        },
+        ImportConflictStrategy::Upsert => {
+            let non_key: Vec<&String> = target_columns
+                .iter()
+                .filter(|c| !conflict_keys.contains(c))
+                .collect();
+            match db {
+                DatabaseType::Postgres | DatabaseType::Sqlite | DatabaseType::Duckdb | DatabaseType::Rqlite => {
+                    let keys = conflict_keys
+                        .iter()
+                        .map(|c| quote_ident(db, c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if non_key.is_empty() {
+                        Ok(format!(
+                            "INSERT INTO {tbl} ({col_list}) VALUES {values} ON CONFLICT ({keys}) DO NOTHING;"
+                        ))
+                    } else {
+                        let set = non_key
+                            .iter()
+                            .map(|c| {
+                                let q = quote_ident(db, c);
+                                format!("{q} = EXCLUDED.{q}")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Ok(format!(
+                            "INSERT INTO {tbl} ({col_list}) VALUES {values} ON CONFLICT ({keys}) DO UPDATE SET {set};"
+                        ))
+                    }
+                }
+                DatabaseType::Mysql => {
+                    if non_key.is_empty() {
+                        let first = quote_ident(db, &conflict_keys[0]);
+                        Ok(format!(
+                            "INSERT INTO {tbl} ({col_list}) VALUES {values} ON DUPLICATE KEY UPDATE {first} = {first};"
+                        ))
+                    } else {
+                        let set = non_key
+                            .iter()
+                            .map(|c| {
+                                let q = quote_ident(db, c);
+                                format!("{q} = VALUES({q})")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Ok(format!(
+                            "INSERT INTO {tbl} ({col_list}) VALUES {values} ON DUPLICATE KEY UPDATE {set};"
+                        ))
+                    }
+                }
+                DatabaseType::Sqlserver => {
+                    let on = conflict_keys
+                        .iter()
+                        .map(|c| {
+                            let q = quote_ident(db, c);
+                            format!("target.{q} = src.{q}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    let insert_vals = target_columns
+                        .iter()
+                        .map(|c| format!("src.{}", quote_ident(db, c)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let matched = if non_key.is_empty() {
+                        String::new()
+                    } else {
+                        let set = non_key
+                            .iter()
+                            .map(|c| {
+                                let q = quote_ident(db, c);
+                                format!("target.{q} = src.{q}")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(" WHEN MATCHED THEN UPDATE SET {set}")
+                    };
+                    Ok(format!(
+                        "MERGE INTO {tbl} AS target USING (VALUES {values}) AS src ({col_list}) ON {on}{matched} WHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({insert_vals});"
+                    ))
+                }
+                _ => Err(format!("Conflict strategy Upsert is not supported for {db:?}")),
+            }
+        }
+    }
+}
+
+/// Build batched SQL statements honoring `ImportConflictStrategy` (`Abort` | `Skip` | `Upsert`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_import_write_batches(
+    db: DatabaseType,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    data: &ParsedImportFile,
+    mappings: &[ImportColumnMapping],
+    batch_size: usize,
+    strategy: ImportConflictStrategy,
+    conflict_keys: &[String],
+) -> Result<Vec<ImportSqlBatch>, String> {
+    let mapped = mapping_indexes(data, mappings)?;
+    let batch = batch_size.max(1);
+    let binary: HashSet<[usize; 2]> = data
+        .binary_cells
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .collect();
+    data.rows
+        .chunks(batch)
+        .enumerate()
+        .map(|(batch_index, chunk)| {
+            let indexed: Vec<(usize, &Vec<Value>)> = chunk
+                .iter()
+                .enumerate()
+                .map(|(offset, row)| (batch_index * batch + offset, row))
+                .collect();
+            let sql = build_import_statement_for_rows(
+                db,
+                has_schemas,
+                schema,
+                table,
+                &mapped,
+                &indexed,
+                &binary,
+                strategy,
+                conflict_keys,
+            )?;
+            Ok(ImportSqlBatch {
+                sql,
+                row_count: chunk.len(),
+            })
+        })
+        .collect()
+}
+
+/// One failed import row recorded under `continue_on_error`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportErrorRow {
+    /// 1-based data row index in the parsed source.
+    pub row_number: usize,
+    pub error: String,
+    pub values: Vec<Value>,
+}
+
+/// Bounded error-row collector capped at `max_rows` (default `MAX_IMPORT_ERROR_ROWS` = 1,000).
+#[derive(Debug, Clone)]
+pub struct ImportErrorCollector {
+    pub max_rows: usize,
+    pub total_failed: usize,
+    pub truncated: bool,
+    pub rows: Vec<ImportErrorRow>,
+}
+
+impl ImportErrorCollector {
+    pub fn new(max_rows: usize) -> Self {
+        Self {
+            max_rows,
+            total_failed: 0,
+            truncated: false,
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, row_number: usize, error: String, values: Vec<Value>) {
+        self.total_failed += 1;
+        if self.rows.len() < self.max_rows {
+            self.rows.push(ImportErrorRow {
+                row_number,
+                error,
+                values,
+            });
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
+/// Export collected error rows as an RFC 4180 CSV document (`row_number,error,<source columns...>`).
+pub fn build_error_rows_csv(
+    columns: &[String],
+    error_rows: &[ImportErrorRow],
+) -> Result<String, String> {
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    let mut header = Vec::with_capacity(columns.len() + 2);
+    header.push("row_number".to_string());
+    header.push("error".to_string());
+    header.extend(columns.iter().cloned());
+    wtr.write_record(&header).map_err(|e| e.to_string())?;
+
+    for item in error_rows {
+        let mut record = Vec::with_capacity(columns.len() + 2);
+        record.push(item.row_number.to_string());
+        record.push(item.error.clone());
+        for idx in 0..columns.len() {
+            let cell = match item.values.get(idx) {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Bool(b)) => b.to_string(),
+                Some(Value::Number(n)) => n.to_string(),
+                Some(other) => other.to_string(),
+            };
+            record.push(cell);
+        }
+        wtr.write_record(&record).map_err(|e| e.to_string())?;
+    }
+    let bytes = wtr.into_inner().map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -937,5 +1881,292 @@ mod tests {
         // 支持事务的引擎不需要告警（会被事务包裹）。
         assert!(truncate_no_rollback_warning(DatabaseType::Postgres).is_none());
         assert!(truncate_no_rollback_warning(DatabaseType::Sqlite).is_none());
+    }
+
+    // ── WU-14 L1 Tests ───────────────────────────────────────────────────────
+
+    #[test]
+    fn gb18030_four_byte_hanzi_across_64kib_chunk_boundary() {
+        // Place a 4-byte GB18030 character (𠮷 U+20BB7 = 0x95 0x34 0xb2 0x35) straddling
+        // the 65,536-byte (64 KiB) boundary at offsets 65533, 65534, and 65535.
+        for cut in [1usize, 2, 3] {
+            let mut text = String::from("id,name\n");
+            let prefix_target = 65_536 - cut - "1,".len();
+            text.push_str("1,");
+            text.push_str(&"a".repeat(prefix_target - text.len() + 2));
+            // Align exact byte offset of 𠮷 in GB18030 to 65_536 - cut
+            let (prefix_bytes, _, _) = encoding_rs::GB18030.encode(&text);
+            let mut raw = prefix_bytes.into_owned();
+            raw.truncate(65_536 - cut);
+            // Ensure valid ASCII prefix before the 4-byte char
+            let header = b"id,name\n1,";
+            raw[..header.len()].copy_from_slice(header);
+            for b in &mut raw[header.len()..] {
+                *b = b'a';
+            }
+            let (single_char, _, _) = encoding_rs::GB18030.encode("𠮷");
+            assert_eq!(single_char.len(), 4);
+            let (char_bytes, _, _) = encoding_rs::GB18030.encode("𠮷中文测试\n2,末行𠮷\n");
+            assert_eq!(&char_bytes[..4], &[0x95, 0x34, 0xb2, 0x35]);
+            raw.extend_from_slice(&char_bytes);
+
+            let opts = ImportParseOptions {
+                encoding: Some("gb18030".into()),
+                ..Default::default()
+            };
+            let parsed = parse_import_bytes_with_options(ImportFileKind::Csv, &raw, 10, Some(&opts))
+                .expect("GB18030 4-byte char crossing 64 KiB boundary must decode cleanly");
+            assert_eq!(parsed.columns, vec!["id", "name"]);
+            assert_eq!(parsed.total_rows, 2);
+            let row0_name = parsed.rows[0][1].as_str().unwrap();
+            assert!(row0_name.ends_with("𠮷中文测试"), "cut={cut} corrupted boundary char");
+            assert_eq!(parsed.rows[1], vec![json!("2"), json!("末行𠮷")]);
+        }
+
+        // Also verify GBK and Shift_JIS
+        let (gbk_bytes, _, _) = encoding_rs::GBK.encode("编号,名称\n1,杭州\n");
+        let gbk = parse_import_bytes_with_options(
+            ImportFileKind::Csv,
+            &gbk_bytes,
+            10,
+            Some(&ImportParseOptions { encoding: Some("gbk".into()), ..Default::default() }),
+        )
+        .unwrap();
+        assert_eq!(gbk.columns, vec!["编号", "名称"]);
+        assert_eq!(gbk.rows[0], vec![json!("1"), json!("杭州")]);
+
+        let (sjis_bytes, _, _) = encoding_rs::SHIFT_JIS.encode("id,city\n1,東京\n");
+        let sjis = parse_import_bytes_with_options(
+            ImportFileKind::Csv,
+            &sjis_bytes,
+            10,
+            Some(&ImportParseOptions { encoding: Some("shift_jis".into()), ..Default::default() }),
+        )
+        .unwrap();
+        assert_eq!(sjis.rows[0], vec![json!("1"), json!("東京")]);
+    }
+
+    #[test]
+    fn utf16le_bom_and_end_row_range_work_accurately() {
+        let text = "id,name\n1,第一\n2,第二\n3,第三\n4,第四\n";
+        let mut raw = vec![0xffu8, 0xfe];
+        for unit in text.encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        let opts = ImportParseOptions {
+            encoding: Some("utf-16le".into()),
+            header_row: 1,
+            data_start_row: Some(3),
+            end_row: Some(4),
+            ..Default::default()
+        };
+        let parsed = parse_import_bytes_with_options(ImportFileKind::Csv, &raw, 10, Some(&opts)).unwrap();
+        assert_eq!(parsed.columns, vec!["id", "name"]);
+        assert_eq!(parsed.total_rows, 2);
+        assert_eq!(parsed.rows, vec![vec![json!("2"), json!("第二")], vec![json!("3"), json!("第三")]]);
+    }
+
+    #[test]
+    fn infers_column_types_from_first_100_rows_and_builds_ddl() {
+        let mut rows = Vec::new();
+        for i in 1..=120 {
+            rows.push(vec![
+                json!(i.to_string()),
+                json!(if i == 1 { "9223372036854775000" } else { "42" }),
+                json!(if i % 2 == 0 { "12.5" } else { "10" }),
+                json!(if i % 2 == 0 { "true" } else { "false" }),
+                json!("2026-12-12"),
+                json!("2026-12-12T10:30:00Z"),
+                if i == 5 { Value::Null } else { json!("00123") },
+                // Row 105 has non-integer text, which is BEYOND the 100-row inference sample!
+                json!(if i > 100 { "beyond-100-text" } else { "7" }),
+            ]);
+        }
+        let cols = vec![
+            "id".into(), "big_id".into(), "amount".into(), "active".into(),
+            "birth_date".into(), "created_at".into(), "zip_code".into(), "sampled_int".into(),
+        ];
+        let inferred = infer_columns_from_sample(DatabaseType::Postgres, &cols, &rows);
+        assert_eq!(inferred[0].inferred_type, InferredType::Integer);
+        assert_eq!(inferred[0].sql_type, "INTEGER");
+        assert!(!inferred[0].nullable);
+        assert_eq!(inferred[1].inferred_type, InferredType::BigInt);
+        assert_eq!(inferred[1].sql_type, "BIGINT");
+        assert_eq!(inferred[2].inferred_type, InferredType::Double);
+        assert_eq!(inferred[2].sql_type, "DOUBLE PRECISION");
+        assert_eq!(inferred[3].inferred_type, InferredType::Boolean);
+        assert_eq!(inferred[4].inferred_type, InferredType::Date);
+        assert_eq!(inferred[5].inferred_type, InferredType::Timestamp);
+        assert_eq!(inferred[6].inferred_type, InferredType::Text);
+        assert!(inferred[6].nullable);
+        assert_eq!(inferred[7].inferred_type, InferredType::Integer);
+
+        let ddl = build_inferred_create_table_ddl(
+            DatabaseType::Postgres,
+            true,
+            Some("public"),
+            "imported_orders",
+            &inferred,
+        )
+        .unwrap();
+        assert!(ddl.contains(r#"CREATE TABLE "public"."imported_orders""#));
+        assert!(ddl.contains(r#""id" INTEGER NOT NULL"#));
+        assert!(ddl.contains(r#""zip_code" TEXT"#));
+    }
+
+    #[test]
+    fn error_rows_cap_at_1000_and_export_rfc4180_csv() {
+        let mut collector = ImportErrorCollector::new(MAX_IMPORT_ERROR_ROWS);
+        for i in 1..=1250 {
+            collector.push(i, format!("duplicate key \"{i}\""), vec![json!(i), json!("a,b")]);
+        }
+        assert_eq!(collector.total_failed, 1250);
+        assert_eq!(collector.rows.len(), 1000);
+        assert!(collector.truncated);
+
+        let csv_out = build_error_rows_csv(&["id".into(), "note".into()], &collector.rows).unwrap();
+        let mut lines = csv_out.lines();
+        assert_eq!(lines.next().unwrap(), "row_number,error,id,note");
+        assert_eq!(lines.next().unwrap(), r#"1,"duplicate key ""1""",1,"a,b""#);
+        assert_eq!(csv_out.lines().count(), 1001);
+    }
+
+    #[test]
+    fn fingerprint_binds_encoding_sheet_and_end_row() {
+        let csv_bytes = b"id,name\n1,a\n2,b\n";
+        let fp_default = import_fingerprint(ImportFileKind::Csv, csv_bytes, None).unwrap();
+        let fp_gbk = import_fingerprint(
+            ImportFileKind::Csv,
+            csv_bytes,
+            Some(&ImportParseOptions { encoding: Some("gbk".into()), ..Default::default() }),
+        )
+        .unwrap();
+        let fp_end = import_fingerprint(
+            ImportFileKind::Csv,
+            csv_bytes,
+            Some(&ImportParseOptions { end_row: Some(2), ..Default::default() }),
+        )
+        .unwrap();
+        assert_ne!(fp_default, fp_gbk);
+        assert_ne!(fp_default, fp_end);
+        // sheetName on CSV must be rejected
+        assert!(resolve_import_options(
+            ImportFileKind::Csv,
+            Some(&ImportParseOptions { sheet_name: Some("Sheet1".into()), ..Default::default() }),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn excel_multi_sheet_and_row_range_selection() {
+        use std::io::Write;
+        // Construct a minimal valid two-sheet .xlsx archive in memory.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#).unwrap();
+            z.start_file("_rels/.rels", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#).unwrap();
+            z.start_file("xl/workbook.xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Summary" sheetId="1" r:id="rId1"/>
+    <sheet name="Orders" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#).unwrap();
+            z.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#).unwrap();
+            z.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row>
+  <row r="2"><c r="A2" t="inlineStr"><is><t>v</t></is></c></row>
+</sheetData></worksheet>"#).unwrap();
+            z.start_file("xl/worksheets/sheet2.xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1" t="inlineStr"><is><t>Banner</t></is></c></row>
+  <row r="2"><c r="A2" t="inlineStr"><is><t>id</t></is></c><c r="B2" t="inlineStr"><is><t>item</t></is></c></row>
+  <row r="3"><c r="A3"><v>1</v></c><c r="B3" t="inlineStr"><is><t>first</t></is></c></row>
+  <row r="4"><c r="A4"><v>2</v></c><c r="B4" t="inlineStr"><is><t>second</t></is></c></row>
+  <row r="5"><c r="A5"><v>3</v></c><c r="B5" t="inlineStr"><is><t>third</t></is></c></row>
+</sheetData></worksheet>"#).unwrap();
+            z.finish().unwrap();
+        }
+        let xlsx_bytes = cursor.into_inner();
+        let default_parsed = parse_import_bytes_detailed(ImportFileKind::Xlsx, &xlsx_bytes, 10, None).unwrap();
+        assert_eq!(default_parsed.sheet_names, Some(vec!["Summary".into(), "Orders".into()]));
+        assert_eq!(default_parsed.active_sheet.as_deref(), Some("Summary"));
+
+        let opts = ImportParseOptions {
+            sheet_name: Some("Orders".into()),
+            header_row: 2,
+            data_start_row: Some(3),
+            end_row: Some(4),
+            ..Default::default()
+        };
+        let orders = parse_import_bytes_detailed(ImportFileKind::Xlsx, &xlsx_bytes, 10, Some(&opts)).unwrap();
+        assert_eq!(orders.active_sheet.as_deref(), Some("Orders"));
+        assert_eq!(orders.file.columns, vec!["id", "item"]);
+        assert_eq!(orders.file.total_rows, 2);
+        assert_eq!(orders.file.rows, vec![vec![json!(1.0), json!("first")], vec![json!(2.0), json!("second")]]);
+
+        // Unknown sheet errors cleanly
+        let bad_opts = ImportParseOptions { sheet_name: Some("Missing".into()), ..Default::default() };
+        assert!(parse_import_bytes_with_options(ImportFileKind::Xlsx, &xlsx_bytes, 10, Some(&bad_opts)).is_err());
+    }
+
+    #[test]
+    fn conflict_strategy_generates_skip_and_upsert_sql() {
+        let data = ParsedImportFile {
+            binary_cells: None,
+            columns: vec!["id".into(), "name".into()],
+            rows: vec![vec![json!("1"), json!("Ada")]],
+            total_rows: 1,
+        };
+        let mappings = vec![
+            ImportColumnMapping { source_column: "id".into(), target_column: "id".into() },
+            ImportColumnMapping { source_column: "name".into(), target_column: "name".into() },
+        ];
+        let pg_skip = build_import_write_batches(
+            DatabaseType::Postgres, true, Some("public"), "users", &data, &mappings, 10,
+            ImportConflictStrategy::Skip, &[],
+        ).unwrap();
+        assert!(pg_skip[0].sql.contains("ON CONFLICT DO NOTHING"));
+
+        let pg_upsert = build_import_write_batches(
+            DatabaseType::Postgres, true, Some("public"), "users", &data, &mappings, 10,
+            ImportConflictStrategy::Upsert, &["id".into()],
+        ).unwrap();
+        assert!(pg_upsert[0].sql.contains(r#"ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name""#));
+
+        let my_skip = build_import_write_batches(
+            DatabaseType::Mysql, false, None, "users", &data, &mappings, 10,
+            ImportConflictStrategy::Skip, &[],
+        ).unwrap();
+        assert!(my_skip[0].sql.starts_with("INSERT IGNORE INTO"));
+
+        let my_upsert = build_import_write_batches(
+            DatabaseType::Mysql, false, None, "users", &data, &mappings, 10,
+            ImportConflictStrategy::Upsert, &["id".into()],
+        ).unwrap();
+        assert!(my_upsert[0].sql.contains("ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)"));
     }
 }

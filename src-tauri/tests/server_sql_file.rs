@@ -70,3 +70,107 @@ async fn early_cancel_and_live_driver_cancel_work_over_http() {
     let ((status,receipt),())=tokio::join!(run,cancel);assert_eq!(status,200);assert_eq!(receipt["status"],"cancelled");assert_eq!(receipt["successCount"],2);
     let (_,rows)=rig.call(&admin,"db_query",json!({"connId":conn,"sql":"SELECT v FROM kept"})).await;assert_eq!(rows["rows"],json!([[7]]));
 }
+
+#[tokio::test]
+async fn wu14_web_disables_includes_rejects_oversize_and_supports_multi_file_table_restore_and_failure_download() {
+    let (rig, admin) = Rig::start().await;
+    let conn = rig.connection(&admin).await;
+
+    // 1. Web security red line: BOTH `\i` AND `SOURCE` MUST be hard-rejected on preview & inspect & run!
+    for payload_sql in [
+        "\\i /etc/passwd\nSELECT 1;",
+        "\\i sibling.sql\nSELECT 1;",
+        "SOURCE /tmp/other_user.sql;\nSELECT 1;",
+        "source relative.sql;",
+    ] {
+        let args = json!({
+            "connId": conn,
+            "fileName": "attack.sql",
+            "dataBase64": STANDARD.encode(payload_sql),
+        });
+        let (st, body) = rig.call(&admin, "db_sql_file_preview_bytes", args.clone()).await;
+        assert_eq!(st, 400, "Web preview MUST reject include directive `{payload_sql}`: {body}");
+        let (st2, body2) = rig.call(&admin, "db_inspect_sql_file_tables_bytes", args).await;
+        assert_eq!(st2, 400, "Web inspect MUST reject include directive `{payload_sql}`: {body2}");
+    }
+
+    // 2. Oversize (> 8 MiB) & invalid Base64 MUST be rejected
+    let (st_b64, _) = rig.call(
+        &admin,
+        "db_sql_file_preview_bytes",
+        json!({"connId": conn, "fileName": "bad.sql", "dataBase64": "!!!not-base64!!!"}),
+    ).await;
+    assert_eq!(st_b64, 400);
+    let over_8m = "A".repeat((8 * 1024 * 1024 + 1024) / 3 * 4 + 16);
+    let (st_big, _) = rig.call(
+        &admin,
+        "db_sql_file_preview_bytes",
+        json!({"connId": conn, "fileName": "huge.sql", "dataBase64": over_8m}),
+    ).await;
+    assert_eq!(st_big, 400);
+
+    // 3. Inspect dump tables over Web & run multi-file batch with single-table restore + failure log downloadToken
+    let dump1 = b"CREATE TABLE keep_me (id INT PRIMARY KEY);\nINSERT INTO keep_me VALUES (1);\nCREATE TABLE skip_me (id INT PRIMARY KEY);\nINSERT INTO skip_me VALUES (2);\n";
+    let dump2 = b"INSERT INTO keep_me VALUES (3);\nBROKEN SQL HERE;\nINSERT INTO keep_me VALUES (4);\n";
+
+    let (st_ins, ins) = rig.call(
+        &admin,
+        "db_inspect_sql_file_tables_bytes",
+        json!({"connId": conn, "fileName": "dump1.sql", "dataBase64": STANDARD.encode(dump1)}),
+    ).await;
+    assert_eq!(st_ins, 200, "{ins}");
+    assert_eq!(ins["tables"].as_array().unwrap().len(), 2);
+
+    let (st_p1, p1) = rig.call(
+        &admin,
+        "db_sql_file_preview_bytes",
+        json!({"connId": conn, "fileName": "dump1.sql", "dataBase64": STANDARD.encode(dump1)}),
+    ).await;
+    assert_eq!(st_p1, 200);
+    let (st_p2, p2) = rig.call(
+        &admin,
+        "db_sql_file_preview_bytes",
+        json!({"connId": conn, "fileName": "dump2.sql", "dataBase64": STANDARD.encode(dump2)}),
+    ).await;
+    assert_eq!(st_p2, 200);
+
+    let (st_multi, multi) = rig.call(
+        &admin,
+        "db_run_sql_files_bytes",
+        json!({
+            "connId": conn,
+            "executionId": "web-multi-1",
+            "continueOnError": true,
+            "selectedTables": ["keep_me"],
+            "files": [
+                {"fileName": "dump1.sql", "dataBase64": STANDARD.encode(dump1), "expectedFingerprint": p1["fingerprint"]},
+                {"fileName": "dump2.sql", "dataBase64": STANDARD.encode(dump2), "expectedFingerprint": p2["fingerprint"]}
+            ]
+        }),
+    ).await;
+    assert_eq!(st_multi, 200, "{multi}");
+    assert_eq!(multi["status"], "done");
+    assert_eq!(multi["completedFiles"], 2);
+    assert_eq!(multi["failureCount"], 1);
+    let dl_url = multi["failureLogDownloadUrl"].as_str().expect("failureLogDownloadUrl");
+
+    // Non-owner Bob gets 403 Forbidden on admin's failure log download token without consuming it!
+    let bob = Rig::client();
+    assert_eq!(rig.call(&bob, "auth_register", json!({"username":"bob-dl","password":format!("qa-{:032x}",rand::random::<u128>())})).await.0, 200);
+    let bob_resp = bob.get(format!("{}{}", rig.base, dl_url)).send().await.unwrap();
+    assert_eq!(bob_resp.status().as_u16(), 403);
+
+    // Legitimate owner downloads failure log CSV once, second fetch is 404
+    let own_resp = admin.get(format!("{}{}", rig.base, dl_url)).send().await.unwrap();
+    assert_eq!(own_resp.status().as_u16(), 200);
+    let csv_body = own_resp.text().await.unwrap();
+    assert!(csv_body.contains("BROKEN SQL HERE"));
+    let second = admin.get(format!("{}{}", rig.base, dl_url)).send().await.unwrap();
+    assert_eq!(second.status().as_u16(), 404);
+
+    // Verify single-table restore: keep_me has [1, 3, 4], skip_me was NOT created!
+    let (_, skip_cnt) = rig.call(&admin, "db_query", json!({"connId": conn, "sql": "SELECT COUNT(*) FROM sqlite_master WHERE name='skip_me'"})).await;
+    assert_eq!(skip_cnt["rows"], json!([[0]]));
+    let (_, keep_rows) = rig.call(&admin, "db_query", json!({"connId": conn, "sql": "SELECT id FROM keep_me ORDER BY id"})).await;
+    assert_eq!(keep_rows["rows"], json!([[1], [3], [4]]));
+}

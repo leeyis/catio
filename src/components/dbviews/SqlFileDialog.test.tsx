@@ -58,3 +58,15 @@ it('surfaces preparation and terminal errors carried in the real receipt',async(
   show();await choose();fireEvent.click(screen.getByRole('button',{name:'Run (2)'}));await screen.findByText('SQL file changed after preview');expect(screen.queryByText(/Done —/)).toBeNull()
 })
 it('keeps close blocked until the active command returns, and reports cancellation failure',async()=>{let finish!:()=>void;api.run.mockImplementation(()=>new Promise<void>(resolve=>{finish=resolve}));api.cancel.mockRejectedValueOnce(new Error('cancel unavailable'));const view=show();await choose();fireEvent.click(screen.getByRole('button',{name:'Run (2)'}));await waitFor(()=>expect(api.run).toHaveBeenCalledTimes(1));fireEvent.click(screen.getByRole('button',{name:'Cancel run'}));await screen.findByText(/cancel unavailable/);expect(view.close).not.toHaveBeenCalled();const id=api.run.mock.calls[0][0].executionId;await act(async()=>{api.callback?.({executionId:id,status:'done',statementIndex:2,total:2,successCount:2,failureCount:0,affectedRows:3,elapsedMs:10,statementSummary:'',error:null});finish()});await screen.findByText('Done — 2 succeeded, 0 failed');expect(screen.getByRole('button',{name:'Close'})).toBeEnabled();expect(api.run).toHaveBeenCalledTimes(1)})
+it('shows desktop include sandbox notice and web include disabled notice, and exposes failure log export when failures occur',async()=>{
+  api.run.mockImplementation(async(args)=>({executionId:args.executionId,status:'done',statementIndex:2,total:2,successCount:1,failureCount:1,affectedRows:1,elapsedMs:5,statementSummary:'',error:null,failureLog:'file,stmt,error\nfixture.sql,2,syntax error\n'}))
+  const view=show()
+  expect(screen.getByTestId('sqlfile-include-notice')).toHaveTextContent(/SOURCE|\\i/i)
+  await choose()
+  fireEvent.click(screen.getByRole('button',{name:'Run (2)'}))
+  await screen.findByTestId('sqlfile-export-failures')
+  view.unmount()
+  ;(window as unknown as Record<string,unknown>).__CATIO_SERVER__=true
+  show()
+  expect(screen.getByTestId('sqlfile-include-notice')).toHaveTextContent(/disabled/i)
+})

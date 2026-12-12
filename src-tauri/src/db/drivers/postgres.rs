@@ -994,6 +994,105 @@ fn pg_text_value(text: Option<&str>, ty: &tokio_postgres::types::Type) -> Result
     })
 }
 
+fn push_pg_copy_escaped(out: &mut String, text: &str) -> Result<(), DbError> {
+    for ch in text.chars() {
+        match ch {
+            '\0' => {
+                return Err(DbError::QueryFailed(
+                    "PostgreSQL COPY text values cannot contain NUL (0x00) bytes".into(),
+                ));
+            }
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            '\x08' => out.push_str(r"\b"),
+            '\x0c' => out.push_str(r"\f"),
+            '\x0b' => out.push_str(r"\v"),
+            other => out.push(other),
+        }
+    }
+    Ok(())
+}
+
+/// Format rows into 64 KiB `bytes::Bytes` chunks using PostgreSQL COPY TEXT wire format:
+/// `\N` = NULL, empty field = `""`, special control chars escaped, binary cells as `\\x<hex>`.
+pub(crate) fn build_pg_copy_text_chunks(
+    rows: &[Vec<serde_json::Value>],
+    col_count: usize,
+    binary_cells: &[[usize; 2]],
+) -> Result<Vec<bytes::Bytes>, DbError> {
+    use serde_json::Value;
+    const CHUNK_TARGET: usize = 64 * 1024;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binary_set: std::collections::HashSet<[usize; 2]> = binary_cells.iter().copied().collect();
+    let mut chunks = Vec::new();
+    let mut buf = String::with_capacity(CHUNK_TARGET + 1024);
+
+    for (r_idx, row) in rows.iter().enumerate() {
+        for c_idx in 0..col_count {
+            if c_idx > 0 {
+                buf.push('\t');
+            }
+            let val = row.get(c_idx).unwrap_or(&Value::Null);
+            let is_bin = binary_set.contains(&[r_idx, c_idx]);
+            if val.is_null() {
+                buf.push_str(r"\N");
+            } else if is_bin {
+                let hex = crate::db::typed_value::binary_hex(val)?;
+                buf.push_str(r"\\x");
+                buf.push_str(hex);
+            } else {
+                match val {
+                    Value::Bool(b) => buf.push(if *b { 't' } else { 'f' }),
+                    Value::Number(n) => buf.push_str(&n.to_string()),
+                    Value::String(s) => push_pg_copy_escaped(&mut buf, s)?,
+                    Value::Array(_) | Value::Object(_) => {
+                        let serialized = serde_json::to_string(val)
+                            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                        push_pg_copy_escaped(&mut buf, &serialized)?;
+                    }
+                    Value::Null => buf.push_str(r"\N"),
+                }
+            }
+        }
+        buf.push('\n');
+        if buf.len() >= CHUNK_TARGET {
+            chunks.push(bytes::Bytes::from(std::mem::take(&mut buf)));
+            buf = String::with_capacity(CHUNK_TARGET + 1024);
+        }
+    }
+    if !buf.is_empty() {
+        chunks.push(bytes::Bytes::from(buf));
+    }
+    Ok(chunks)
+}
+
+#[cfg(test)]
+mod copy_text_tests {
+    use super::build_pg_copy_text_chunks;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn encodes_null_empty_escaped_and_binary_for_pg_copy() {
+        let rows = vec![
+            vec![json!(1), Value::Null, json!(""), json!("a\tb\nc\\d"), json!("0xdeadbeef")],
+            vec![json!(2), json!(true), json!(false), json!({"k": "v"}), Value::Null],
+        ];
+        let chunks = build_pg_copy_text_chunks(&rows, 5, &[[0, 4]]).unwrap();
+        let combined: String = chunks
+            .iter()
+            .map(|b| std::str::from_utf8(b).unwrap())
+            .collect();
+        assert_eq!(
+            combined,
+            "1\t\\N\t\ta\\tb\\nc\\\\d\t\\\\xdeadbeef\n2\tt\tf\t{\"k\":\"v\"}\t\\N\n"
+        );
+    }
+}
+
 #[async_trait]
 impl Driver for PostgresDriver {
     fn db_type(&self) -> DatabaseType { DatabaseType::Postgres }
@@ -1111,6 +1210,116 @@ impl Driver for PostgresDriver {
             }
             qr
         })
+    }
+
+    async fn copy_in(
+        &self,
+        copy_sql: &str,
+        chunks: Vec<bytes::Bytes>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<u64, DbError> {
+        use futures_util::{pin_mut, SinkExt};
+        if cancel.is_cancelled() {
+            return Err(DbError::Cancelled);
+        }
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let sink = client
+            .copy_in::<_, bytes::Bytes>(copy_sql)
+            .await
+            .map_err(|e| pg_query_err(&e))?;
+        pin_mut!(sink);
+        for chunk in chunks {
+            if cancel.is_cancelled() {
+                drop(sink);
+                return Err(DbError::Cancelled);
+            }
+            if let Err(e) = sink.send(chunk).await {
+                return Err(pg_query_err(&e));
+            }
+        }
+        if cancel.is_cancelled() {
+            drop(sink);
+            return Err(DbError::Cancelled);
+        }
+        sink.finish().await.map_err(|e| pg_query_err(&e))
+    }
+
+    async fn bulk_import(
+        &self,
+        req: &crate::db::driver::BulkImportRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<u64, DbError> {
+        use futures_util::{pin_mut, SinkExt};
+        if cancel.is_cancelled() {
+            return Err(DbError::Cancelled);
+        }
+        if req.columns.is_empty() {
+            return Err(DbError::QueryFailed("No target columns for bulk import".into()));
+        }
+        let tbl = crate::db::dialect::qualified_table(
+            DatabaseType::Postgres,
+            true,
+            req.schema.as_deref(),
+            &req.table,
+        );
+        let cols = req
+            .columns
+            .iter()
+            .map(|c| quote_ident(DatabaseType::Postgres, c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let copy_sql = format!("COPY {tbl} ({cols}) FROM STDIN");
+        let chunks = build_pg_copy_text_chunks(&req.rows, req.columns.len(), &req.binary_cells)?;
+
+        let mut client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let tx = client.transaction().await.map_err(|e| pg_query_err(&e))?;
+        if let Some(ref ddl) = req.create_table_ddl {
+            tx.batch_execute(ddl).await.map_err(|e| pg_query_err(&e))?;
+        } else if req.truncate_first {
+            let del_sql = format!("DELETE FROM {tbl}");
+            tx.execute(del_sql.as_str(), &[])
+                .await
+                .map_err(|e| pg_query_err(&e))?;
+        }
+        let copied = if chunks.is_empty() {
+            0
+        } else {
+            let sink = tx
+                .copy_in::<_, bytes::Bytes>(&copy_sql)
+                .await
+                .map_err(|e| pg_query_err(&e))?;
+            pin_mut!(sink);
+            for chunk in chunks {
+                if cancel.is_cancelled() {
+                    drop(sink);
+                    let _ = tx.rollback().await;
+                    return Err(DbError::Cancelled);
+                }
+                if let Err(e) = sink.send(chunk).await {
+                    return Err(pg_query_err(&e));
+                }
+            }
+            if cancel.is_cancelled() {
+                drop(sink);
+                let _ = tx.rollback().await;
+                return Err(DbError::Cancelled);
+            }
+            sink.finish().await.map_err(|e| pg_query_err(&e))?
+        };
+        if cancel.is_cancelled() {
+            let _ = tx.rollback().await;
+            return Err(DbError::Cancelled);
+        }
+        tx.commit().await.map_err(|e| pg_query_err(&e))?;
+        Ok(copied)
     }
 
     async fn exec_statement_batch(&self, statements: crate::db::driver::StatementBatch) -> Result<u64, DbError> {

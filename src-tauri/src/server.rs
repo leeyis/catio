@@ -1622,7 +1622,15 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
         }
 
         "db_sql_file_preview_bytes" | "db_run_sql_file_bytes" => {
-            crate::server_sql_file::handle(st, &actor.id.to_string(), cmd == "db_run_sql_file_bytes", args).await
+            let user_dir = user_data_dir(st, actor);
+            crate::server_sql_file::handle(
+                st,
+                actor.id,
+                user_dir,
+                cmd == "db_run_sql_file_bytes",
+                args,
+            )
+            .await
         }
         "db_cancel_sql_file" => {
             st.sql_files.cancel(require(&args,"connId")?,require(&args,"executionId")?)?;
@@ -1643,18 +1651,118 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let options: Option<crate::db::table_import::ImportParseOptions> = serde_json::from_value(args.get("parseOptions").cloned().unwrap_or(Value::Null)).map_err(estr)?;
             let fingerprint: Option<String> = serde_json::from_value(args.get("sourceFingerprint").cloned().unwrap_or(Value::Null)).map_err(estr)?;
             if cmd == "db_import_preview_bytes" {
-                return to_json_val(crate::db::write_ops::import_preview_with_options(name, &bytes, options.as_ref())?);
+                let db_type: Option<crate::db::DatabaseType> = serde_json::from_value(args.get("dbType").cloned().unwrap_or(Value::Null)).map_err(estr)?;
+                return to_json_val(crate::db::write_ops::import_preview_with_options_for_db(
+                    name,
+                    &bytes,
+                    options.as_ref(),
+                    db_type,
+                )?);
             }
             let conn_id = require(&args, "connId")?;
             let schema = opt_str(&args, "schema");
             conns.assert_write_allowed(conn_id, "import table", schema).await?;
             let drv = conns.get(conn_id).await.ok_or_else(InvokeError::not_found)?;
             let mappings = from_arg::<Vec<crate::db::table_import::ImportColumnMapping>>(&args, "mappings")?;
-            let result = crate::db::write_ops::import_bytes_reviewed(drv.as_ref(), schema,
-                require(&args, "table")?, name, &bytes, &mappings, require(&args, "mode")?,
+            let target_mode: crate::db::table_import::ImportTargetMode =
+                serde_json::from_value(args.get("targetMode").cloned().filter(|v| !v.is_null()).unwrap_or(json!("existing"))).map_err(estr)?;
+            let create_columns: Option<Vec<crate::db::table_import::InferredColumn>> =
+                serde_json::from_value(args.get("createColumns").cloned().unwrap_or(Value::Null)).map_err(estr)?;
+            let conflict_strategy: crate::db::table_import::ImportConflictStrategy =
+                serde_json::from_value(args.get("conflictStrategy").cloned().filter(|v| !v.is_null()).unwrap_or(json!("abort"))).map_err(estr)?;
+            let conflict_keys: Vec<String> =
+                serde_json::from_value(args.get("conflictKeys").cloned().filter(|v| !v.is_null()).unwrap_or(json!([]))).map_err(estr)?;
+            let continue_on_error = args.get("continueOnError").and_then(Value::as_bool).unwrap_or(false);
+            let operation_id = opt_str(&args, "operationId").map(str::to_string);
+
+            let table = require(&args, "table")?;
+            let user_dir = user_data_dir(st, actor);
+            let sink: Arc<dyn crate::events::EventSink> = Arc::new(
+                crate::server_ws::OwnedWsEventSink::new(st.ws.clone(), actor.id.to_string()),
+            );
+            let op_handle = conns.operations().register(crate::db::task_history::RegisterOperation {
+                operation_id,
+                kind: crate::db::task_history::TaskKind::Import,
+                title: format!("Import {table}"),
+                conn_id: Some(conn_id.to_string()),
+                owner_id: Some(actor.id),
+                history_dir: Some(user_dir.clone()),
+                sink: Some(sink),
+            })?;
+            let op_id = op_handle.operation_id().to_string();
+            let cancel = op_handle.token();
+            let exec_opts = crate::db::write_ops::ImportExecutionOptions {
+                target_mode,
+                create_columns,
+                conflict_strategy,
+                conflict_keys,
+                continue_on_error,
+                operation_id: Some(op_id.clone()),
+            };
+            let progress = |processed: u64, total: u64| {
+                op_handle.report_progress("importing", processed, Some(total), None);
+            };
+            let res = crate::db::write_ops::import_bytes_advanced(
+                drv.as_ref(),
+                schema,
+                table,
+                name,
+                &bytes,
+                &mappings,
+                require(&args, "mode")?,
                 u32_or(&args, "batchSize", 500) as usize,
-                args.get("allowDestructive").and_then(Value::as_bool).unwrap_or(false), options.as_ref(), fingerprint.as_deref()).await?;
-            to_json_val(result)
+                args.get("allowDestructive").and_then(Value::as_bool).unwrap_or(false),
+                options.as_ref(),
+                fingerprint.as_deref(),
+                &exec_opts,
+                cancel,
+                &progress,
+            )
+            .await;
+            match res {
+                Ok(mut summary) => {
+                    summary.operation_id = Some(op_id);
+                    if let Some(ref csv_err) = summary.error_csv_content {
+                        let temp_dir = user_dir.join("export_tmp");
+                        if std::fs::create_dir_all(&temp_dir).is_ok() {
+                            let tmp_path = temp_dir.join(format!(
+                                "import-errors-{}.csv",
+                                crate::db::task_history::generate_csprng_hex_128()
+                            ));
+                            if std::fs::write(&tmp_path, csv_err.as_bytes()).is_ok() {
+                                let token = conns.operations().issue_export_download_token(
+                                    Some(actor.id),
+                                    conn_id.to_string(),
+                                    tmp_path,
+                                    format!("{table}-import-errors.csv"),
+                                    "text/csv; charset=utf-8".to_string(),
+                                    csv_err.len() as u64,
+                                );
+                                summary.error_csv_download_url =
+                                    Some(format!("/api/db/export-download/{token}"));
+                                summary.error_csv_download_token = Some(token);
+                            }
+                        }
+                    }
+                    op_handle.complete(
+                        summary.rows_imported as u64,
+                        Some(summary.total_rows as u64),
+                        Some(bytes.len() as u64),
+                        Some(name.rsplit(['/', '\\']).next().unwrap_or(name).to_string()),
+                        summary.error_csv_download_token.clone(),
+                        summary.error_csv_download_url.clone(),
+                    );
+                    to_json_val(summary)
+                }
+                Err(crate::db::DbError::Cancelled) => {
+                    op_handle.cancel_and_finish(Some("importing".into()), 0, None);
+                    Err(crate::db::DbError::Cancelled.into())
+                }
+                Err(err) => {
+                    op_handle.fail(Some("importing".into()), 0, None, err.to_string());
+                    Err(err.into())
+                }
+            }
         }
         "db_transfer_table" => {
             let source_id = require(&args, "sourceConnId")?;
@@ -2758,6 +2866,23 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             )
             .await?;
             to_json_val(res)
+        }
+
+        // ── WU-14: Import DDL preview, SQL dump table inspection & multi-file SQL ─
+        "db_preview_import_ddl" => {
+            let conn_id = require(&args, "connId")?;
+            let schema = opt_str(&args, "schema");
+            let table = require(&args, "table")?;
+            let columns: Vec<crate::db::table_import::InferredColumn> = from_arg(&args, "columns")?;
+            let ddl = commands::preview_import_ddl_core(conn_id, schema, table, &columns, conns).await?;
+            Ok(Value::String(ddl))
+        }
+        "db_inspect_sql_file_tables_bytes" => {
+            crate::server_sql_file::handle_inspect_tables(st, args).await
+        }
+        "db_run_sql_files_bytes" => {
+            let user_dir = user_data_dir(st, actor);
+            crate::server_sql_file::handle_multi(st, actor.id, user_dir, args).await
         }
 
         other => Err(InvokeError::from(format!("command not exposed over web yet: {other}"))),

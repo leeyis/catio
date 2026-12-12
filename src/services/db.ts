@@ -661,15 +661,35 @@ export async function exportDatabaseSql(args: {
 /** 一对源列→目标列映射（目标为空串=跳过该列）。 */
 export interface ImportColumnMapping { sourceColumn: string; targetColumn: string }
 
+export type ImportEncoding = 'utf-8' | 'gbk' | 'gb18030' | 'utf-16le' | 'shift_jis'
+export type ImportTargetMode = 'existing' | 'createNewTable'
+export type ImportConflictStrategy = 'abort' | 'skip' | 'upsert'
+
+export interface InferredColumn {
+  name: string
+  inferredType: string
+  sqlType: string
+  nullable: boolean
+}
+
+export interface ImportErrorRow {
+  rowNumber: number
+  error: string
+  values: unknown[]
+}
+
 export interface ImportParseOptions {
-  delimiter: string
+  delimiter?: string
   headerRow: number
   dataStartRow: number
   trimValues: boolean
   emptyStringAsNull: boolean
+  encoding?: ImportEncoding | string
+  sheetName?: string
+  endRow?: number
 }
 
-/** 导入文件预览：列 + 样本行（后端按 50 行截断）+ 总行数。 */
+/** 导入文件预览：列 + 样本行（后端按 50 行截断）+ 总行数 + Excel Sheet 清单 + 自动推断列。 */
 export interface ImportPreview {
   /** SHA-256 of source bytes, format and canonical parsing options; not a saved job. */
   sourceFingerprint?: string
@@ -682,14 +702,38 @@ export interface ImportPreview {
   rows: unknown[][]
   totalRows: number
   truncated: boolean
+  sheetNames?: string[]
+  activeSheet?: string
+  inferredColumns?: InferredColumn[]
 }
 
-export interface ImportSummary { rowsImported: number; totalRows: number }
+export interface ImportSummary {
+  rowsImported: number
+  totalRows: number
+  rowsFailed?: number
+  rowsSkipped?: number
+  errorRows?: ImportErrorRow[]
+  errorRowsTruncated?: boolean
+  errorCsvDownloadToken?: string
+  errorCsvDownloadUrl?: string
+  errorCsvContent?: string
+  operationId?: string
+  usedCopy?: boolean
+  createdTable?: boolean
+}
 
 /** 读取并预览导入文件（解析在后端 table_import，纯函数已单测）。 */
-export async function importPreview(filePath: string, parseOptions?: ImportParseOptions): Promise<ImportPreview> {
+export async function importPreview(
+  filePath: string,
+  parseOptions?: ImportParseOptions,
+  dbType?: string,
+): Promise<ImportPreview> {
   if (!isTauri()) throw new Error('importPreview requires the Tauri runtime')
-  return rpc<ImportPreview>('db_import_preview', { filePath, parseOptions })
+  return rpc<ImportPreview>('db_import_preview', {
+    filePath,
+    parseOptions,
+    ...(dbType ? { dbType } : {}),
+  })
 }
 
 /** 按列映射把文件导入目标表。mode: 'append' | 'truncate'。 */
@@ -697,6 +741,9 @@ export async function importTable(args: {
   connId: string; schema?: string; table: string; filePath: string;
   mappings: ImportColumnMapping[]; mode: 'append' | 'truncate'; batchSize?: number;
   allowDestructive?: boolean; parseOptions?: ImportParseOptions; sourceFingerprint?: string;
+  targetMode?: ImportTargetMode; createColumns?: InferredColumn[];
+  conflictStrategy?: ImportConflictStrategy; conflictKeys?: string[];
+  continueOnError?: boolean; operationId?: string;
 }): Promise<ImportSummary> {
   if (!isTauri()) throw new Error('importTable requires the Tauri runtime')
   return rpc<ImportSummary>('db_import_table', args)
@@ -704,14 +751,25 @@ export async function importTable(args: {
 
 /** Browser import sends bounded file bytes to the current authenticated server, never a server path. */
 export interface BrowserImportFile { fileName: string; dataBase64: string }
-export async function importPreviewBytes(file: BrowserImportFile, parseOptions?: ImportParseOptions): Promise<ImportPreview> {
+export async function importPreviewBytes(
+  file: BrowserImportFile,
+  parseOptions?: ImportParseOptions,
+  dbType?: string,
+): Promise<ImportPreview> {
   if (!isServer()) throw new Error('Browser import requires server mode')
-  return rpc<ImportPreview>('db_import_preview_bytes', { ...file, parseOptions })
+  return rpc<ImportPreview>('db_import_preview_bytes', {
+    ...file,
+    parseOptions,
+    ...(dbType ? { dbType } : {}),
+  })
 }
 export async function importTableBytes(args: BrowserImportFile & {
   connId: string; schema?: string; table: string; mappings: ImportColumnMapping[];
   mode: 'append' | 'truncate'; batchSize?: number; allowDestructive?: boolean;
   parseOptions?: ImportParseOptions; sourceFingerprint?: string;
+  targetMode?: ImportTargetMode; createColumns?: InferredColumn[];
+  conflictStrategy?: ImportConflictStrategy; conflictKeys?: string[];
+  continueOnError?: boolean; operationId?: string;
 }): Promise<ImportSummary> {
   if (!isServer()) throw new Error('Browser import requires server mode')
   return rpc<ImportSummary>('db_import_table_bytes', { ...args })
@@ -748,7 +806,14 @@ export async function transferTable(args: {
 import type { SqlFileProgress } from '../components/dbviews/sqlFileRun'
 
 /** SQL 文件预览：文件名 / 大小 / 按目标方言切分后的语句数。 */
-export interface SqlFilePreview { fileName: string; sizeBytes: number; statementCount: number; fingerprint?: string; encoding?: string }
+export interface SqlFilePreview {
+  fileName: string
+  sizeBytes: number
+  statementCount: number
+  fingerprint?: string
+  encoding?: string
+  includedFiles?: string[]
+}
 export interface SqlFileBytes { fileName: string; dataBase64: string }
 export async function sqlFilePreviewBytes(connId: string, file: SqlFileBytes): Promise<SqlFilePreview> {
   if (!isServer()) throw new Error("SQL byte uploads require server mode")
@@ -766,7 +831,9 @@ export async function sqlFilePreview(connId: string, filePath: string): Promise<
  * continueOnError=true 时单句失败继续，否则中止。executionId 由调用方生成，用于取消。
  */
 export async function runSqlFile(args: {
-  executionId: string; connId: string; filePath: string; continueOnError: boolean; expectedFingerprint?: string; webFile?: SqlFileBytes
+  executionId: string; connId: string; filePath: string; continueOnError: boolean;
+  expectedFingerprint?: string; webFile?: SqlFileBytes;
+  selectedTables?: string[]; operationId?: string;
 }): Promise<SqlFileProgress> {
   const {webFile,filePath,...request}=args
   if(isServer()&&!isTauri()) {
@@ -2426,4 +2493,124 @@ export async function transferQueryResult(
   })
   invalidateSchemaCache(req.targetConnId, req.targetSchema ? { schema: req.targetSchema } : {})
   return res
+}
+
+// ---- WU-14: Import DDL preview, SQL dump table inspection & multi-file SQL execution ----
+
+export interface SqlDumpTableInfo {
+  name: string
+  schema?: string
+  createCount: number
+  insertCount: number
+  otherCount: number
+  totalStatements: number
+}
+
+export interface SqlFileTablesInspection {
+  fileName: string
+  totalStatements: number
+  tables: SqlDumpTableInfo[]
+  globalStatements: number
+}
+
+export interface SqlFileFailureEntry {
+  fileName: string
+  statementIndex: number
+  statementSummary: string
+  error: string
+}
+
+export interface SqlFileItemReceipt {
+  fileName: string
+  status: import('../components/dbviews/sqlFileRun').SqlFileStatus
+  total: number
+  successCount: number
+  failureCount: number
+  affectedRows: number
+  elapsedMs: number
+  error: string | null
+}
+
+export interface SqlFilesReceipt {
+  executionId: string
+  operationId?: string
+  status: import('../components/dbviews/sqlFileRun').SqlFileStatus
+  totalFiles: number
+  completedFiles: number
+  totalStatements: number
+  successCount: number
+  failureCount: number
+  affectedRows: number
+  elapsedMs: number
+  fileReceipts: SqlFileItemReceipt[]
+  failures: SqlFileFailureEntry[]
+  failuresTruncated: boolean
+  failureLog?: string
+  failureLogDownloadToken?: string
+  failureLogDownloadUrl?: string
+  error: string | null
+}
+
+export async function previewImportDdl(args: {
+  connId: string
+  schema?: string
+  table: string
+  columns: InferredColumn[]
+}): Promise<string> {
+  if (!isTauri() && !isServer()) {
+    throw new Error('Previewing import CREATE TABLE DDL requires an active backend')
+  }
+  return rpc<string>('db_preview_import_ddl', args)
+}
+
+export async function inspectSqlFileTables(
+  connId: string,
+  filePath: string,
+): Promise<SqlFileTablesInspection> {
+  if (!isTauri()) throw new Error('inspectSqlFileTables requires the Tauri runtime')
+  return rpc<SqlFileTablesInspection>('db_inspect_sql_file_tables', { connId, filePath })
+}
+
+export async function inspectSqlFileTablesBytes(
+  connId: string,
+  file: SqlFileBytes,
+): Promise<SqlFileTablesInspection> {
+  if (!isServer()) throw new Error('inspectSqlFileTablesBytes requires server mode')
+  return rpc<SqlFileTablesInspection>('db_inspect_sql_file_tables_bytes', { connId, ...file })
+}
+
+export async function runSqlFiles(args: {
+  executionId: string
+  connId: string
+  continueOnError: boolean
+  selectedTables?: string[]
+  operationId?: string
+  files: { filePath: string; expectedFingerprint?: string; webFile?: SqlFileBytes }[]
+}): Promise<SqlFilesReceipt> {
+  const { files, ...rest } = args
+  if (isServer() && !isTauri()) {
+    const webFiles = files.map(f => {
+      if (!f.webFile || !f.expectedFingerprint) {
+        throw new Error('Choose and preview every browser SQL file before running')
+      }
+      return {
+        fileName: f.webFile.fileName,
+        dataBase64: f.webFile.dataBase64,
+        expectedFingerprint: f.expectedFingerprint,
+      }
+    })
+    return rpc<SqlFilesReceipt>('db_run_sql_files_bytes', { ...rest, files: webFiles }).finally(
+      () => invalidateSchemaCache(args.connId),
+    )
+  }
+  if (!isTauri()) throw new Error('runSqlFiles requires the Tauri runtime')
+  return rpc<SqlFilesReceipt>('db_run_sql_files', {
+    req: {
+      ...rest,
+      files: files.map(f => ({
+        filePath: f.filePath,
+        ...(f.expectedFingerprint ? { expectedFingerprint: f.expectedFingerprint } : {}),
+      })),
+    },
+  }).finally(() => invalidateSchemaCache(args.connId))
 }

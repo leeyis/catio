@@ -633,3 +633,121 @@ async fn http_table_create_and_alter_enforce_fingerprint_ownership_and_readonly(
         assert_eq!(body["error"], "connection not found", "{cmd}: {body}");
     }
 }
+
+// ── WU-14: Web multi-encoding / create-new-table / continue-on-error CSV download ──
+
+#[tokio::test]
+async fn wu14_web_import_gb18030_create_table_error_csv_download_and_owner_gate() {
+    let (rig, admin) = Rig::start().await;
+    let conn = rig.connection(&admin).await;
+
+    // 1. Preview GB18030 CSV with inferred columns + db_preview_import_ddl
+    let (gb_bytes, _, _) = encoding_rs::GB18030.encode("id,city,amount\n1,杭州𠮷,12.5\n2,深圳,20.0\n");
+    let parse_opts = json!({"delimiter": ",", "headerRow": 1, "dataStartRow": 2, "trimValues": false, "emptyStringAsNull": true, "encoding": "gb18030"});
+    let (st, pv) = rig
+        .call(
+            &admin,
+            "db_import_preview_bytes",
+            json!({"fileName": "cities.csv", "dataBase64": STANDARD.encode(&gb_bytes), "parseOptions": parse_opts, "dbType": "sqlite"}),
+        )
+        .await;
+    assert_eq!(st, 200, "{pv}");
+    assert_eq!(pv["rows"][0][1], "杭州𠮷");
+    let inferred = pv["inferredColumns"].clone();
+    let (st_ddl, ddl) = rig
+        .call(
+            &admin,
+            "db_preview_import_ddl",
+            json!({"connId": conn, "schema": "main", "table": "web_cities", "columns": inferred}),
+        )
+        .await;
+    assert_eq!(st_ddl, 200, "{ddl}");
+    assert!(ddl.as_str().unwrap().contains("CREATE TABLE"));
+
+    // 2. Import with targetMode=createNewTable
+    let (st_imp, imp) = rig
+        .call(
+            &admin,
+            "db_import_table_bytes",
+            json!({
+                "connId": conn,
+                "schema": "main",
+                "table": "web_cities",
+                "fileName": "cities.csv",
+                "dataBase64": STANDARD.encode(&gb_bytes),
+                "mappings": [],
+                "mode": "append",
+                "targetMode": "createNewTable",
+                "createColumns": inferred,
+                "parseOptions": parse_opts,
+                "sourceFingerprint": pv["sourceFingerprint"]
+            }),
+        )
+        .await;
+    assert_eq!(st_imp, 200, "{imp}");
+    assert_eq!(imp["createdTable"], true);
+    assert_eq!(imp["rowsImported"], 2);
+    assert_eq!(
+        rig.sql(&admin, &conn, "SELECT city FROM web_cities ORDER BY id").await["rows"],
+        json!([["杭州𠮷"], ["深圳"]])
+    );
+
+    // 3. continueOnError collects failed rows & issues owner-scoped errorCsvDownloadUrl
+    rig.sql(&admin, &conn, "CREATE TABLE uniq_tbl (id INTEGER PRIMARY KEY, label TEXT)").await;
+    rig.sql(&admin, &conn, "INSERT INTO uniq_tbl VALUES (1, 'seed')").await;
+    let err_csv_src = b"id,label\n1,dup\n2,ok\n";
+    let (st_p2, p2) = rig
+        .call(
+            &admin,
+            "db_import_preview_bytes",
+            json!({"fileName": "err.csv", "dataBase64": STANDARD.encode(err_csv_src)}),
+        )
+        .await;
+    assert_eq!(st_p2, 200);
+    let (st_coe, coe) = rig
+        .call(
+            &admin,
+            "db_import_table_bytes",
+            json!({
+                "connId": conn,
+                "table": "uniq_tbl",
+                "fileName": "err.csv",
+                "dataBase64": STANDARD.encode(err_csv_src),
+                "mappings": [
+                    {"sourceColumn": "id", "targetColumn": "id"},
+                    {"sourceColumn": "label", "targetColumn": "label"}
+                ],
+                "mode": "append",
+                "continueOnError": true,
+                "parseOptions": p2["parseOptions"],
+                "sourceFingerprint": p2["sourceFingerprint"]
+            }),
+        )
+        .await;
+    assert_eq!(st_coe, 200, "{coe}");
+    assert_eq!(coe["rowsImported"], 1);
+    assert_eq!(coe["rowsFailed"], 1);
+    let dl_url = coe["errorCsvDownloadUrl"].as_str().expect("errorCsvDownloadUrl");
+
+    // Non-owner Bob cannot download admin's error CSV or call db_preview_import_ddl on admin's conn
+    let bob = Rig::client();
+    assert_eq!(
+        rig.call(&bob, "auth_register", json!({"username": "wu14-bob", "password": "fixture-only-123"})).await.0,
+        200
+    );
+    let bob_dl = bob.get(format!("{}{}", rig.base, dl_url)).send().await.unwrap();
+    assert_eq!(bob_dl.status().as_u16(), 403);
+    let (st_bob_ddl, _) = rig
+        .call(&bob, "db_preview_import_ddl", json!({"connId": conn, "table": "x", "columns": inferred}))
+        .await;
+    assert_eq!(st_bob_ddl, 400);
+
+    // Admin downloads error CSV once, second attempt is 404
+    let ok_dl = admin.get(format!("{}{}", rig.base, dl_url)).send().await.unwrap();
+    assert_eq!(ok_dl.status().as_u16(), 200);
+    let body = ok_dl.text().await.unwrap();
+    assert!(body.contains("row_number,error,id,label"));
+    assert!(body.contains("dup"));
+    let again = admin.get(format!("{}{}", rig.base, dl_url)).send().await.unwrap();
+    assert_eq!(again.status().as_u16(), 404);
+}

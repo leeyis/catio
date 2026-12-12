@@ -60,4 +60,52 @@ describe('TableImportDialog',()=>{
     fireEvent.click(screen.getByRole('button',{name:'Choose file'}))
     expect(await screen.findByText(/Excel import not supported/)).toBeInTheDocument();expect(importTable).not.toHaveBeenCalled()
   })
+  it('keeps strict 4-step wizard, supports encoding/new-table/conflict/continue-on-error and error CSV export with no second run button',async()=>{
+    dialogOpen.mockResolvedValue('/data/orders_gbk.csv')
+    const basePreview={
+      fileName:'orders_gbk.csv',fileType:'csv',sourceFingerprint:'c'.repeat(64),
+      parseOptions:{delimiter:',',headerRow:1,dataStartRow:2,trimValues:false,emptyStringAsNull:true},
+      sizeBytes:120,columns:['id','amount'],rows:[['1','99.5'],['2','bad']],totalRows:2,truncated:false,
+      inferredColumns:[
+        {name:'id',inferredType:'integer',sqlType:'INTEGER',nullable:false},
+        {name:'amount',inferredType:'text',sqlType:'TEXT',nullable:false},
+      ],
+    }
+    importPreview
+      .mockResolvedValueOnce(basePreview)
+      .mockResolvedValueOnce({...basePreview,sourceFingerprint:'d'.repeat(64),parseOptions:{...basePreview.parseOptions,encoding:'gb18030'}})
+    importTable.mockResolvedValue({
+      rowsImported:1,totalRows:2,rowsFailed:1,rowsSkipped:0,
+      errorRows:[{rowNumber:2,error:'invalid integer',values:['2','bad']}],
+      errorRowsTruncated:false,errorCsvContent:'row_number,error,id,amount\n2,invalid integer,2,bad\n',
+    })
+    wrap(<TableImportDialog connId="c1" schema="public" table="users" onClose={()=>{}} />)
+    // Strictly 4 steps (§0.2B #7)
+    expect(document.querySelectorAll('.db-file-flow-steps li')).toHaveLength(4)
+    fireEvent.click(screen.getByRole('button',{name:'Choose file'}))
+    await screen.findByText('99.5')
+    // Encoding select is rendered in Step 1 and re-previews cleanly with gb18030
+    const encSelect=screen.getByTestId('dbimport-encoding')
+    expect(encSelect).toBeInTheDocument()
+    fireEvent.change(encSelect,{target:{value:'gb18030'}})
+    fireEvent.click(screen.getByRole('button',{name:'Update preview'}))
+    await screen.findByText('99.5')
+    expect(importPreview).toHaveBeenLastCalledWith('/data/orders_gbk.csv',expect.objectContaining({encoding:'gb18030'}))
+    next()
+    // Step 2: switch to Create new table mode -> DDL preview renders, then back to existing with conflict strategy + continue on error
+    fireEvent.click(screen.getByTestId('dbimport-mode-create'))
+    expect(screen.getByTestId('dbimport-new-table-name')).toBeInTheDocument()
+    expect(screen.getByTestId('dbimport-ddl-preview')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('dbimport-mode-existing'))
+    fireEvent.change(screen.getByLabelText('Map id'),{target:{value:'user_id'}})
+    fireEvent.change(screen.getByLabelText('Map amount'),{target:{value:'display_name'}})
+    fireEvent.change(screen.getByTestId('dbimport-conflict-strategy'),{target:{value:'skip'}})
+    fireEvent.click(screen.getByTestId('dbimport-continue-on-error'))
+    next()
+    fireEvent.click(screen.getByTestId('dbimport-run'))
+    await screen.findByTestId('dbimport-export-errors')
+    expect(importTable.mock.calls[0][0]).toMatchObject({conflictStrategy:'skip',continueOnError:true,sourceFingerprint:'d'.repeat(64)})
+    // Step 4 MUST NEVER render a second run button
+    expect(screen.queryByTestId('dbimport-run')).not.toBeInTheDocument()
+  })
 })

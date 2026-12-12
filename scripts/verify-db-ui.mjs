@@ -1379,6 +1379,121 @@ function createRpcHandler() {
           durationMs: 85,
         }
       }
+      // ---- WU-14: Multi-encoding / Create-new-table import & SQL file execution ----
+      case 'db_import_preview_bytes':
+      case 'db_import_preview': {
+        const opts = args.parseOptions || {
+          delimiter: ',',
+          headerRow: 1,
+          dataStartRow: 2,
+          trimValues: false,
+          emptyStringAsNull: true,
+        }
+        return {
+          fileName: args.fileName || 'orders_gb18030.csv',
+          fileType: 'csv',
+          sizeBytes: 128,
+          columns: ['id', 'amount', 'status'],
+          rows: [
+            ['1001', '99.50', 'paid'],
+            ['1002', 'bad_num', 'pending'],
+          ],
+          totalRows: 2,
+          truncated: false,
+          sourceFingerprint: 'e'.repeat(64),
+          parseOptions: opts,
+          inferredColumns: [
+            { name: 'id', inferredType: 'integer', sqlType: 'BIGINT', nullable: false },
+            { name: 'amount', inferredType: 'text', sqlType: 'TEXT', nullable: false },
+            { name: 'status', inferredType: 'text', sqlType: 'TEXT', nullable: false },
+          ],
+        }
+      }
+      case 'db_preview_import_ddl': {
+        const sch = args.schema || 'public'
+        const tbl = args.table || 'orders_gb18030'
+        const cols = Array.isArray(args.columns) ? args.columns : []
+        const body = cols.map(c => `  "${c.name}" ${c.sqlType}${c.nullable ? '' : ' NOT NULL'}`).join(',\n')
+        return `CREATE TABLE "${sch}"."${tbl}" (\n${body}\n);`
+      }
+      case 'db_import_table_bytes':
+      case 'db_import_table': {
+        const token = 'fedcba9876543210fedcba9876543210'
+        return {
+          rowsImported: 1,
+          totalRows: 2,
+          rowsFailed: 1,
+          rowsSkipped: 0,
+          errorRows: [{ rowNumber: 2, error: 'invalid input syntax for type numeric: "bad_num"', values: ['1002', 'bad_num', 'pending'] }],
+          errorRowsTruncated: false,
+          errorCsvDownloadToken: token,
+          errorCsvDownloadUrl: `/api/db/export-download/${token}`,
+          errorCsvContent: 'row_number,error,id,amount,status\r\n2,"invalid input syntax",1002,bad_num,pending\r\n',
+          operationId: args.operationId || 'op_mock_import_01',
+          usedCopy: false,
+          createdTable: args.targetMode === 'createNewTable',
+        }
+      }
+      case 'db_sql_file_preview_bytes':
+      case 'db_sql_file_preview':
+        return {
+          fileName: args.fileName || 'restore_dump.sql',
+          sizeBytes: 256,
+          statementCount: 3,
+          fingerprint: 'f'.repeat(64),
+          encoding: 'UTF-8',
+          includedFiles: [],
+        }
+      case 'db_inspect_sql_file_tables_bytes':
+      case 'db_inspect_sql_file_tables':
+        return {
+          fileName: args.fileName || 'restore_dump.sql',
+          totalStatements: 3,
+          globalStatements: 0,
+          tables: [
+            { name: 'orders', schema: 'public', createCount: 1, insertCount: 1, otherCount: 0, totalStatements: 2 },
+            { name: 'customers', schema: 'public', createCount: 0, insertCount: 1, otherCount: 0, totalStatements: 1 },
+          ],
+        }
+      case 'db_run_sql_file_bytes':
+      case 'db_run_sql_file': {
+        const execId = args.executionId || args.req?.executionId || 'sql-mock-1'
+        const token = 'abcdef0123456789abcdef0123456789'
+        return {
+          executionId: execId,
+          status: 'done',
+          statementIndex: 3,
+          total: 3,
+          successCount: 2,
+          failureCount: 1,
+          affectedRows: 2,
+          elapsedMs: 14,
+          statementSummary: 'INSERT INTO public.orders ...',
+          failureLog: 'file,statement_index,statement_summary,error\r\nrestore_dump.sql,3,"INSERT INTO bad",relation does not exist\r\n',
+          failureLogDownloadToken: token,
+          failureLogDownloadUrl: `/api/db/export-download/${token}`,
+          error: null,
+        }
+      }
+      case 'db_run_sql_files_bytes':
+      case 'db_run_sql_files': {
+        const execId = args.executionId || args.req?.executionId || 'sql-batch-1'
+        return {
+          executionId: execId,
+          status: 'done',
+          totalFiles: 2,
+          completedFiles: 2,
+          totalStatements: 4,
+          successCount: 4,
+          failureCount: 0,
+          affectedRows: 4,
+          elapsedMs: 22,
+          fileReceipts: [],
+          failures: [],
+          failuresTruncated: false,
+          error: null,
+        }
+      }
       default:
         return null
     }
@@ -4200,6 +4315,147 @@ async function runThemeViewportPass({ browser, baseUrl, mode, suite, theme, view
       }
       await page.locator('[data-testid="query-result-transfer-modal"] button:has(svg[data-icon="x"])').first().click()
       await page.waitForSelector('[data-testid="query-result-transfer-modal"]', { state: 'hidden', timeout: 5000 })
+    }
+
+    // Step 3k (wave2-io · WU-14): Verify WU-14 4-step TableImportDialog (encoding/new-table DDL/conflict/SAVEPOINT/error CSV)
+    // and SqlFileDialog (Web include-disabled notice / table restore / failure log export) across themes & viewports.
+    const runWave2Io = suite === 'wave2-io' || suite === 'wave2' || suite === 'all'
+    if (runWave2Io) {
+      // ① Return to public.orders DataGrid and open TableImportDialog
+      await page.locator('[data-testid="wbtab-table:public.orders"]').click()
+      const dataSubtab = page.locator('button[role="tab"]', { hasText: /^数据$|^Data$/ }).first()
+      if ((await dataSubtab.count()) > 0 && (await dataSubtab.isVisible())) {
+        await dataSubtab.click()
+      }
+      await page.waitForSelector('[data-testid="grid-row"]', { timeout: 5000 })
+      const importBtn = page.locator('button', { hasText: /^导入$|^Import$/ }).first()
+      await importBtn.waitFor({ state: 'visible', timeout: 5000 })
+      await importBtn.click()
+      await page.waitForSelector('.db-file-flow', { state: 'visible', timeout: 5000 })
+
+      // Assert §0.2B #7: strictly 4 steps in TableImportDialog
+      const stepCount = await page.locator('.db-file-flow-steps li').count()
+      if (stepCount !== 4) {
+        allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-io:import-steps] §0.2B #7 violation: expected 4 wizard steps, got ${stepCount}`)
+      }
+
+      if (mode === 'server') {
+        // Upload sample CSV into Step 1 and verify encoding + delimiter <select> arrows & checkboxes
+        await page.locator('[data-testid="browser-import-file"]').setInputFiles({
+          name: 'orders_gb18030.csv',
+          mimeType: 'text/csv',
+          buffer: Buffer.from('id,amount,status\n1001,99.50,paid\n1002,bad_num,pending\n', 'utf8'),
+        })
+        await page.waitForSelector('[data-testid="dbimport-encoding"]', { state: 'visible', timeout: 5000 })
+        await page.locator('[data-testid="dbimport-encoding"]').selectOption('gb18030')
+        await page.locator('.db-file-flow button', { hasText: /更新预览|Update preview/ }).click()
+        await page.waitForSelector('.db-file-flow table', { state: 'visible', timeout: 5000 })
+
+        const step1Inv = await evaluateUiInvariants(page, {
+          theme,
+          expectModal: true,
+          expectCheckbox: true,
+          expectEngineGlyph: false,
+          expectSelects: true,
+          expectConnRows: true,
+        })
+        allFailures.push(...step1Inv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-io:import-step1] ${f}`))
+        agg.selectArrowsMissing += step1Inv.metrics.selectArrowsMissing
+        agg.fallbackIcons += step1Inv.metrics.fallbackIcons
+        agg.leftStripes += step1Inv.metrics.leftStripes
+        agg.wcagFailures += step1Inv.metrics.wcagFailures
+
+        // Step 2: Check Create New Table inferred DDL preview, then switch back to Existing + conflict strategy + continue-on-error
+        await page.locator('[data-testid="dbflow-next"]').click()
+        await page.waitForSelector('[data-testid="dbimport-mode-create"]', { state: 'visible', timeout: 5000 })
+        await page.locator('[data-testid="dbimport-mode-create"]').click()
+        await page.waitForSelector('[data-testid="dbimport-ddl-preview"]', { state: 'visible', timeout: 5000 })
+        const ddlText = (await page.locator('[data-testid="dbimport-ddl-preview"]').textContent()) || ''
+        if (!ddlText.includes('CREATE TABLE')) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-io:import-ddl] missing CREATE TABLE in DDL preview: ${ddlText}`)
+        }
+        await page.locator('[data-testid="dbimport-mode-existing"]').click()
+        await page.waitForSelector('[data-testid="dbimport-conflict-strategy"]', { state: 'visible', timeout: 5000 })
+        await page.locator('[data-testid="dbimport-conflict-strategy"]').selectOption('skip')
+        await page.locator('[data-testid="dbimport-continue-on-error"]').check()
+
+        const step2Inv = await evaluateUiInvariants(page, {
+          theme,
+          expectModal: true,
+          expectCheckbox: true,
+          expectEngineGlyph: false,
+          expectSelects: true,
+          expectConnRows: true,
+        })
+        allFailures.push(...step2Inv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-io:import-step2] ${f}`))
+        agg.selectArrowsMissing += step2Inv.metrics.selectArrowsMissing
+        agg.fallbackIcons += step2Inv.metrics.fallbackIcons
+        agg.leftStripes += step2Inv.metrics.leftStripes
+        agg.wcagFailures += step2Inv.metrics.wcagFailures
+
+        if (screenshotsDir && viewport.width === 1440) {
+          fs.mkdirSync(screenshotsDir, { recursive: true })
+          await page.screenshot({ path: path.join(screenshotsDir, `wu14-${mode}-${theme}-import-step2.png`), animations: 'disabled' })
+        }
+
+        // Step 3 (Review) -> Execute -> Step 4 (Receipt with error CSV export and NO second run button)
+        await page.locator('[data-testid="dbflow-next"]').click()
+        await page.waitForSelector('[data-testid="dbimport-review"]', { state: 'visible', timeout: 5000 })
+        await page.locator('[data-testid="dbimport-run"]').click()
+        await page.waitForSelector('[data-testid="dbimport-export-errors"]', { state: 'visible', timeout: 5000 })
+        const secondRunBtns = await page.locator('[data-testid="dbimport-run"]').count()
+        if (secondRunBtns > 0) {
+          allFailures.push(`[${theme}/${viewport.width}x${viewport.height}/wave2-io:import-receipt] §0.2B #7 violation: Step 4 rendered ${secondRunBtns} execute button(s)`)
+        }
+      }
+
+      await page.locator('.db-file-flow-header button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('.db-file-flow', { state: 'hidden', timeout: 5000 })
+
+      // ② Open SqlFileDialog from SQL Console More menu
+      await page.locator('[data-testid^="wbtab-sql:"]').first().click()
+      const moreActionsBtn = page.locator('button[aria-label="更多操作"], button[aria-label="More actions"]').first()
+      await moreActionsBtn.waitFor({ state: 'visible', timeout: 5000 })
+      await moreActionsBtn.click()
+      await page.waitForSelector('[data-testid="sql-run-file"]', { state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="sql-run-file"]').click()
+      await page.waitForSelector('[data-testid="sqlfile-dialog"]', { state: 'visible', timeout: 5000 })
+      await page.waitForSelector('[data-testid="sqlfile-include-notice"]', { state: 'visible', timeout: 5000 })
+
+      if (mode === 'server') {
+        await page.locator('[data-testid="browser-sql-file"]').setInputFiles({
+          name: 'restore_dump.sql',
+          mimeType: 'application/sql',
+          buffer: Buffer.from('CREATE TABLE public.orders(id BIGINT);\nINSERT INTO public.orders VALUES (1);\nINSERT INTO public.customers VALUES (1);\n', 'utf8'),
+        })
+        await page.waitForSelector('[data-testid="sqlfile-table-restore"]', { state: 'visible', timeout: 5000 })
+
+        const sqlFileInv = await evaluateUiInvariants(page, {
+          theme,
+          expectModal: true,
+          expectCheckbox: true,
+          expectEngineGlyph: false,
+          expectSelects: false,
+          expectConnRows: true,
+        })
+        allFailures.push(...sqlFileInv.failures.map(f => `[${theme}/${viewport.width}x${viewport.height}/wave2-io:sqlfile] ${f}`))
+        agg.selectArrowsMissing += sqlFileInv.metrics.selectArrowsMissing
+        agg.fallbackIcons += sqlFileInv.metrics.fallbackIcons
+        agg.leftStripes += sqlFileInv.metrics.leftStripes
+        agg.wcagFailures += sqlFileInv.metrics.wcagFailures
+
+        if (screenshotsDir && viewport.width === 1440) {
+          fs.mkdirSync(screenshotsDir, { recursive: true })
+          await page.screenshot({ path: path.join(screenshotsDir, `wu14-${mode}-${theme}-sqlfile.png`), animations: 'disabled' })
+        }
+
+        // Execute and verify failure log export button appears
+        await page.locator('[data-testid="sqlfile-dialog"] button:has(svg[data-icon="play"])').first().click()
+        await page.waitForSelector('[data-testid="sqlfile-export-failures"]', { state: 'visible', timeout: 5000 })
+      }
+
+      await page.locator('[data-testid="sqlfile-dialog"] button:has(svg[data-icon="x"])').first().click()
+      await page.waitForSelector('[data-testid="sqlfile-dialog"]', { state: 'hidden', timeout: 5000 })
     }
 
     // Assertion #9 base hook: TitleBar never contains a search input

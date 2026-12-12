@@ -773,6 +773,53 @@ impl Driver for GuardedDriver {
         self.inner.list_extended_objects(schema).await
     }
 
+    async fn copy_in(
+        &self,
+        copy_sql: &str,
+        chunks: Vec<bytes::Bytes>,
+        cancel: CancellationToken,
+    ) -> Result<u64, DbError> {
+        self.safety
+            .assert_write_allowed("COPY FROM STDIN", None)?;
+        if let Some(secs) = self.safety.config().write_timeout_secs.filter(|s| *s > 0) {
+            tokio::time::timeout(
+                Duration::from_secs(secs),
+                self.inner.copy_in(copy_sql, chunks, cancel),
+            )
+            .await
+            .map_err(|_| {
+                DbError::WriteTimeoutUnknownOutcome(format!(
+                    "COPY FROM STDIN timed out after {secs}s; outcome is unknown — verify database state before retrying"
+                ))
+            })?
+        } else {
+            self.inner.copy_in(copy_sql, chunks, cancel).await
+        }
+    }
+
+    async fn bulk_import(
+        &self,
+        req: &crate::db::driver::BulkImportRequest,
+        cancel: CancellationToken,
+    ) -> Result<u64, DbError> {
+        self.safety
+            .assert_write_allowed("bulk import", req.schema.as_deref())?;
+        if let Some(secs) = self.safety.config().write_timeout_secs.filter(|s| *s > 0) {
+            tokio::time::timeout(
+                Duration::from_secs(secs),
+                self.inner.bulk_import(req, cancel),
+            )
+            .await
+            .map_err(|_| {
+                DbError::WriteTimeoutUnknownOutcome(format!(
+                    "bulk import timed out after {secs}s; outcome is unknown — verify database state before retrying"
+                ))
+            })?
+        } else {
+            self.inner.bulk_import(req, cancel).await
+        }
+    }
+
     async fn begin_read_only_snapshot(
         &self,
         cancel: CancellationToken,

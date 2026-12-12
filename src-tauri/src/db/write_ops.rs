@@ -470,21 +470,67 @@ pub async fn execute_conditional_update(
 }
 
 pub fn import_preview(file_name: &str, bytes: &[u8]) -> Result<ImportPreview, DbError> {
-    import_preview_with_options(file_name, bytes, None)
+    import_preview_with_options_for_db(file_name, bytes, None, None)
 }
-pub fn import_preview_with_options(file_name: &str, bytes: &[u8], options: Option<&ti::ImportParseOptions>) -> Result<ImportPreview, DbError> {
+pub fn import_preview_with_options(
+    file_name: &str,
+    bytes: &[u8],
+    options: Option<&ti::ImportParseOptions>,
+) -> Result<ImportPreview, DbError> {
+    import_preview_with_options_for_db(file_name, bytes, options, None)
+}
+pub fn import_preview_with_options_for_db(
+    file_name: &str,
+    bytes: &[u8],
+    options: Option<&ti::ImportParseOptions>,
+    db_type: Option<DatabaseType>,
+) -> Result<ImportPreview, DbError> {
     ti::check_import_size(bytes.len()).map_err(DbError::QueryFailed)?;
     let kind = ti::import_file_kind(file_name).map_err(DbError::QueryFailed)?;
-    let parsed = ti::parse_import_bytes_with_options(kind, bytes, ti::DEFAULT_PREVIEW_LIMIT, options).map_err(DbError::QueryFailed)?;
+    let sample_limit = ti::TYPE_INFERENCE_SAMPLE_ROWS.max(ti::DEFAULT_PREVIEW_LIMIT);
+    let mut detailed = ti::parse_import_bytes_detailed(kind, bytes, sample_limit, options)
+        .map_err(DbError::QueryFailed)?;
+    let inferred = ti::infer_columns_from_sample(
+        db_type.unwrap_or(DatabaseType::Postgres),
+        &detailed.file.columns,
+        &detailed.file.rows,
+    );
+    detailed.file.rows.truncate(ti::DEFAULT_PREVIEW_LIMIT);
+    if let Some(ref mut bins) = detailed.file.binary_cells {
+        bins.retain(|[r, _]| *r < detailed.file.rows.len());
+    }
     Ok(ImportPreview {
         parse_options: ti::resolve_import_options(kind, options).map_err(DbError::QueryFailed)?,
-        source_fingerprint: ti::import_fingerprint(kind, bytes, options).map_err(DbError::QueryFailed)?,
-        binary_cells: parsed.binary_cells,
-        file_name: file_name.rsplit(['/', '\\']).next().unwrap_or(file_name).to_string(),
-        file_type: kind.label().to_string(), size_bytes: bytes.len() as u64,
-        truncated: parsed.rows.len() < parsed.total_rows,
-        columns: parsed.columns, rows: parsed.rows, total_rows: parsed.total_rows,
+        source_fingerprint: ti::import_fingerprint(kind, bytes, options)
+            .map_err(DbError::QueryFailed)?,
+        binary_cells: detailed.file.binary_cells,
+        file_name: file_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(file_name)
+            .to_string(),
+        file_type: kind.label().to_string(),
+        size_bytes: bytes.len() as u64,
+        truncated: detailed.file.rows.len() < detailed.file.total_rows,
+        columns: detailed.file.columns,
+        rows: detailed.file.rows,
+        total_rows: detailed.file.total_rows,
+        sheet_names: detailed.sheet_names,
+        active_sheet: detailed.active_sheet,
+        inferred_columns: Some(inferred),
     })
+}
+
+/// Advanced WU-14 import execution controls (new table auto-inference, conflict strategy,
+/// continue-on-error with PG SAVEPOINT isolation, and WU-13 cancellation).
+#[derive(Debug, Clone, Default)]
+pub struct ImportExecutionOptions {
+    pub target_mode: ti::ImportTargetMode,
+    pub create_columns: Option<Vec<ti::InferredColumn>>,
+    pub conflict_strategy: ti::ImportConflictStrategy,
+    pub conflict_keys: Vec<String>,
+    pub continue_on_error: bool,
+    pub operation_id: Option<String>,
 }
 
 /// Replacement uses DELETE, not MySQL TRUNCATE (which implicitly commits). Identity
@@ -511,43 +557,768 @@ pub async fn import_bytes_reviewed(
     mappings: &[ImportColumnMapping], mode: &str, batch_size: usize, allow_destructive: bool,
     options: Option<&ti::ImportParseOptions>, source_fingerprint: Option<&str>,
 ) -> Result<ImportSummary, DbError> {
+    import_bytes_advanced(
+        driver,
+        schema,
+        table,
+        file_name,
+        bytes,
+        mappings,
+        mode,
+        batch_size,
+        allow_destructive,
+        options,
+        source_fingerprint,
+        &ImportExecutionOptions::default(),
+        tokio_util::sync::CancellationToken::new(),
+        &|_, _| {},
+    )
+    .await
+}
+
+fn engine_supports_savepoints(db: DatabaseType) -> bool {
+    matches!(
+        db,
+        DatabaseType::Postgres | DatabaseType::Sqlite | DatabaseType::Mysql
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn import_bytes_advanced(
+    driver: &dyn Driver,
+    schema: Option<&str>,
+    table: &str,
+    file_name: &str,
+    bytes: &[u8],
+    mappings: &[ImportColumnMapping],
+    mode: &str,
+    batch_size: usize,
+    allow_destructive: bool,
+    options: Option<&ti::ImportParseOptions>,
+    source_fingerprint: Option<&str>,
+    exec_opts: &ImportExecutionOptions,
+    cancel: tokio_util::sync::CancellationToken,
+    progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Result<ImportSummary, DbError> {
+    use crate::db::driver::BulkImportRequest;
+    use crate::db::query_session::TransactionAction;
+    use std::collections::HashSet;
+
+    if cancel.is_cancelled() {
+        return Err(DbError::Cancelled);
+    }
     sql_writer(driver)?;
     if !matches!(mode, "append" | "truncate") {
         return Err(DbError::QueryFailed("Import mode must be append or truncate".into()));
     }
-    if mode == "truncate" && !allow_destructive {
+    if mode == "truncate" && exec_opts.target_mode == ti::ImportTargetMode::Existing && !allow_destructive {
         return Err(DbError::QueryFailed("Replacing table data requires explicit confirmation".into()));
     }
     ti::check_import_size(bytes.len()).map_err(DbError::QueryFailed)?;
     let kind = ti::import_file_kind(file_name).map_err(DbError::QueryFailed)?;
     if options.is_some() && source_fingerprint.is_none() {
-        return Err(DbError::QueryFailed("Parsing options require a preview fingerprint; preview and review before importing".into()));
+        return Err(DbError::QueryFailed(
+            "Parsing options require a preview fingerprint; preview and review before importing".into(),
+        ));
     }
     let fingerprint = ti::import_fingerprint(kind, bytes, options).map_err(DbError::QueryFailed)?;
-    if source_fingerprint.is_some_and(|expected| expected != fingerprint) {
-        return Err(DbError::QueryFailed("Import source or parsing options changed after preview; no write was sent. Preview and review again.".into()));
-    }
-    let parsed = ti::parse_import_bytes_with_options(kind, bytes, usize::MAX, options).map_err(DbError::QueryFailed)?;
-    let total_rows = parsed.total_rows;
-    let schema = schema.filter(|s| !s.trim().is_empty());
-    let batches = ti::build_import_insert_batches(driver.db_type(), true, schema, table, &parsed,
-        mappings, batch_size.clamp(1, 1000)).map_err(DbError::QueryFailed)?;
-    if driver.capabilities().transactions { driver.ensure_atomic_table(schema, table).await?; }
-    // Parse and map first, then compose the replacement in the same physical transaction.
-    let mut statements = Vec::with_capacity(batches.len() + 1);
-    if mode == "truncate" { statements.push(replacement_sql(driver, schema, table)?); }
-    statements.extend(batches.iter().map(|b| b.sql.clone()));
-    if driver.capabilities().transactions {
-        driver.exec_batch(&statements).await?;
-    } else {
-        let mut imported = 0;
-        for batch in batches {
-            driver.query(&batch.sql, 0).await.map_err(|e| DbError::QueryFailed(format!(
-                "Import stopped after {imported} committed rows (non-transactional engine): {e}")))?;
-            imported += batch.row_count;
+    if let Some(expected) = source_fingerprint {
+        if expected != fingerprint {
+            return Err(DbError::FingerprintMismatch {
+                expected: expected.to_string(),
+                actual: fingerprint,
+            });
         }
     }
-    Ok(ImportSummary { rows_imported: total_rows, total_rows })
+    if cancel.is_cancelled() {
+        return Err(DbError::Cancelled);
+    }
+
+    let parsed = ti::parse_import_bytes_with_options(kind, bytes, usize::MAX, options)
+        .map_err(DbError::QueryFailed)?;
+    let total_rows = parsed.total_rows;
+    let schema = schema.filter(|s| !s.trim().is_empty());
+    let batch = batch_size.clamp(1, 1000);
+
+    // Resolve create-new-table DDL & effective column mappings.
+    let (create_ddl, effective_mappings): (Option<String>, Vec<ImportColumnMapping>) =
+        if exec_opts.target_mode == ti::ImportTargetMode::CreateNewTable {
+            let inferred_cols = match exec_opts.create_columns.as_ref().filter(|c| !c.is_empty()) {
+                Some(custom) => custom.clone(),
+                None => ti::infer_columns_from_sample(driver.db_type(), &parsed.columns, &parsed.rows),
+            };
+            let ddl = ti::build_inferred_create_table_ddl(
+                driver.db_type(),
+                true,
+                schema,
+                table,
+                &inferred_cols,
+            )
+            .map_err(DbError::QueryFailed)?;
+            let eff_map = if !mappings.is_empty() {
+                mappings.to_vec()
+            } else {
+                parsed
+                    .columns
+                    .iter()
+                    .zip(inferred_cols.iter())
+                    .map(|(src, dst)| ImportColumnMapping {
+                        source_column: src.clone(),
+                        target_column: dst.name.clone(),
+                    })
+                    .collect()
+            };
+            (Some(ddl), eff_map)
+        } else {
+            (None, mappings.to_vec())
+        };
+
+    let mapped = ti::mapping_indexes(&parsed, &effective_mappings).map_err(DbError::QueryFailed)?;
+    let target_columns: Vec<String> = mapped.iter().map(|(_, t)| t.clone()).collect();
+    let binary_set: HashSet<[usize; 2]> = parsed
+        .binary_cells
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .collect();
+
+    // Auto-resolve PK conflict keys for Upsert when caller omitted explicit keys on an existing table.
+    let mut conflict_keys = exec_opts.conflict_keys.clone();
+    if exec_opts.conflict_strategy == ti::ImportConflictStrategy::Upsert
+        && conflict_keys.is_empty()
+        && exec_opts.target_mode == ti::ImportTargetMode::Existing
+    {
+        if let Ok(st) = driver.table_structure(schema.unwrap_or(""), table).await {
+            conflict_keys = st
+                .columns
+                .into_iter()
+                .filter(|c| c.key == "PK" && target_columns.iter().any(|tc| tc == &c.name))
+                .map(|c| c.name)
+                .collect();
+        }
+    }
+
+    if create_ddl.is_none() && driver.capabilities().transactions {
+        driver.ensure_atomic_table(schema, table).await?;
+    }
+
+    let truncate_existing = mode == "truncate" && create_ddl.is_none();
+
+    // ── Path A: PostgreSQL native COPY FROM STDIN fast path ──────────────────
+    if driver.db_type() == DatabaseType::Postgres
+        && exec_opts.conflict_strategy == ti::ImportConflictStrategy::Abort
+        && !exec_opts.continue_on_error
+    {
+        let mut projected_rows = Vec::with_capacity(parsed.rows.len());
+        let mut projected_binary = Vec::new();
+        for (r_idx, row) in parsed.rows.iter().enumerate() {
+            let mut out_row = Vec::with_capacity(mapped.len());
+            for (new_c, (src_c, _)) in mapped.iter().enumerate() {
+                if binary_set.contains(&[r_idx, *src_c]) {
+                    projected_binary.push([r_idx, new_c]);
+                }
+                out_row.push(row.get(*src_c).cloned().unwrap_or(serde_json::Value::Null));
+            }
+            projected_rows.push(out_row);
+        }
+        let bulk_req = BulkImportRequest {
+            schema: schema.map(str::to_string),
+            table: table.to_string(),
+            columns: target_columns.clone(),
+            truncate_first: truncate_existing,
+            create_table_ddl: create_ddl.clone(),
+            rows: projected_rows,
+            binary_cells: projected_binary,
+        };
+        match driver.bulk_import(&bulk_req, cancel.clone()).await {
+            Ok(copied) => {
+                progress(copied, total_rows as u64);
+                return Ok(ImportSummary {
+                    rows_imported: copied as usize,
+                    total_rows,
+                    rows_failed: 0,
+                    rows_skipped: 0,
+                    error_rows: Vec::new(),
+                    error_rows_truncated: false,
+                    error_csv_download_token: None,
+                    error_csv_download_url: None,
+                    error_csv_content: None,
+                    operation_id: exec_opts.operation_id.clone(),
+                    used_copy: true,
+                    created_table: create_ddl.is_some(),
+                });
+            }
+            Err(DbError::Unsupported(_)) => {
+                // Fall back to standard SQL batches (e.g. stub driver in unit tests).
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    // ── Path B: `continue_on_error` with PG/SQLite/MySQL SAVEPOINT isolation ─
+    if exec_opts.continue_on_error {
+        // Validate conflict strategy & build check up front before touching target.
+        if !parsed.rows.is_empty() {
+            let probe = [(0usize, &parsed.rows[0])];
+            ti::build_import_statement_for_rows(
+                driver.db_type(),
+                true,
+                schema,
+                table,
+                &mapped,
+                &probe,
+                &binary_set,
+                exec_opts.conflict_strategy,
+                &conflict_keys,
+            )
+            .map_err(DbError::QueryFailed)?;
+        }
+
+        let use_savepoints =
+            engine_supports_savepoints(driver.db_type()) && driver.capabilities().transactions;
+        let forked = if use_savepoints {
+            match driver.fork_query_session().await {
+                Ok(sess) => Some(sess),
+                Err(DbError::Unsupported(_)) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+
+        let mut collector = ti::ImportErrorCollector::new(ti::MAX_IMPORT_ERROR_ROWS);
+        let mut rows_imported = 0usize;
+        let mut rows_skipped = 0usize;
+        let mut processed = 0u64;
+
+        if let Some(session) = forked {
+            session
+                .transaction_command(TransactionAction::Begin, cancel.clone())
+                .await?;
+            let run_res = async {
+                if let Some(ref ddl) = create_ddl {
+                    session
+                        .query_cancellable(ddl, 0, None, cancel.clone())
+                        .await?;
+                } else if truncate_existing {
+                    let del = replacement_sql(driver, schema, table)?;
+                    session
+                        .query_cancellable(&del, 0, None, cancel.clone())
+                        .await?;
+                }
+
+                for (batch_idx, chunk) in parsed.rows.chunks(batch).enumerate() {
+                    if cancel.is_cancelled() {
+                        return Err(DbError::Cancelled);
+                    }
+                    let indexed: Vec<(usize, &Vec<serde_json::Value>)> = chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(off, r)| (batch_idx * batch + off, r))
+                        .collect();
+                    let batch_sql = ti::build_import_statement_for_rows(
+                        driver.db_type(),
+                        true,
+                        schema,
+                        table,
+                        &mapped,
+                        &indexed,
+                        &binary_set,
+                        exec_opts.conflict_strategy,
+                        &conflict_keys,
+                    )
+                    .map_err(DbError::QueryFailed)?;
+
+                    let sp_batch = format!("catio_imp_b_{batch_idx}");
+                    session
+                        .query_cancellable(&format!("SAVEPOINT {sp_batch}"), 0, None, cancel.clone())
+                        .await?;
+
+                    match session
+                        .query_cancellable(&batch_sql, 0, None, cancel.clone())
+                        .await
+                    {
+                        Ok(qr) => {
+                            let _ = session
+                                .query_cancellable(
+                                    &format!("RELEASE SAVEPOINT {sp_batch}"),
+                                    0,
+                                    None,
+                                    cancel.clone(),
+                                )
+                                .await;
+                            let written = if exec_opts.conflict_strategy == ti::ImportConflictStrategy::Skip {
+                                let aff = qr.rows_affected.unwrap_or(chunk.len() as u64) as usize;
+                                rows_skipped += chunk.len().saturating_sub(aff);
+                                aff.min(chunk.len())
+                            } else {
+                                chunk.len()
+                            };
+                            rows_imported += written;
+                            processed += chunk.len() as u64;
+                            progress(processed, total_rows as u64);
+                        }
+                        Err(err) => {
+                            if cancel.is_cancelled()
+                                || matches!(err, DbError::Cancelled | DbError::ReadOnlyBlocked { .. })
+                            {
+                                return Err(err);
+                            }
+                            session
+                                .query_cancellable(
+                                    &format!("ROLLBACK TO SAVEPOINT {sp_batch}"),
+                                    0,
+                                    None,
+                                    cancel.clone(),
+                                )
+                                .await?;
+                            let _ = session
+                                .query_cancellable(
+                                    &format!("RELEASE SAVEPOINT {sp_batch}"),
+                                    0,
+                                    None,
+                                    cancel.clone(),
+                                )
+                                .await;
+
+                            // Isolate each row in the failing batch with its own SAVEPOINT so valid
+                            // rows succeed and PostgreSQL never hits 25P02 aborted transaction state.
+                            for (orig_row_idx, row) in indexed {
+                                if cancel.is_cancelled() {
+                                    return Err(DbError::Cancelled);
+                                }
+                                let single_sql = match ti::build_import_statement_for_rows(
+                                    driver.db_type(),
+                                    true,
+                                    schema,
+                                    table,
+                                    &mapped,
+                                    &[(orig_row_idx, row)],
+                                    &binary_set,
+                                    exec_opts.conflict_strategy,
+                                    &conflict_keys,
+                                ) {
+                                    Ok(s) => s,
+                                    Err(msg) => {
+                                        collector.push(orig_row_idx + 1, msg, row.clone());
+                                        processed += 1;
+                                        continue;
+                                    }
+                                };
+                                let sp_row = format!("catio_imp_r_{orig_row_idx}");
+                                session
+                                    .query_cancellable(
+                                        &format!("SAVEPOINT {sp_row}"),
+                                        0,
+                                        None,
+                                        cancel.clone(),
+                                    )
+                                    .await?;
+                                match session
+                                    .query_cancellable(&single_sql, 0, None, cancel.clone())
+                                    .await
+                                {
+                                    Ok(qr) => {
+                                        let _ = session
+                                            .query_cancellable(
+                                                &format!("RELEASE SAVEPOINT {sp_row}"),
+                                                0,
+                                                None,
+                                                cancel.clone(),
+                                            )
+                                            .await;
+                                        if exec_opts.conflict_strategy
+                                            == ti::ImportConflictStrategy::Skip
+                                            && qr.rows_affected == Some(0)
+                                        {
+                                            rows_skipped += 1;
+                                        } else {
+                                            rows_imported += 1;
+                                        }
+                                    }
+                                    Err(row_err) => {
+                                        if cancel.is_cancelled()
+                                            || matches!(
+                                                row_err,
+                                                DbError::Cancelled | DbError::ReadOnlyBlocked { .. }
+                                            )
+                                        {
+                                            return Err(row_err);
+                                        }
+                                        session
+                                            .query_cancellable(
+                                                &format!("ROLLBACK TO SAVEPOINT {sp_row}"),
+                                                0,
+                                                None,
+                                                cancel.clone(),
+                                            )
+                                            .await?;
+                                        let _ = session
+                                            .query_cancellable(
+                                                &format!("RELEASE SAVEPOINT {sp_row}"),
+                                                0,
+                                                None,
+                                                cancel.clone(),
+                                            )
+                                            .await;
+                                        collector.push(
+                                            orig_row_idx + 1,
+                                            row_err.to_string(),
+                                            row.clone(),
+                                        );
+                                    }
+                                }
+                                processed += 1;
+                            }
+                            progress(processed, total_rows as u64);
+                        }
+                    }
+                }
+                Ok::<(), DbError>(())
+            }
+            .await;
+
+            match run_res {
+                Ok(()) => {
+                    if let Err(err) = session
+                        .transaction_command(TransactionAction::Commit, cancel.clone())
+                        .await
+                    {
+                        let _ = session
+                            .transaction_command(
+                                TransactionAction::Rollback,
+                                tokio_util::sync::CancellationToken::new(),
+                            )
+                            .await;
+                        let _ = session.close_query_session().await;
+                        return Err(err);
+                    }
+                    let _ = session.close_query_session().await;
+                }
+                Err(err) => {
+                    let _ = session
+                        .transaction_command(
+                            TransactionAction::Rollback,
+                            tokio_util::sync::CancellationToken::new(),
+                        )
+                        .await;
+                    let _ = session.close_query_session().await;
+                    return Err(err);
+                }
+            }
+        } else {
+            // Non-savepoint engines (DuckDB, ClickHouse, MSSQL, etc.): autocommit batches with per-row fallback.
+            if let Some(ref ddl) = create_ddl {
+                driver.query_cancellable(ddl, 0, None, cancel.clone()).await?;
+            } else if truncate_existing {
+                let del = replacement_sql(driver, schema, table)?;
+                driver.query_cancellable(&del, 0, None, cancel.clone()).await?;
+            }
+            for (batch_idx, chunk) in parsed.rows.chunks(batch).enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(DbError::Cancelled);
+                }
+                let indexed: Vec<(usize, &Vec<serde_json::Value>)> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(off, r)| (batch_idx * batch + off, r))
+                    .collect();
+                let batch_sql = ti::build_import_statement_for_rows(
+                    driver.db_type(),
+                    true,
+                    schema,
+                    table,
+                    &mapped,
+                    &indexed,
+                    &binary_set,
+                    exec_opts.conflict_strategy,
+                    &conflict_keys,
+                )
+                .map_err(DbError::QueryFailed)?;
+                match driver
+                    .query_cancellable(&batch_sql, 0, None, cancel.clone())
+                    .await
+                {
+                    Ok(qr) => {
+                        let written = if exec_opts.conflict_strategy == ti::ImportConflictStrategy::Skip {
+                            let aff = qr.rows_affected.unwrap_or(chunk.len() as u64) as usize;
+                            rows_skipped += chunk.len().saturating_sub(aff);
+                            aff.min(chunk.len())
+                        } else {
+                            chunk.len()
+                        };
+                        rows_imported += written;
+                        processed += chunk.len() as u64;
+                        progress(processed, total_rows as u64);
+                    }
+                    Err(err) => {
+                        if cancel.is_cancelled()
+                            || matches!(err, DbError::Cancelled | DbError::ReadOnlyBlocked { .. })
+                        {
+                            return Err(err);
+                        }
+                        for (orig_row_idx, row) in indexed {
+                            if cancel.is_cancelled() {
+                                return Err(DbError::Cancelled);
+                            }
+                            let single_sql = match ti::build_import_statement_for_rows(
+                                driver.db_type(),
+                                true,
+                                schema,
+                                table,
+                                &mapped,
+                                &[(orig_row_idx, row)],
+                                &binary_set,
+                                exec_opts.conflict_strategy,
+                                &conflict_keys,
+                            ) {
+                                Ok(s) => s,
+                                Err(msg) => {
+                                    collector.push(orig_row_idx + 1, msg, row.clone());
+                                    processed += 1;
+                                    continue;
+                                }
+                            };
+                            match driver
+                                .query_cancellable(&single_sql, 0, None, cancel.clone())
+                                .await
+                            {
+                                Ok(qr) => {
+                                    if exec_opts.conflict_strategy
+                                        == ti::ImportConflictStrategy::Skip
+                                        && qr.rows_affected == Some(0)
+                                    {
+                                        rows_skipped += 1;
+                                    } else {
+                                        rows_imported += 1;
+                                    }
+                                }
+                                Err(row_err) => {
+                                    if cancel.is_cancelled()
+                                        || matches!(
+                                            row_err,
+                                            DbError::Cancelled | DbError::ReadOnlyBlocked { .. }
+                                        )
+                                    {
+                                        return Err(row_err);
+                                    }
+                                    collector.push(
+                                        orig_row_idx + 1,
+                                        row_err.to_string(),
+                                        row.clone(),
+                                    );
+                                }
+                            }
+                            processed += 1;
+                        }
+                        progress(processed, total_rows as u64);
+                    }
+                }
+            }
+        }
+
+        let error_csv_content = if collector.total_failed > 0 {
+            Some(
+                ti::build_error_rows_csv(&parsed.columns, &collector.rows)
+                    .map_err(DbError::QueryFailed)?,
+            )
+        } else {
+            None
+        };
+        return Ok(ImportSummary {
+            rows_imported,
+            total_rows,
+            rows_failed: collector.total_failed,
+            rows_skipped,
+            error_rows: collector.rows,
+            error_rows_truncated: collector.truncated,
+            error_csv_download_token: None,
+            error_csv_download_url: None,
+            error_csv_content,
+            operation_id: exec_opts.operation_id.clone(),
+            used_copy: false,
+            created_table: create_ddl.is_some(),
+        });
+    }
+
+    // ── Path C: Standard atomic/batched execution (`continue_on_error == false`) ─
+    let batches = ti::build_import_write_batches(
+        driver.db_type(),
+        true,
+        schema,
+        table,
+        &parsed,
+        &effective_mappings,
+        batch,
+        exec_opts.conflict_strategy,
+        &conflict_keys,
+    )
+    .map_err(DbError::QueryFailed)?;
+
+    let mut rows_imported = total_rows;
+    let mut rows_skipped = 0usize;
+
+    if create_ddl.is_some()
+        || (exec_opts.conflict_strategy == ti::ImportConflictStrategy::Skip
+            && driver.capabilities().transactions)
+    {
+        // Use a dedicated forked session when running CREATE TABLE + INSERT (exec_batch rejects DDL)
+        // or when Skip needs exact per-batch affected-row accounting.
+        let session_opt = if driver.capabilities().transactions {
+            match driver.fork_query_session().await {
+                Ok(s) => Some(s),
+                Err(DbError::Unsupported(_)) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+        if let Some(session) = session_opt {
+            let transactional_ddl = !matches!(driver.db_type(), DatabaseType::Mysql);
+            if transactional_ddl {
+                session
+                    .transaction_command(TransactionAction::Begin, cancel.clone())
+                    .await?;
+            }
+            let exec_res = async {
+                if let Some(ref ddl) = create_ddl {
+                    session
+                        .query_cancellable(ddl, 0, None, cancel.clone())
+                        .await?;
+                }
+                if !transactional_ddl {
+                    session
+                        .transaction_command(TransactionAction::Begin, cancel.clone())
+                        .await?;
+                }
+                if truncate_existing {
+                    let del = replacement_sql(driver, schema, table)?;
+                    session
+                        .query_cancellable(&del, 0, None, cancel.clone())
+                        .await?;
+                }
+                let mut inserted = 0usize;
+                let mut skipped = 0usize;
+                let mut done_rows = 0u64;
+                for b in &batches {
+                    if cancel.is_cancelled() {
+                        return Err(DbError::Cancelled);
+                    }
+                    let qr = session
+                        .query_cancellable(&b.sql, 0, None, cancel.clone())
+                        .await?;
+                    if exec_opts.conflict_strategy == ti::ImportConflictStrategy::Skip {
+                        let aff = qr.rows_affected.unwrap_or(b.row_count as u64) as usize;
+                        inserted += aff.min(b.row_count);
+                        skipped += b.row_count.saturating_sub(aff);
+                    } else {
+                        inserted += b.row_count;
+                    }
+                    done_rows += b.row_count as u64;
+                    progress(done_rows, total_rows as u64);
+                }
+                Ok::<(usize, usize), DbError>((inserted, skipped))
+            }
+            .await;
+
+            match exec_res {
+                Ok((ins, skp)) => {
+                    if let Err(err) = session
+                        .transaction_command(TransactionAction::Commit, cancel.clone())
+                        .await
+                    {
+                        let _ = session
+                            .transaction_command(
+                                TransactionAction::Rollback,
+                                tokio_util::sync::CancellationToken::new(),
+                            )
+                            .await;
+                        let _ = session.close_query_session().await;
+                        return Err(err);
+                    }
+                    let _ = session.close_query_session().await;
+                    rows_imported = ins;
+                    rows_skipped = skp;
+                }
+                Err(err) => {
+                    let _ = session
+                        .transaction_command(
+                            TransactionAction::Rollback,
+                            tokio_util::sync::CancellationToken::new(),
+                        )
+                        .await;
+                    let _ = session.close_query_session().await;
+                    return Err(err);
+                }
+            }
+        } else {
+            if let Some(ref ddl) = create_ddl {
+                driver.query_cancellable(ddl, 0, None, cancel.clone()).await?;
+            }
+            let mut imported = 0usize;
+            for b in batches {
+                if cancel.is_cancelled() {
+                    return Err(DbError::Cancelled);
+                }
+                driver
+                    .query_cancellable(&b.sql, 0, None, cancel.clone())
+                    .await
+                    .map_err(|e| {
+                        DbError::QueryFailed(format!(
+                            "Import stopped after {imported} committed rows (non-transactional engine): {e}"
+                        ))
+                    })?;
+                imported += b.row_count;
+                progress(imported as u64, total_rows as u64);
+            }
+            rows_imported = imported;
+        }
+    } else if driver.capabilities().transactions {
+        let mut statements = Vec::with_capacity(batches.len() + 1);
+        if truncate_existing {
+            statements.push(replacement_sql(driver, schema, table)?);
+        }
+        statements.extend(batches.iter().map(|b| b.sql.clone()));
+        if cancel.is_cancelled() {
+            return Err(DbError::Cancelled);
+        }
+        driver.exec_batch(&statements).await?;
+        progress(total_rows as u64, total_rows as u64);
+    } else {
+        let mut imported = 0;
+        for b in batches {
+            if cancel.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
+            driver
+                .query_cancellable(&b.sql, 0, None, cancel.clone())
+                .await
+                .map_err(|e| {
+                    DbError::QueryFailed(format!(
+                        "Import stopped after {imported} committed rows (non-transactional engine): {e}"
+                    ))
+                })?;
+            imported += b.row_count;
+            progress(imported as u64, total_rows as u64);
+        }
+        rows_imported = imported;
+    }
+
+    Ok(ImportSummary {
+        rows_imported,
+        total_rows,
+        rows_failed: 0,
+        rows_skipped,
+        error_rows: Vec::new(),
+        error_rows_truncated: false,
+        error_csv_download_token: None,
+        error_csv_download_url: None,
+        error_csv_content: None,
+        operation_id: exec_opts.operation_id.clone(),
+        used_copy: false,
+        created_table: create_ddl.is_some(),
+    })
 }
 
 /// Prepare the entire source into a secure, auto-deleted spool BEFORE any target write.
