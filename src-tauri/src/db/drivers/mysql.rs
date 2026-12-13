@@ -750,11 +750,14 @@ impl Driver for MySqlDriver {
                 Err(begin_err) => {
                     let collected: Vec<String> = statements.collect::<Result<Vec<_>, _>>()?;
                     if collected.len() == 1 {
-                        if let Err(e) = conn.query_drop(collected[0].as_str()).await {
-                            let _ = conn.disconnect().await;
-                            return Err(DbError::QueryFailed(e.to_string()));
-                        }
-                        return Ok(conn.affected_rows());
+                        let affected = match exec_text_protocol_dml(&mut conn, self.profile.as_deref(), collected[0].as_str()).await {
+                            Ok(n) => n,
+                            Err(e) => {
+                                let _ = conn.disconnect().await;
+                                return Err(DbError::QueryFailed(e.to_string()));
+                            }
+                        };
+                        return Ok(affected);
                     }
                     let _ = conn.disconnect().await;
                     return Err(DbError::QueryFailed(begin_err.to_string()));
@@ -771,13 +774,16 @@ impl Driver for MySqlDriver {
                         return Err(err);
                     }
                 };
-                if let Err(e) = conn.query_drop(sql.as_str()).await {
-                    if tx_started && conn.query_drop("ROLLBACK").await.is_err() {
-                        let _ = conn.disconnect().await;
+                let stmt_affected = match exec_text_protocol_dml(&mut conn, self.profile.as_deref(), sql.as_str()).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if tx_started && conn.query_drop("ROLLBACK").await.is_err() {
+                            let _ = conn.disconnect().await;
+                        }
+                        return Err(DbError::QueryFailed(e.to_string()));
                     }
-                    return Err(DbError::QueryFailed(e.to_string()));
-                }
-                affected += conn.affected_rows();
+                };
+                affected += stmt_affected;
             }
             if tx_started {
                 if let Err(e) = conn.query_drop("COMMIT").await {
@@ -827,17 +833,19 @@ impl Driver for MySqlDriver {
             };
             let mut counts = Vec::with_capacity(validated.len());
             for (idx, (sql, expected)) in validated.iter().enumerate() {
-                if let Err(e) = conn.query_drop(sql.as_str()).await {
-                    if tx_started {
-                        if conn.query_drop("ROLLBACK").await.is_err() {
+                let affected = match exec_text_protocol_dml(&mut conn, self.profile.as_deref(), sql.as_str()).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if tx_started {
+                            if conn.query_drop("ROLLBACK").await.is_err() {
+                                let _ = conn.disconnect().await;
+                            }
+                        } else {
                             let _ = conn.disconnect().await;
                         }
-                    } else {
-                        let _ = conn.disconnect().await;
+                        return Err(DbError::QueryFailed(e.to_string()));
                     }
-                    return Err(DbError::QueryFailed(e.to_string()));
-                }
-                let affected = conn.affected_rows();
+                };
                 if let Err(err) = crate::db::driver::check_expected_rows(idx, affected, *expected) {
                     if tx_started {
                         if conn.query_drop("ROLLBACK").await.is_err() {
@@ -2014,6 +2022,46 @@ fn uses_text_protocol_transactions(profile: Option<&str>) -> bool {
     })
 }
 
+fn is_databend_profile(profile: Option<&str>) -> bool {
+    profile
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("databend"))
+}
+
+/// Databend returns DML affected-row counts as a single-row, single-column result set
+/// (e.g. `number of rows updated = 1`) while leaving MySQL OK `affected_rows()` at 0.
+/// Parse a non-negative integer from the first cell (`UInt`, `Int`, or numeric ASCII string),
+/// falling back to `fallback_affected` when absent or non-numeric.
+fn parse_databend_dml_affected_rows(
+    first_cell: Option<&mysql_async::Value>,
+    fallback_affected: u64,
+) -> u64 {
+    match first_cell {
+        Some(mysql_async::Value::UInt(n)) => *n,
+        Some(mysql_async::Value::Int(n)) => u64::try_from(*n).unwrap_or(fallback_affected),
+        Some(mysql_async::Value::Bytes(bytes)) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(fallback_affected),
+        _ => fallback_affected,
+    }
+}
+
+async fn exec_text_protocol_dml(
+    conn: &mut mysql_async::Conn,
+    profile: Option<&str>,
+    sql: &str,
+) -> Result<u64, mysql_async::Error> {
+    if is_databend_profile(profile) {
+        let row = conn.query_first::<mysql_async::Row, _>(sql).await?;
+        let fallback = conn.affected_rows();
+        let first_cell = row.as_ref().and_then(|r| r.as_ref(0));
+        return Ok(parse_databend_dml_affected_rows(first_cell, fallback));
+    }
+    conn.query_drop(sql).await?;
+    Ok(conn.affected_rows())
+}
+
 fn is_transactional_mysql_engine(engine: &str, profile: Option<&str>) -> bool {
     match engine.trim().to_ascii_uppercase().as_str() {
         "INNODB" | "NDB" | "NDBCLUSTER" | "ROCKSDB" => true,
@@ -2151,5 +2199,49 @@ mod compat_tests {
         assert!(!is_transactional_mysql_engine("Doris", Some("doris")));
         assert!(!is_transactional_mysql_engine("StarRocks", Some("starrocks")));
         assert!(!is_transactional_mysql_engine("MyISAM", None));
+    }
+
+    #[test]
+    fn databend_dml_affected_rows_parses_result_set_or_falls_back() {
+        assert!(is_databend_profile(Some("databend")));
+        assert!(is_databend_profile(Some("Databend")));
+        assert!(is_databend_profile(Some(" DATABEND ")));
+        assert!(!is_databend_profile(Some("doris")));
+        assert!(!is_databend_profile(None));
+
+        // u64 cell from result set
+        assert_eq!(
+            parse_databend_dml_affected_rows(Some(&mysql_async::Value::UInt(1)), 0),
+            1
+        );
+        // non-negative i64 cell from result set
+        assert_eq!(
+            parse_databend_dml_affected_rows(Some(&mysql_async::Value::Int(3)), 0),
+            3
+        );
+        // negative i64 falls back to conn.affected_rows()
+        assert_eq!(
+            parse_databend_dml_affected_rows(Some(&mysql_async::Value::Int(-1)), 2),
+            2
+        );
+        // text-protocol numeric string cell ("1", " 42 ")
+        assert_eq!(
+            parse_databend_dml_affected_rows(Some(&mysql_async::Value::Bytes(b"1".to_vec())), 0),
+            1
+        );
+        assert_eq!(
+            parse_databend_dml_affected_rows(Some(&mysql_async::Value::Bytes(b" 42 ".to_vec())), 0),
+            42
+        );
+        // non-numeric string / NULL / None falls back to conn.affected_rows()
+        assert_eq!(
+            parse_databend_dml_affected_rows(Some(&mysql_async::Value::Bytes(b"ok".to_vec())), 5),
+            5
+        );
+        assert_eq!(
+            parse_databend_dml_affected_rows(Some(&mysql_async::Value::NULL), 4),
+            4
+        );
+        assert_eq!(parse_databend_dml_affected_rows(None, 7), 7);
     }
 }

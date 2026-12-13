@@ -339,6 +339,9 @@ impl Driver for ManagedDriver {
     fn driver_profile(&self) -> Option<&str> {
         self.inner.driver_profile()
     }
+    fn has_schemas(&self) -> bool {
+        self.inner.has_schemas()
+    }
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
@@ -1590,5 +1593,52 @@ mod tests {
         for h in ["10.0.0.1", "192.168.1.5", "db.example.com"] {
             assert!(!is_loopback_or_unspecified_host(h), "should NOT classify {h} as loopback");
         }
+    }
+
+    #[test]
+    fn managed_driver_forwards_has_schemas_for_custom_jdbc_schemaless() {
+        struct CustomSchemalessJdbcStub;
+        #[async_trait]
+        impl Driver for CustomSchemalessJdbcStub {
+            fn db_type(&self) -> DatabaseType {
+                DatabaseType::Jdbc
+            }
+            fn driver_profile(&self) -> Option<&str> {
+                Some("custom_jdbc")
+            }
+            fn has_schemas(&self) -> bool {
+                false
+            }
+            async fn test(&self) -> Result<String, DbError> {
+                Ok("Firebird 5.0".into())
+            }
+            async fn query(&self, _sql: &str, _max_rows: u32) -> Result<QueryResult, DbError> {
+                Ok(QueryResult::default())
+            }
+            async fn list_schemas(&self) -> Result<Vec<String>, DbError> {
+                Ok(vec!["default".into()])
+            }
+            async fn list_tables(&self, _schema: &str) -> Result<Vec<TableInfo>, DbError> {
+                Ok(vec![])
+            }
+            async fn table_structure(
+                &self,
+                _schema: &str,
+                _table: &str,
+            ) -> Result<TableStructure, DbError> {
+                Ok(TableStructure::default())
+            }
+            async fn er_relations(&self, _schema: &str) -> Result<Vec<ErRelation>, DbError> {
+                Ok(vec![])
+            }
+        }
+
+        let inner: Arc<dyn Driver> = Arc::new(CustomSchemalessJdbcStub);
+        assert!(!inner.has_schemas());
+        let managed = ManagedDriver::new(inner, None);
+        assert!(
+            !managed.has_schemas(),
+            "ManagedDriver must forward inner.has_schemas() instead of falling back to trait default"
+        );
     }
 }

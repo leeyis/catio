@@ -492,6 +492,10 @@ impl Driver for GuardedDriver {
         self.inner.driver_profile()
     }
 
+    fn has_schemas(&self) -> bool {
+        self.inner.has_schemas()
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
@@ -1017,5 +1021,52 @@ mod tests {
         let err = crate::db::drivers::sqlserver::validate_sqlserver_mtls(&args)
             .expect_err("SQL Server mTLS must fail closed");
         assert!(matches!(err, DbError::Unsupported(_)));
+    }
+
+    #[test]
+    fn guarded_driver_forwards_has_schemas_for_custom_jdbc_schemaless() {
+        struct CustomSchemalessJdbcStub;
+        #[async_trait]
+        impl Driver for CustomSchemalessJdbcStub {
+            fn db_type(&self) -> DatabaseType {
+                DatabaseType::Jdbc
+            }
+            fn driver_profile(&self) -> Option<&str> {
+                Some("custom_jdbc")
+            }
+            fn has_schemas(&self) -> bool {
+                false
+            }
+            async fn test(&self) -> Result<String, DbError> {
+                Ok("Firebird 5.0".into())
+            }
+            async fn query(&self, _sql: &str, _max_rows: u32) -> Result<QueryResult, DbError> {
+                Ok(QueryResult::default())
+            }
+            async fn list_schemas(&self) -> Result<Vec<String>, DbError> {
+                Ok(vec!["default".into()])
+            }
+            async fn list_tables(&self, _schema: &str) -> Result<Vec<TableInfo>, DbError> {
+                Ok(vec![])
+            }
+            async fn table_structure(
+                &self,
+                _schema: &str,
+                _table: &str,
+            ) -> Result<TableStructure, DbError> {
+                Ok(TableStructure::default())
+            }
+            async fn er_relations(&self, _schema: &str) -> Result<Vec<ErRelation>, DbError> {
+                Ok(vec![])
+            }
+        }
+
+        let inner: Arc<dyn Driver> = Arc::new(CustomSchemalessJdbcStub);
+        assert!(!inner.has_schemas());
+        let guarded = GuardedDriver::new(inner, ro_state());
+        assert!(
+            !guarded.has_schemas(),
+            "GuardedDriver must forward inner.has_schemas() instead of falling back to trait default"
+        );
     }
 }

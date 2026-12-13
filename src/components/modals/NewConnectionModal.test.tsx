@@ -274,8 +274,8 @@ describe('NewConnectionModal — multi-engine catalog', () => {
     expect(screen.queryByText('下载驱动')).toBeNull()
   })
 
-  it('shows a download button for IoTDB, YashanDB, and XuguDB synced with JDBC_DOWNLOADABLE', async () => {
-    for (const label of ['Apache IoTDB', 'YashanDB', 'XuguDB']) {
+  it('shows a download button for IoTDB, YashanDB, XuguDB, and GBase 8s synced with JDBC_DOWNLOADABLE', async () => {
+    for (const label of ['Apache IoTDB', 'YashanDB', 'XuguDB', 'GBase 8s']) {
       const view = wrap(<NewConnectionModal onClose={() => {}} />)
       fireEvent.click(screen.getByText('PostgreSQL'))
       fireEvent.click(screen.getByText(label))

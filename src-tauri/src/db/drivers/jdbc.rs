@@ -373,6 +373,13 @@ pub(crate) fn adapt_dml_for_jdbc_profile(profile: &str, has_schemas: bool, sql: 
     out
 }
 
+/// Determine whether a JDBC connection is schemaless by inspecting both `driver_profile`
+/// and the resolved JDBC URL (so `custom_jdbc` pointing at `jdbc:firebirdsql:` or
+/// `jdbc:ucanaccess:` is treated as schemaless too).
+pub(crate) fn is_schemaless_jdbc_connection(profile: Option<&str>, jdbc_url: &str) -> bool {
+    jdbc_config::is_schemaless_profile(profile) || jdbc_config::is_schemaless_url(jdbc_url)
+}
+
 impl JdbcDriver {
     pub async fn connect(args: &ConnectArgs) -> Result<Self, DbError> {
         if args.web_sandbox {
@@ -450,8 +457,7 @@ impl JdbcDriver {
         })?;
         let proc=JdbcProcess::new(child)?;
         let is_h2 = profile == "h2" || target.url.to_ascii_lowercase().starts_with("jdbc:h2:");
-        let schemaless = jdbc_config::is_schemaless_profile(Some(profile))
-            || jdbc_config::is_schemaless_url(&target.url);
+        let schemaless = is_schemaless_jdbc_connection(Some(profile), &target.url);
         let mut caps = crate::db::capabilities::capabilities_for(DatabaseType::Jdbc);
         caps.schemas = !schemaless;
         let mut driver=Self{proc,operation:Arc::new(tokio::sync::Mutex::new(())),session_id:String::new(),owns_process:true,
@@ -1354,5 +1360,34 @@ mod tests {
         // Oracle / H2: unchanged
         let ora = r#"UPDATE "HR"."EMP" SET "NAME" = 'x' WHERE "ID" = 1;"#;
         assert_eq!(super::adapt_dml_for_jdbc_profile("oracle", true, ora), ora);
+    }
+
+    #[test]
+    fn custom_jdbc_firebird_and_access_urls_are_recognized_as_schemaless() {
+        assert!(super::is_schemaless_jdbc_connection(
+            Some("custom_jdbc"),
+            "jdbc:firebirdsql://127.0.0.1:3050//var/lib/firebird/data/catio.fdb"
+        ));
+        assert!(super::is_schemaless_jdbc_connection(
+            Some("custom_jdbc"),
+            "jdbc:firebird://127.0.0.1:3050//tmp/test.fdb"
+        ));
+        assert!(super::is_schemaless_jdbc_connection(
+            Some("custom_jdbc"),
+            "jdbc:ucanaccess:///tmp/sample.accdb"
+        ));
+        assert!(!super::is_schemaless_jdbc_connection(
+            Some("custom_jdbc"),
+            "jdbc:h2:mem:test"
+        ));
+        // Schemaless custom_jdbc Firebird DML strips "default". prefix
+        assert_eq!(
+            super::adapt_dml_for_jdbc_profile(
+                "custom_jdbc",
+                false,
+                r#"UPDATE "default"."ITEMS" SET "NAME" = 'ok' WHERE "ID" = 1;"#
+            ),
+            r#"UPDATE "ITEMS" SET "NAME" = 'ok' WHERE "ID" = 1;"#
+        );
     }
 }

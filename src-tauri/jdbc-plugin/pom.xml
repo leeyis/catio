@@ -30,6 +30,12 @@
       <artifactId>h2</artifactId>
       <version>2.2.224</version>
     </dependency>
+    <!-- Needed by legacy JDBC drivers (e.g. Apache Kylin 5.x) on JDK 17+ where javax.xml.bind was removed -->
+    <dependency>
+      <groupId>javax.xml.bind</groupId>
+      <artifactId>jaxb-api</artifactId>
+      <version>2.3.1</version>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

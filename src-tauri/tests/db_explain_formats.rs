@@ -64,3 +64,38 @@ fn mysql_olap_profiles_build_plain_explain_without_format_json() {
         Some("EXPLAIN FORMAT=JSON SELECT id FROM orders WHERE id = 1")
     );
 }
+
+#[test]
+fn postgres_cockroachdb_and_kwdb_build_plain_explain_without_format_json() {
+    for profile in ["cockroachdb", "kwdb", "CockroachDB", "KWDB"] {
+        let res = build_explain_sql_for_profile(
+            DatabaseType::Postgres,
+            Some(profile),
+            "SELECT id FROM orders WHERE id = 1;",
+        );
+        assert!(res.ok, "{profile}: {res:?}");
+        assert_eq!(
+            res.sql.as_deref(),
+            Some("EXPLAIN SELECT id FROM orders WHERE id = 1"),
+            "PG profile {profile} must use plain EXPLAIN without FORMAT JSON"
+        );
+        let bad = build_explain_sql_for_profile(
+            DatabaseType::Postgres,
+            Some(profile),
+            "DELETE FROM orders WHERE id = 1",
+        );
+        assert!(!bad.ok, "PG profile {profile} must still reject DML");
+    }
+    for profile in [None, Some("postgres"), Some("opengauss"), Some("kingbase")] {
+        let std_pg = build_explain_sql_for_profile(
+            DatabaseType::Postgres,
+            profile,
+            "SELECT id FROM orders WHERE id = 1;",
+        );
+        assert_eq!(
+            std_pg.sql.as_deref(),
+            Some("EXPLAIN (FORMAT JSON) SELECT id FROM orders WHERE id = 1"),
+            "profile={profile:?}"
+        );
+    }
+}

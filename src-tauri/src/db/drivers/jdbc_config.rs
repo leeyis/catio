@@ -49,7 +49,7 @@ pub fn build(profile: &str, host: &str, port: u16, database: &str) -> Result<Jdb
         "firebird"    => (format!("jdbc:firebirdsql://{host}:{port}{slash_db}"), "org.firebirdsql.jdbc.FBDriver"),
         "exasol"      => (format!("jdbc:exa:{host}:{port}"), "com.exasol.jdbc.EXADriver"),
         "informix"    => (format!("jdbc:informix-sqli://{host}:{port}{slash_db}"), "com.informix.jdbc.IfxDriver"),
-        "gbase8s"     => (format!("jdbc:gbasedbt-sqli://{host}:{port}{slash_db}"), "com.gbasedbt.jdbc.IfxDriver"),
+        "gbase8s"     => (format!("jdbc:gbasedbt-sqli://{host}:{port}{slash_db}"), "com.gbasedbt.jdbc.Driver"),
         "kingbase"    => (format!("jdbc:kingbase8://{host}:{port}{slash_db}"), "com.kingbase8.Driver"),
         "yashandb"    => (format!("jdbc:yasdb://{host}:{port}{slash_db}"), "com.yashandb.jdbc.Driver"),
         "bigquery"    => (format!("jdbc:bigquery://{host}:{port};ProjectId={d}"), "com.simba.googlebigquery.jdbc.Driver"),
@@ -119,7 +119,9 @@ pub fn is_schemaless_profile(profile: Option<&str>) -> bool {
 /// True for JDBC URLs whose engine has no SQL schema qualifier.
 pub fn is_schemaless_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("jdbc:firebirdsql:") || lower.starts_with("jdbc:ucanaccess:")
+    lower.starts_with("jdbc:firebirdsql:")
+        || lower.starts_with("jdbc:firebird:")
+        || lower.starts_with("jdbc:ucanaccess:")
 }
 
 /// True for JDBC engine profiles whose UI namespace selector represents catalogs/databases
@@ -178,6 +180,7 @@ pub fn download_spec(profile: &str) -> Option<DriverDownload> {
         "firebird"   => maven("org.firebirdsql.jdbc", "jaybird", "5.0.6.java11", None),
         "exasol"     => maven("com.exasol", "exasol-jdbc", "24.2.0", None),
         "informix"   => maven("com.ibm.informix", "jdbc", "4.50.10.1", None),
+        "gbase8s"    => maven("com.gbasedbt", "jdbc", "3.6.5.218", None),
         "iris"       => maven("com.intersystems", "intersystems-jdbc", "3.11.0", None),
         "databricks" => maven("com.databricks", "databricks-jdbc", "2.6.40", None),
         "tdengine"   => maven("com.taosdata.jdbc", "taos-jdbcdriver", "3.4.0", Some("dist")),
@@ -189,7 +192,7 @@ pub fn download_spec(profile: &str) -> Option<DriverDownload> {
         "kingbase"   => maven("cn.com.kingbase", "kingbase8", "9.0.1", None),
         // Not a clean single-jar download → user supplies the JAR:
         //   cassandra (needs the driver + deps; no published uber-jar),
-        //   gbase8s/sundb/bigquery/access (proprietary / not on Maven Central).
+        //   sundb/bigquery/access (proprietary / not on Maven Central).
         //   h2 is bundled in the plugin.
         _ => return None,
     })
@@ -251,7 +254,7 @@ mod tests {
     #[test]
     fn proprietary_engines_have_no_download() {
         // 仍无 Maven Central 自包含 jar 的引擎保持手动。
-        for p in ["gbase8s", "sundb", "bigquery", "access", "cassandra", "h2"] {
+        for p in ["sundb", "bigquery", "access", "cassandra", "h2"] {
             assert!(download_spec(p).is_none(), "{p} should be manual");
         }
     }
@@ -282,7 +285,7 @@ mod tests {
     #[test]
     fn known_engines_all_resolve_a_driver_class() {
         for p in ["oracle","db2","snowflake","hive","trino","cassandra","neo4j","dameng",
-                  "saphana","teradata","vertica","firebird","exasol","informix","kingbase",
+                  "saphana","teradata","vertica","firebird","exasol","informix","gbase8s","kingbase",
                   "yashandb","bigquery","iris","tdengine","databricks","xugu","iotdb","kylin","access","h2"] {
             assert!(driver_class(p).is_some(), "missing driver class for {p}");
         }
@@ -332,5 +335,19 @@ mod tests {
         let xg = download_spec("xugu").expect("xugu downloadable");
         assert_eq!(xg.file_name, "xugu-jdbc-12.3.4.jar");
         assert!(xg.url.ends_with("/com/xugudb/xugu-jdbc/12.3.4/xugu-jdbc-12.3.4.jar"));
+    }
+
+    #[test]
+    fn gbase8s_uses_official_driver_class_and_maven_download() {
+        let target = build("gbase8s", "127.0.0.1", 9088, "testdb").unwrap();
+        assert_eq!(target.url, "jdbc:gbasedbt-sqli://127.0.0.1:9088/testdb");
+        assert_eq!(target.driver_class, "com.gbasedbt.jdbc.Driver");
+
+        let dl = download_spec("gbase8s").expect("gbase8s must be downloadable from Maven Central");
+        assert_eq!(dl.file_name, "jdbc-3.6.5.218.jar");
+        assert_eq!(
+            dl.url,
+            "https://repo1.maven.org/maven2/com/gbasedbt/jdbc/3.6.5.218/jdbc-3.6.5.218.jar"
+        );
     }
 }

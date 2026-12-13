@@ -958,6 +958,56 @@ fn build_count_sql(
     }
 }
 
+fn skips_default_export_order_by(driver_profile: Option<&str>) -> bool {
+    driver_profile
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("cassandra"))
+}
+
+fn resolve_export_columns_and_comments(
+    structure_columns: &[String],
+    structure_comments: &[String],
+    batch_columns: &[crate::db::result::ColumnInfo],
+) -> (Vec<String>, Vec<String>) {
+    if batch_columns.is_empty() {
+        return (structure_columns.to_vec(), structure_comments.to_vec());
+    }
+    let actual_cols: Vec<String> = batch_columns.iter().map(|c| c.name.clone()).collect();
+    let same_columns = !structure_columns.is_empty()
+        && actual_cols.len() == structure_columns.len()
+        && actual_cols
+            .iter()
+            .zip(structure_columns.iter())
+            .all(|(a, s)| a.eq_ignore_ascii_case(s));
+    if same_columns {
+        return (structure_columns.to_vec(), structure_comments.to_vec());
+    }
+    let aligned_comments: Vec<String> = actual_cols
+        .iter()
+        .map(|col| {
+            if let Some(idx) = structure_columns.iter().position(|s| s == col) {
+                return structure_comments.get(idx).cloned().unwrap_or_default();
+            }
+            if let Some(idx) = structure_columns
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case(col))
+            {
+                return structure_comments.get(idx).cloned().unwrap_or_default();
+            }
+            if let Some((_, leaf)) = col.rsplit_once('.') {
+                if let Some(idx) = structure_columns
+                    .iter()
+                    .position(|s| s.eq_ignore_ascii_case(leaf))
+                {
+                    return structure_comments.get(idx).cloned().unwrap_or_default();
+                }
+            }
+            String::new()
+        })
+        .collect();
+    (actual_cols, aligned_comments)
+}
+
 fn build_select_base_sql(
     db: DatabaseType,
     driver_profile: Option<&str>,
@@ -981,11 +1031,13 @@ fn build_select_base_sql(
             )),
             None => base.push_str(" ORDER BY (SELECT NULL)"),
         }
-    } else if let Some(c) = order_col {
-        base.push_str(&format!(
-            " ORDER BY {}",
-            quote_ident_for_profile(db, driver_profile, c)
-        ));
+    } else if !skips_default_export_order_by(driver_profile) {
+        if let Some(c) = order_col {
+            base.push_str(&format!(
+                " ORDER BY {}",
+                quote_ident_for_profile(db, driver_profile, c)
+            ));
+        }
     }
     base
 }
@@ -1487,13 +1539,7 @@ pub async fn start_streaming_export(
                     let mut table_rows: u64 = 0;
                     let mut offset: u32 = 0;
                     let mut cols = plan.columns.clone();
-                    let comments_slice = req.include_column_comments.then_some(plan.comments.as_slice());
-
-                    if !cols.is_empty() {
-                        wb.start_sheet(Some(&plan.name), &cols, comments_slice)
-                            .map_err(|e| (DbError::QueryFailed(e), current_phase.clone(), exported_rows, known_total_rows))?;
-                        sheet_started = true;
-                    }
+                    let mut comments = plan.comments.clone();
 
                     loop {
                         check_cancel!();
@@ -1522,7 +1568,14 @@ pub async fn start_streaming_export(
                         .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                         strip_hidden_identity_columns(&mut qr, &cols);
                         if !sheet_started {
-                            cols = qr.columns.iter().map(|c| c.name.clone()).collect();
+                            let (resolved_cols, resolved_comments) = resolve_export_columns_and_comments(
+                                &plan.columns,
+                                &plan.comments,
+                                &qr.columns,
+                            );
+                            cols = resolved_cols;
+                            comments = resolved_comments;
+                            let comments_slice = req.include_column_comments.then_some(comments.as_slice());
                             wb.start_sheet(Some(&plan.name), &cols, comments_slice)
                                 .map_err(|e| (DbError::QueryFailed(e), current_phase.clone(), exported_rows, known_total_rows))?;
                             sheet_started = true;
@@ -1542,6 +1595,11 @@ pub async fn start_streaming_export(
                             break;
                         }
                     }
+                    if !sheet_started && !cols.is_empty() {
+                        let comments_slice = req.include_column_comments.then_some(comments.as_slice());
+                        wb.start_sheet(Some(&plan.name), &cols, comments_slice)
+                            .map_err(|e| (DbError::QueryFailed(e), current_phase.clone(), exported_rows, known_total_rows))?;
+                    }
                     let mut cw = wb.finish().map_err(|e| (DbError::Io(e), current_phase.clone(), exported_rows, known_total_rows))?;
                     cw.flush().map_err(|e| (DbError::Io(e.to_string()), current_phase.clone(), exported_rows, known_total_rows))?;
                     drop(cw);
@@ -1558,6 +1616,7 @@ pub async fn start_streaming_export(
                 let mut table_rows: u64 = 0;
                 let mut offset: u32 = 0;
                 let mut cols = plan.columns.clone();
+                let mut comments = plan.comments.clone();
                 let mut entry_open = false;
                 let mut wrote_json_item = false;
 
@@ -1565,6 +1624,7 @@ pub async fn start_streaming_export(
                                        tg: &mut ExportTempGuard,
                                        pno: usize,
                                        columns: &[String],
+                                       col_comments: &[String],
                                        include_ddl_here: bool|
                  -> Result<(), DbError> {
                     if zw.should_rollover() {
@@ -1587,7 +1647,7 @@ pub async fn start_streaming_export(
                                 write_csv_record(z, columns).map_err(|e| DbError::Io(e.to_string()))?;
                                 if req.include_column_comments {
                                     let aligned: Vec<String> = (0..columns.len())
-                                        .map(|i| plan.comments.get(i).cloned().unwrap_or_default())
+                                        .map(|i| col_comments.get(i).cloned().unwrap_or_default())
                                         .collect();
                                     write_csv_record(z, &aligned).map_err(|e| DbError::Io(e.to_string()))?;
                                 }
@@ -1598,7 +1658,7 @@ pub async fn start_streaming_export(
                                 write_tsv_record(z, columns).map_err(|e| DbError::Io(e.to_string()))?;
                                 if req.include_column_comments {
                                     let aligned: Vec<String> = (0..columns.len())
-                                        .map(|i| plan.comments.get(i).cloned().unwrap_or_default())
+                                        .map(|i| col_comments.get(i).cloned().unwrap_or_default())
                                         .collect();
                                     write_tsv_record(z, &aligned).map_err(|e| DbError::Io(e.to_string()))?;
                                 }
@@ -1656,17 +1716,11 @@ pub async fn start_streaming_export(
                 };
 
                 if !need_data {
-                    open_text_entry(&mut zip_writer, &mut temp_guard, 1, &cols, true)
+                    open_text_entry(&mut zip_writer, &mut temp_guard, 1, &cols, &comments, true)
                         .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                     close_text_entry(&mut zip_writer, false)
                         .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                     continue;
-                }
-
-                if !cols.is_empty() {
-                    open_text_entry(&mut zip_writer, &mut temp_guard, part_no, &cols, true)
-                        .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
-                    entry_open = true;
                 }
 
                 loop {
@@ -1696,8 +1750,14 @@ pub async fn start_streaming_export(
                     .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                     strip_hidden_identity_columns(&mut qr, &cols);
                     if !entry_open {
-                        cols = qr.columns.iter().map(|c| c.name.clone()).collect();
-                        open_text_entry(&mut zip_writer, &mut temp_guard, part_no, &cols, true)
+                        let (resolved_cols, resolved_comments) = resolve_export_columns_and_comments(
+                            &plan.columns,
+                            &plan.comments,
+                            &qr.columns,
+                        );
+                        cols = resolved_cols;
+                        comments = resolved_comments;
+                        open_text_entry(&mut zip_writer, &mut temp_guard, part_no, &cols, &comments, true)
                             .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                         entry_open = true;
                     }
@@ -1711,7 +1771,7 @@ pub async fn start_streaming_export(
                                 .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                             part_no += 1;
                             wrote_json_item = false;
-                            open_text_entry(&mut zip_writer, &mut temp_guard, part_no, &cols, false)
+                            open_text_entry(&mut zip_writer, &mut temp_guard, part_no, &cols, &comments, false)
                                 .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                         }
                         let z = zip_writer.writer_mut().expect("zip open");
@@ -1802,6 +1862,11 @@ pub async fn start_streaming_export(
                         break;
                     }
                 }
+                if !entry_open {
+                    open_text_entry(&mut zip_writer, &mut temp_guard, part_no, &cols, &comments, true)
+                        .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
+                    entry_open = true;
+                }
                 if entry_open {
                     close_text_entry(&mut zip_writer, wrote_json_item)
                         .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
@@ -1830,13 +1895,8 @@ pub async fn start_streaming_export(
                     None
                 };
                 let mut cols = plan.columns.clone();
-                let comments_slice = req.include_column_comments.then_some(plan.comments.as_slice());
+                let mut comments = plan.comments.clone();
                 let mut sheet_started = false;
-                if !cols.is_empty() {
-                    wb.start_sheet(Some(&plan.name), &cols, comments_slice)
-                        .map_err(|e| (DbError::QueryFailed(e), current_phase.clone(), exported_rows, known_total_rows))?;
-                    sheet_started = true;
-                }
                 let mut table_rows: u64 = 0;
                 let mut offset: u32 = 0;
                 loop {
@@ -1866,7 +1926,14 @@ pub async fn start_streaming_export(
                     .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                     strip_hidden_identity_columns(&mut qr, &cols);
                     if !sheet_started {
-                        cols = qr.columns.iter().map(|c| c.name.clone()).collect();
+                        let (resolved_cols, resolved_comments) = resolve_export_columns_and_comments(
+                            &plan.columns,
+                            &plan.comments,
+                            &qr.columns,
+                        );
+                        cols = resolved_cols;
+                        comments = resolved_comments;
+                        let comments_slice = req.include_column_comments.then_some(comments.as_slice());
                         wb.start_sheet(Some(&plan.name), &cols, comments_slice)
                             .map_err(|e| (DbError::QueryFailed(e), current_phase.clone(), exported_rows, known_total_rows))?;
                         sheet_started = true;
@@ -1885,6 +1952,12 @@ pub async fn start_streaming_export(
                     if (got as u32) < page_limit {
                         break;
                     }
+                }
+                if !sheet_started && !cols.is_empty() {
+                    let comments_slice = req.include_column_comments.then_some(comments.as_slice());
+                    wb.start_sheet(Some(&plan.name), &cols, comments_slice)
+                        .map_err(|e| (DbError::QueryFailed(e), current_phase.clone(), exported_rows, known_total_rows))?;
+                    sheet_started = true;
                 }
                 if sheet_started {
                     wb.finish_sheet().map_err(|e| (DbError::Io(e), current_phase.clone(), exported_rows, known_total_rows))?;
@@ -1914,10 +1987,11 @@ pub async fn start_streaming_export(
                 };
 
                 let mut cols = plan.columns.clone();
+                let mut comments = plan.comments.clone();
                 let mut first_page: Option<crate::db::result::QueryResult> = None;
                 let mut offset: u32 = 0;
 
-                if need_data && cols.is_empty() {
+                if need_data {
                     let page_limit = match req.row_limit {
                         Some(0) => 0,
                         Some(lim) => lim.min(page_size as u64) as u32,
@@ -1940,12 +2014,18 @@ pub async fn start_streaming_export(
                         .await
                         .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                         strip_hidden_identity_columns(&mut qr, &cols);
-                        cols = qr.columns.iter().map(|c| c.name.clone()).collect();
+                        let (resolved_cols, resolved_comments) = resolve_export_columns_and_comments(
+                            &plan.columns,
+                            &plan.comments,
+                            &qr.columns,
+                        );
+                        cols = resolved_cols;
+                        comments = resolved_comments;
                         first_page = Some(qr);
                     }
                 }
 
-                let comments_slice = req.include_column_comments.then_some(plan.comments.as_slice());
+                let comments_slice = req.include_column_comments.then_some(comments.as_slice());
                 let mut encoder = StreamingTableEncoder::start(
                     cw,
                     req.format,
@@ -2729,6 +2809,405 @@ mod tests {
         assert!(
             hive_sql.contains("INSERT INTO `default`.`ITEMS` (`ID`, `NAME`) VALUES (1, 'alpha'), (2, 'beta');"),
             "{hive_sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_custom_jdbc_firebird_streaming_export_omits_default_schema_prefix() {
+        use crate::db::driver::{ColumnDef, ErRelation, TableInfo, TableStructure};
+        use crate::db::result::{ColumnInfo, QueryResult};
+        use crate::db::safety::{ConnectionSafetyConfig, ConnectionSafetyState, GuardedDriver};
+        use crate::db::transport::ManagedDriver;
+        use std::sync::Mutex;
+
+        struct CustomFirebirdStub {
+            executed_sqls: Arc<Mutex<Vec<String>>>,
+            paginated_calls: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Driver for CustomFirebirdStub {
+            fn db_type(&self) -> DatabaseType {
+                DatabaseType::Jdbc
+            }
+            fn driver_profile(&self) -> Option<&str> {
+                Some("custom_jdbc")
+            }
+            fn has_schemas(&self) -> bool {
+                false
+            }
+            async fn test(&self) -> Result<String, DbError> {
+                Ok("Firebird 5.0".into())
+            }
+            async fn query(&self, sql: &str, _max_rows: u32) -> Result<QueryResult, DbError> {
+                self.executed_sqls.lock().unwrap().push(sql.to_string());
+                if sql.contains(r#""default"."#) {
+                    return Err(DbError::QueryFailed(format!(
+                        "Procedure unknown; default.TABLE in SQL: {sql}"
+                    )));
+                }
+                Ok(QueryResult {
+                    columns: vec![ColumnInfo { name: "cnt".into(), type_name: "INT".into(), pk: false }],
+                    rows: vec![vec![json!(1)]],
+                    ..Default::default()
+                })
+            }
+            async fn paginated_query_cancellable(
+                &self,
+                sql: &str,
+                _limit: u32,
+                offset: u32,
+                _namespace: Option<&str>,
+                _cancel: CancellationToken,
+            ) -> Result<QueryResult, DbError> {
+                self.paginated_calls.lock().unwrap().push(sql.to_string());
+                if sql.contains(r#""default"."#) {
+                    return Err(DbError::QueryFailed(format!(
+                        "Procedure unknown; default.TABLE in SQL: {sql}"
+                    )));
+                }
+                Ok(QueryResult {
+                    columns: vec![
+                        ColumnInfo { name: "ID".into(), type_name: "INT".into(), pk: true },
+                        ColumnInfo { name: "NAME".into(), type_name: "VARCHAR".into(), pk: false },
+                    ],
+                    rows: if offset == 0 { vec![vec![json!(1), json!("fb_ok")]] } else { vec![] },
+                    ..Default::default()
+                })
+            }
+            async fn list_schemas(&self) -> Result<Vec<String>, DbError> {
+                Ok(vec!["default".into()])
+            }
+            async fn list_tables(&self, _schema: &str) -> Result<Vec<TableInfo>, DbError> {
+                Ok(vec![TableInfo { name: "ITEMS".into(), kind: "table".into(), rows_estimate: None }])
+            }
+            async fn table_structure(&self, _schema: &str, _table: &str) -> Result<TableStructure, DbError> {
+                Ok(TableStructure {
+                    columns: vec![
+                        ColumnDef { name: "ID".into(), type_name: "INT".into(), nullable: false, default: None, key: "PK".into(), comment: String::new() },
+                        ColumnDef { name: "NAME".into(), type_name: "VARCHAR".into(), nullable: true, default: None, key: String::new(), comment: String::new() },
+                    ],
+                    ..Default::default()
+                })
+            }
+            async fn er_relations(&self, _schema: &str) -> Result<Vec<ErRelation>, DbError> {
+                Ok(vec![])
+            }
+        }
+
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let paginated = Arc::new(Mutex::new(Vec::new()));
+        let inner: Arc<dyn Driver> = Arc::new(CustomFirebirdStub {
+            executed_sqls: executed.clone(),
+            paginated_calls: paginated.clone(),
+        });
+        let managed: Arc<dyn Driver> = Arc::new(ManagedDriver::new(inner, None));
+        let safety = ConnectionSafetyState::new("fb-custom".into(), ConnectionSafetyConfig::default());
+        let guarded: Arc<dyn Driver> = Arc::new(GuardedDriver::new(managed, safety));
+        assert!(!guarded.has_schemas(), "GuardedDriver(ManagedDriver(custom_jdbc Firebird)) must keep has_schemas=false");
+
+        let mgr = ConnManager::default();
+        mgr.insert("fb-custom".into(), guarded).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("custom_fb.csv");
+        let res = start_streaming_export(
+            &mgr,
+            StreamingExportRequest {
+                conn_id: "fb-custom".into(),
+                database: "".into(),
+                schema: "default".into(),
+                selected_tables: vec!["ITEMS".into()],
+                format: ExportFormat::Csv,
+                path: Some(out_path.to_string_lossy().into_owned()),
+                include_structure: false,
+                include_data: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            ExportDestination::Desktop { path: out_path.clone() },
+            None,
+        )
+        .await
+        .expect("Guarded custom_jdbc Firebird export must omit default schema prefix");
+        assert_eq!(res.exported_rows, 1);
+        assert_eq!(executed.lock().unwrap()[0], r#"SELECT COUNT(*) AS cnt FROM "ITEMS""#);
+        assert_eq!(paginated.lock().unwrap()[0], r#"SELECT * FROM "ITEMS" ORDER BY "ID""#);
+    }
+
+    #[tokio::test]
+    async fn cassandra_streaming_export_skips_default_order_by_and_iotdb_aligns_implicit_time_header() {
+        use crate::db::driver::{ColumnDef, ErRelation, TableInfo, TableStructure};
+        use crate::db::result::{ColumnInfo, QueryResult};
+        use std::sync::Mutex;
+
+        struct ProfileExportStub {
+            profile: String,
+            structure_cols: Vec<ColumnDef>,
+            batch_cols: Vec<ColumnInfo>,
+            batch_rows: Vec<Vec<Value>>,
+            paginated_calls: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Driver for ProfileExportStub {
+            fn db_type(&self) -> DatabaseType {
+                DatabaseType::Jdbc
+            }
+            fn driver_profile(&self) -> Option<&str> {
+                Some(&self.profile)
+            }
+            async fn test(&self) -> Result<String, DbError> {
+                Ok("mock".into())
+            }
+            async fn query(&self, sql: &str, _max_rows: u32) -> Result<QueryResult, DbError> {
+                if sql.to_ascii_uppercase().starts_with("SELECT COUNT(*)") {
+                    return Ok(QueryResult {
+                        columns: vec![ColumnInfo { name: "cnt".into(), type_name: "BIGINT".into(), pk: false }],
+                        rows: vec![vec![json!(self.batch_rows.len())]],
+                        ..Default::default()
+                    });
+                }
+                Ok(QueryResult::default())
+            }
+            async fn paginated_query_cancellable(
+                &self,
+                sql: &str,
+                limit: u32,
+                offset: u32,
+                _namespace: Option<&str>,
+                _cancel: CancellationToken,
+            ) -> Result<QueryResult, DbError> {
+                self.paginated_calls.lock().unwrap().push(sql.to_string());
+                if self.profile.eq_ignore_ascii_case("cassandra")
+                    && sql.to_ascii_uppercase().contains("ORDER BY")
+                {
+                    return Err(DbError::QueryFailed(format!(
+                        "ORDER BY is only supported when the partition key is restricted by an EQ or an IN: {sql}"
+                    )));
+                }
+                let slice: Vec<Vec<Value>> = self
+                    .batch_rows
+                    .iter()
+                    .skip(offset as usize)
+                    .take(limit as usize)
+                    .cloned()
+                    .collect();
+                Ok(QueryResult {
+                    columns: self.batch_cols.clone(),
+                    rows: slice,
+                    ..Default::default()
+                })
+            }
+            async fn list_schemas(&self) -> Result<Vec<String>, DbError> {
+                Ok(vec!["catio_e2e".into()])
+            }
+            async fn list_tables(&self, _schema: &str) -> Result<Vec<TableInfo>, DbError> {
+                Ok(vec![TableInfo { name: "items".into(), kind: "table".into(), rows_estimate: None }])
+            }
+            async fn table_structure(&self, _schema: &str, _table: &str) -> Result<TableStructure, DbError> {
+                Ok(TableStructure {
+                    columns: self.structure_cols.clone(),
+                    ..Default::default()
+                })
+            }
+            async fn er_relations(&self, _schema: &str) -> Result<Vec<ErRelation>, DbError> {
+                Ok(vec![])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = ConnManager::default();
+
+        // 1. Cassandra must NOT append ORDER BY <pk> in streaming export
+        let cass_calls = Arc::new(Mutex::new(Vec::new()));
+        let cass_drv: Arc<dyn Driver> = Arc::new(ProfileExportStub {
+            profile: "Cassandra".into(),
+            structure_cols: vec![
+                ColumnDef { name: "id".into(), type_name: "int".into(), nullable: false, default: None, key: "PK".into(), comment: String::new() },
+                ColumnDef { name: "name".into(), type_name: "text".into(), nullable: true, default: None, key: String::new(), comment: String::new() },
+            ],
+            batch_cols: vec![
+                ColumnInfo { name: "id".into(), type_name: "int".into(), pk: true },
+                ColumnInfo { name: "name".into(), type_name: "text".into(), pk: false },
+            ],
+            batch_rows: vec![vec![json!(1), json!("alpha")]],
+            paginated_calls: cass_calls.clone(),
+        });
+        mgr.insert("cass-1".into(), cass_drv).await;
+        let cass_out = dir.path().join("cass.csv");
+        let cass_res = start_streaming_export(
+            &mgr,
+            StreamingExportRequest {
+                conn_id: "cass-1".into(),
+                database: "catio_e2e".into(),
+                schema: "catio_e2e".into(),
+                selected_tables: vec!["items".into()],
+                format: ExportFormat::Csv,
+                path: Some(cass_out.to_string_lossy().into_owned()),
+                include_structure: false,
+                include_data: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            ExportDestination::Desktop { path: cass_out.clone() },
+            None,
+        )
+        .await
+        .expect("Cassandra streaming export must skip ORDER BY");
+        assert_eq!(cass_res.exported_rows, 1);
+        assert_eq!(cass_calls.lock().unwrap()[0], r#"SELECT * FROM "catio_e2e"."items""#);
+
+        // 2. IoTDB: table_structure has ["qty", "name"] while SELECT * returns ["Time", "qty", "name"].
+        // CSV, TSV, XLSX, and ZIP CSV must align headers & comments to actual batch columns!
+        let iot_calls = Arc::new(Mutex::new(Vec::new()));
+        let iot_drv: Arc<dyn Driver> = Arc::new(ProfileExportStub {
+            profile: "iotdb".into(),
+            structure_cols: vec![
+                ColumnDef { name: "qty".into(), type_name: "INT32".into(), nullable: true, default: None, key: String::new(), comment: "Quantity".into() },
+                ColumnDef { name: "name".into(), type_name: "TEXT".into(), nullable: true, default: None, key: String::new(), comment: "Item Name".into() },
+            ],
+            batch_cols: vec![
+                ColumnInfo { name: "Time".into(), type_name: "TIMESTAMP".into(), pk: false },
+                ColumnInfo { name: "qty".into(), type_name: "INT32".into(), pk: false },
+                ColumnInfo { name: "name".into(), type_name: "TEXT".into(), pk: false },
+            ],
+            batch_rows: vec![
+                vec![json!(1700000000000i64), json!(10), json!("apple")],
+                vec![json!(1700000001000i64), json!(20), json!("pear")],
+            ],
+            paginated_calls: iot_calls,
+        });
+        mgr.insert("iot-1".into(), iot_drv).await;
+
+        // 2a. Single-file CSV with column comments
+        let iot_csv = dir.path().join("iot.csv");
+        start_streaming_export(
+            &mgr,
+            StreamingExportRequest {
+                conn_id: "iot-1".into(),
+                database: "root.catio".into(),
+                schema: "root.catio".into(),
+                selected_tables: vec!["d1".into()],
+                format: ExportFormat::Csv,
+                path: Some(iot_csv.to_string_lossy().into_owned()),
+                include_structure: false,
+                include_data: true,
+                include_column_comments: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            ExportDestination::Desktop { path: iot_csv.clone() },
+            None,
+        )
+        .await
+        .expect("IoTDB CSV export must succeed");
+        let csv_text = std::fs::read_to_string(&iot_csv).unwrap();
+        assert_eq!(
+            csv_text,
+            "Time,qty,name\r\n,Quantity,Item Name\r\n1700000000000,10,apple\r\n1700000001000,20,pear\r\n",
+            "IoTDB CSV header and comments must align with actual Time,qty,name columns"
+        );
+
+        // 2b. Single-file TSV with column comments
+        let iot_tsv = dir.path().join("iot.tsv");
+        start_streaming_export(
+            &mgr,
+            StreamingExportRequest {
+                conn_id: "iot-1".into(),
+                database: "root.catio".into(),
+                schema: "root.catio".into(),
+                selected_tables: vec!["d1".into()],
+                format: ExportFormat::Tsv,
+                path: Some(iot_tsv.to_string_lossy().into_owned()),
+                include_structure: false,
+                include_data: true,
+                include_column_comments: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            ExportDestination::Desktop { path: iot_tsv.clone() },
+            None,
+        )
+        .await
+        .expect("IoTDB TSV export must succeed");
+        let tsv_text = std::fs::read_to_string(&iot_tsv).unwrap();
+        assert_eq!(
+            tsv_text,
+            "Time\tqty\tname\n\tQuantity\tItem Name\n1700000000000\t10\tapple\n1700000001000\t20\tpear\n"
+        );
+
+        // 2c. Single-file XLSX with column comments
+        let iot_xlsx = dir.path().join("iot.xlsx");
+        start_streaming_export(
+            &mgr,
+            StreamingExportRequest {
+                conn_id: "iot-1".into(),
+                database: "root.catio".into(),
+                schema: "root.catio".into(),
+                selected_tables: vec!["d1".into()],
+                format: ExportFormat::Xlsx,
+                path: Some(iot_xlsx.to_string_lossy().into_owned()),
+                include_structure: false,
+                include_data: true,
+                include_column_comments: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            ExportDestination::Desktop { path: iot_xlsx.clone() },
+            None,
+        )
+        .await
+        .expect("IoTDB XLSX export must succeed");
+        let mut archive = zip::ZipArchive::new(File::open(&iot_xlsx).unwrap()).unwrap();
+        let mut sheet = archive.by_name("xl/worksheets/sheet1.xml").unwrap();
+        let mut xml = String::new();
+        sheet.read_to_string(&mut xml).unwrap();
+        assert!(xml.contains("<t>Time</t>") && xml.contains("<t>qty</t>") && xml.contains("<t>name</t>"), "{xml}");
+        assert!(xml.contains("<c r=\"B2\" t=\"inlineStr\"><is><t>Quantity</t></is></c>"), "Quantity comment must align to col B: {xml}");
+        assert!(xml.contains("<c r=\"C2\" t=\"inlineStr\"><is><t>Item Name</t></is></c>"), "Item Name comment must align to col C: {xml}");
+
+        // 2d. ZIP CSV with column comments
+        let iot_zip = dir.path().join("iot.zip");
+        start_streaming_export(
+            &mgr,
+            StreamingExportRequest {
+                conn_id: "iot-1".into(),
+                database: "root.catio".into(),
+                schema: "root.catio".into(),
+                selected_tables: vec!["d1".into()],
+                format: ExportFormat::Csv,
+                path: Some(iot_zip.to_string_lossy().into_owned()),
+                include_structure: false,
+                include_data: true,
+                include_column_comments: true,
+                zip_by_table: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            ExportDestination::Desktop { path: iot_zip.clone() },
+            None,
+        )
+        .await
+        .expect("IoTDB ZIP CSV export must succeed");
+        let mut zip_arch = zip::ZipArchive::new(File::open(&iot_zip).unwrap()).unwrap();
+        let mut entry = zip_arch.by_name("d1.csv").unwrap();
+        let mut zip_csv = String::new();
+        entry.read_to_string(&mut zip_csv).unwrap();
+        assert_eq!(
+            zip_csv,
+            "Time,qty,name\r\n,Quantity,Item Name\r\n1700000000000,10,apple\r\n1700000001000,20,pear\r\n"
         );
     }
 }

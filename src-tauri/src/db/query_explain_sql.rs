@@ -38,6 +38,12 @@ fn uses_plain_mysql_explain(driver_profile: Option<&str>) -> bool {
         })
 }
 
+fn uses_plain_postgres_explain(driver_profile: Option<&str>) -> bool {
+    driver_profile
+        .map(str::trim)
+        .is_some_and(|p| matches!(p.to_ascii_lowercase().as_str(), "cockroachdb" | "kwdb"))
+}
+
 /// 为给定 SQL 拼出按方言与 driver_profile 细化的 EXPLAIN 语句。
 pub fn build_explain_sql_for_profile(
     db: DatabaseType,
@@ -56,6 +62,7 @@ pub fn build_explain_sql_for_profile(
     // to be a single read under both escape interpretations rather than guessing.
     if db == DatabaseType::Mysql && crate::db::pagination::read_query(DatabaseType::Sqlite, &source).is_err() { return err("unsafe"); }
     let built = match db {
+        DatabaseType::Postgres if uses_plain_postgres_explain(driver_profile) => format!("EXPLAIN {source}"),
         DatabaseType::Postgres | DatabaseType::Duckdb => format!("EXPLAIN (FORMAT JSON) {source}"),
         DatabaseType::Sqlite | DatabaseType::Rqlite => format!("EXPLAIN QUERY PLAN {source}"),
         DatabaseType::Mysql if uses_plain_mysql_explain(driver_profile) => format!("EXPLAIN {source}"),
@@ -217,6 +224,41 @@ mod tests {
             assert_eq!(
                 r.sql.as_deref(),
                 Some("EXPLAIN FORMAT=JSON SELECT * FROM orders"),
+                "profile={profile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_cockroachdb_and_kwdb_use_plain_explain_while_standard_pg_keeps_format_json() {
+        for profile in ["cockroachdb", "kwdb", "CockroachDB", "KWDB"] {
+            let r = build_explain_sql_for_profile(
+                DatabaseType::Postgres,
+                Some(profile),
+                "SELECT * FROM orders;",
+            );
+            assert!(r.ok, "profile={profile}: {r:?}");
+            assert_eq!(
+                r.sql.as_deref(),
+                Some("EXPLAIN SELECT * FROM orders"),
+                "profile={profile}"
+            );
+            let bad = build_explain_sql_for_profile(
+                DatabaseType::Postgres,
+                Some(profile),
+                "DELETE FROM orders",
+            );
+            assert!(!bad.ok, "profile={profile} must still reject DML");
+        }
+        for profile in [None, Some("postgres"), Some("kingbase"), Some("opengauss")] {
+            let r = build_explain_sql_for_profile(
+                DatabaseType::Postgres,
+                profile,
+                "SELECT * FROM orders;",
+            );
+            assert_eq!(
+                r.sql.as_deref(),
+                Some("EXPLAIN (FORMAT JSON) SELECT * FROM orders"),
                 "profile={profile:?}"
             );
         }

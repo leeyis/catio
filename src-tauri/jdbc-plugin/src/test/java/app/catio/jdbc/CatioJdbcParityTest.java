@@ -433,6 +433,266 @@ class CatioJdbcParityTest {
         assertEquals("docker", hiveCtx.path("default_namespace").asText(), "Catalog engines still use catalog");
     }
 
+    @Test void jaxbDatatypeConverterIsAvailableOnJdk17Plus() throws Exception {
+        Class<?> cls = Class.forName("javax.xml.bind.DatatypeConverter");
+        Method printBase64 = cls.getMethod("printBase64Binary", byte[].class);
+        assertEquals("aGk=", printBase64.invoke(null, (Object) "hi".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    @Test void mainRedirectsSystemOutToStdErrSoDriverNoiseCannotCorruptJsonRpcFrames() throws Exception {
+        java.io.InputStream origIn = System.in;
+        java.io.PrintStream origOut = System.out;
+        java.io.PrintStream origErr = System.err;
+        java.io.PipedOutputStream inWriter = new java.io.PipedOutputStream();
+        java.io.PipedInputStream fakeIn = new java.io.PipedInputStream(inWriter);
+        java.io.PipedOutputStream fakeOutPipe = new java.io.PipedOutputStream();
+        java.io.PipedInputStream outReaderPipe = new java.io.PipedInputStream(fakeOutPipe);
+        java.io.ByteArrayOutputStream capturedErr = new java.io.ByteArrayOutputStream();
+        java.util.List<String> rpcLines = new java.util.ArrayList<>();
+        try {
+            ObjectNode connectReq = JSON.createObjectNode().put("id", 1).put("method", "connect");
+            ObjectNode connParams = connectReq.putObject("params").putObject("connection");
+            connParams.put("connection_string", "jdbc:catio-noisy-stdout://127.0.0.1/demo");
+            connParams.put("jdbc_driver_class", NoisyStdoutDriver.class.getName());
+            ObjectNode closeReq = JSON.createObjectNode().put("id", 2).put("method", "close");
+            closeReq.putObject("params");
+
+            System.setIn(fakeIn);
+            System.setOut(new java.io.PrintStream(fakeOutPipe, true, java.nio.charset.StandardCharsets.UTF_8));
+            System.setErr(new java.io.PrintStream(capturedErr, true, java.nio.charset.StandardCharsets.UTF_8));
+
+            java.util.concurrent.atomic.AtomicReference<Throwable> mainErr = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread mainThread = new Thread(() -> {
+                try {
+                    CatioJdbcPlugin.main(new String[0]);
+                } catch (Throwable t) {
+                    mainErr.set(t);
+                }
+            }, "test-jdbc-main");
+            mainThread.start();
+
+            try (java.io.BufferedReader rpcReader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(outReaderPipe, java.nio.charset.StandardCharsets.UTF_8))) {
+                inWriter.write((connectReq.toString() + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                inWriter.flush();
+                String resp1 = rpcReader.readLine();
+                assertNotNull(resp1, "expected response 1");
+                rpcLines.add(resp1);
+
+                inWriter.write((closeReq.toString() + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                inWriter.flush();
+                String resp2 = rpcReader.readLine();
+                assertNotNull(resp2, "expected response 2");
+                rpcLines.add(resp2);
+            }
+            inWriter.close();
+            mainThread.join(5000);
+            assertFalse(mainThread.isAlive(), "main thread should exit after close");
+            assertNull(mainErr.get(), () -> "main threw: " + mainErr.get());
+        } finally {
+            System.setIn(origIn);
+            System.setOut(origOut);
+            System.setErr(origErr);
+        }
+
+        String outText = String.join("\n", rpcLines);
+        String errText = capturedErr.toString(java.nio.charset.StandardCharsets.UTF_8);
+        assertFalse(outText.contains("Log4j class not found"), "driver stdout noise leaked into JSON-RPC stdout: " + outText);
+        assertTrue(errText.contains("Log4j class not found, fallback to sl4j"), "driver stdout noise must be redirected to stderr: " + errText);
+        assertEquals(2, rpcLines.size());
+        for (String line : rpcLines) {
+            JsonNode frame = JSON.readTree(line);
+            assertTrue(frame.has("id") && !frame.has("error"), "every stdout line must be a clean JSON-RPC frame: " + line);
+        }
+    }
+
+    @Test void gbase8sDefaultsDelimidentAndSqlmodeGbaseInUrlAndPropertiesWithoutOverridingUserChoice() {
+        ObjectNode gbaseConn = JSON.createObjectNode();
+        gbaseConn.put("connection_string", "jdbc:gbasedbt-sqli://127.0.0.1:9088/testdb");
+        gbaseConn.put("username", "gbasedbt");
+        gbaseConn.putObject("url_params").put("GBASEDBTSERVER", "gbase01");
+
+        String url = CatioJdbcPlugin.jdbcUrl(gbaseConn);
+        assertTrue(url.contains("GBASEDBTSERVER=gbase01"), url);
+        assertTrue(url.contains("DELIMIDENT=y"), "gbase8s URL must default DELIMIDENT=y: " + url);
+        assertTrue(url.contains("SQLMODE=gbase"), "gbase8s URL must default SQLMODE=gbase: " + url);
+
+        java.util.Properties props = CatioJdbcPlugin.buildConnectionProperties(url, gbaseConn);
+        assertEquals("y", props.getProperty("DELIMIDENT"), "gbase8s Properties must also include DELIMIDENT=y");
+        assertEquals("gbase", props.getProperty("SQLMODE"), "gbase8s Properties must also include SQLMODE=gbase");
+
+        // Bare URL without url_params still gets defaults in Properties too
+        java.util.Properties bareProps = CatioJdbcPlugin.buildConnectionProperties(
+            "jdbc:gbasedbt-sqli://127.0.0.1:9088/testdb", gbaseConn
+        );
+        assertEquals("y", bareProps.getProperty("DELIMIDENT"));
+        assertEquals("gbase", bareProps.getProperty("SQLMODE"));
+
+        // Explicit user override must be respected in both URL and Properties
+        ObjectNode overrideConn = JSON.createObjectNode();
+        overrideConn.put("connection_string", "jdbc:gbasedbt-sqli://127.0.0.1:9088/testdb");
+        ObjectNode overrideParams = overrideConn.putObject("url_params");
+        overrideParams.put("SQLMODE", "oracle");
+        overrideParams.put("DELIMIDENT", "n");
+        String overrideUrl = CatioJdbcPlugin.jdbcUrl(overrideConn);
+        assertTrue(overrideUrl.contains("SQLMODE=oracle") && !overrideUrl.contains("SQLMODE=gbase"), overrideUrl);
+        assertTrue(overrideUrl.contains("DELIMIDENT=n") && !overrideUrl.contains("DELIMIDENT=y"), overrideUrl);
+        java.util.Properties overrideProps = CatioJdbcPlugin.buildConnectionProperties(overrideUrl, overrideConn);
+        assertNull(overrideProps.getProperty("SQLMODE"), "must not override user SQLMODE in properties");
+        assertNull(overrideProps.getProperty("DELIMIDENT"), "must not override user DELIMIDENT in properties");
+    }
+
+    @Test void registerDriversFallsBackToServiceLoaderWhenExplicitClassNotFound() throws Exception {
+        java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("catio-jdbc-sl-test");
+        try {
+            java.nio.file.Path servicesDir = tmpDir.resolve("META-INF/services");
+            java.nio.file.Files.createDirectories(servicesDir);
+            java.nio.file.Files.writeString(
+                servicesDir.resolve("java.sql.Driver"),
+                ServiceLoaderFallbackDriver.class.getName() + "\n",
+                java.nio.charset.StandardCharsets.UTF_8
+            );
+
+            ObjectNode slConn = JSON.createObjectNode();
+            slConn.put("connection_string", "jdbc:catio-sl-fallback://127.0.0.1/demo");
+            slConn.put("jdbc_driver_class", "com.gbasedbt.jdbc.MissingClassNameForTest");
+            slConn.putArray("jdbc_driver_paths").add(tmpDir.toString());
+
+            ObjectNode params = JSON.createObjectNode();
+            params.set("connection", slConn);
+            ObjectNode req = JSON.createObjectNode().put("id", 77).put("method", "testConnection");
+            req.set("params", params);
+            ObjectNode reply = (ObjectNode) handle.invoke(null, req.toString());
+            assertFalse(reply.has("error"), "ServiceLoader fallback must load matching driver: " + reply);
+            assertTrue(reply.path("result").path("ok").asBoolean());
+
+            // Unmatched URL with missing class must still fail with ClassNotFoundException
+            ObjectNode unmatchedConn = JSON.createObjectNode();
+            unmatchedConn.put("connection_string", "jdbc:nonexistent-engine://127.0.0.1/demo");
+            unmatchedConn.put("jdbc_driver_class", "com.nonexistent.NoSuchDriver");
+            unmatchedConn.putArray("jdbc_driver_paths").add(tmpDir.toString());
+            ObjectNode badParams = JSON.createObjectNode();
+            badParams.set("connection", unmatchedConn);
+            ObjectNode badReq = JSON.createObjectNode().put("id", 78).put("method", "testConnection");
+            badReq.set("params", badParams);
+            ObjectNode badReply = (ObjectNode) handle.invoke(null, badReq.toString());
+            assertTrue(badReply.has("error"), "missing driver with no ServiceLoader URL match must error");
+            assertTrue(
+                badReply.path("error").path("message").asText().contains("com.nonexistent.NoSuchDriver"),
+                badReply.toString()
+            );
+        } finally {
+            java.nio.file.Files.walk(tmpDir)
+                .sorted(java.util.Comparator.reverseOrder())
+                .forEach(p -> p.toFile().delete());
+        }
+    }
+
+    @Test void cassandraListTablesAndGetColumnsQueryLiveSystemSchemaAndEscapeQuotes() throws Exception {
+        try (java.sql.Connection actual = java.sql.DriverManager.getConnection("jdbc:h2:mem:cass_sys_" + UUID.randomUUID())) {
+            try (java.sql.Statement st = actual.createStatement()) {
+                st.execute("CREATE SCHEMA system_schema");
+                st.execute("CREATE TABLE system_schema.tables(keyspace_name VARCHAR(128), table_name VARCHAR(128))");
+                st.execute("CREATE TABLE system_schema.columns(keyspace_name VARCHAR(128), table_name VARCHAR(128), column_name VARCHAR(128), type VARCHAR(128), kind VARCHAR(64), position INT)");
+                st.execute("INSERT INTO system_schema.tables VALUES ('catio_e2e', 'old_tbl'), ('catio_e2e', 'new_tbl'), ('ks''quote', 't''1')");
+                st.execute("INSERT INTO system_schema.columns VALUES " +
+                    "('catio_e2e', 'new_tbl', 'name', 'text', 'regular', -1), " +
+                    "('catio_e2e', 'new_tbl', 'ts', 'timestamp', 'clustering', 0), " +
+                    "('catio_e2e', 'new_tbl', 'id', 'int', 'partition_key', 0), " +
+                    "('ks''quote', 't''1', 'k', 'uuid', 'partition_key', 0)");
+            }
+
+            // Simulate cassandra-jdbc-wrapper stale DatabaseMetaData snapshot (only sees old_tbl, no columns for new_tbl)
+            java.sql.DatabaseMetaData realMeta = actual.getMetaData();
+            java.sql.DatabaseMetaData staleMeta = (java.sql.DatabaseMetaData) java.lang.reflect.Proxy.newProxyInstance(
+                CatioJdbcParityTest.class.getClassLoader(),
+                new Class<?>[]{java.sql.DatabaseMetaData.class},
+                (p, m, args) -> {
+                    if ("getTables".equals(m.getName())) {
+                        return actual.createStatement().executeQuery(
+                            "SELECT 'old_tbl' AS TABLE_NAME, 'TABLE' AS TABLE_TYPE, NULL AS REMARKS"
+                        );
+                    }
+                    if ("getColumns".equals(m.getName())) {
+                        return actual.createStatement().executeQuery(
+                            "SELECT '' AS COLUMN_NAME, '' AS TYPE_NAME, 1 AS NULLABLE, NULL AS COLUMN_DEF, NULL AS REMARKS, 0 AS COLUMN_SIZE, 0 AS DECIMAL_DIGITS WHERE 1=0"
+                        );
+                    }
+                    if ("getPrimaryKeys".equals(m.getName())) {
+                        return actual.createStatement().executeQuery("SELECT '' AS COLUMN_NAME WHERE 1=0");
+                    }
+                    try { return m.invoke(realMeta, args); } catch (java.lang.reflect.InvocationTargetException e) { throw e.getCause(); }
+                }
+            );
+            java.sql.Connection cassConn = (java.sql.Connection) java.lang.reflect.Proxy.newProxyInstance(
+                CatioJdbcParityTest.class.getClassLoader(),
+                new Class<?>[]{java.sql.Connection.class},
+                (p, m, args) -> {
+                    if ("getMetaData".equals(m.getName())) return staleMeta;
+                    try { return m.invoke(actual, args); } catch (java.lang.reflect.InvocationTargetException e) { throw e.getCause(); }
+                }
+            );
+
+            ObjectNode cfg = JSON.createObjectNode().put("connection_string", "jdbc:cassandra://127.0.0.1:9042/catio_e2e");
+            Method listTablesConn = CatioJdbcPlugin.class.getDeclaredMethod(
+                "listTables", java.sql.Connection.class, JsonNode.class, String.class, String.class
+            );
+            listTablesConn.setAccessible(true);
+            JsonNode tables = (JsonNode) listTablesConn.invoke(null, cassConn, cfg, "catio_e2e", "catio_e2e");
+            assertEquals(2, tables.size(), "must see newly created table despite stale metadata snapshot: " + tables);
+            assertTrue(tables.toString().contains("old_tbl") && tables.toString().contains("new_tbl"), tables.toString());
+
+            Method getColumnsConn = CatioJdbcPlugin.class.getDeclaredMethod(
+                "getColumns", java.sql.Connection.class, JsonNode.class, String.class, String.class, String.class
+            );
+            getColumnsConn.setAccessible(true);
+            JsonNode cols = (JsonNode) getColumnsConn.invoke(null, cassConn, cfg, "catio_e2e", "catio_e2e", "new_tbl");
+            assertEquals(3, cols.size(), "must return live columns from system_schema.columns: " + cols);
+            assertEquals("id", cols.get(0).path("name").asText());
+            assertTrue(cols.get(0).path("is_primary_key").asBoolean());
+            assertEquals("int", cols.get(0).path("data_type").asText());
+            assertEquals("ts", cols.get(1).path("name").asText());
+            assertTrue(cols.get(1).path("is_primary_key").asBoolean());
+            assertEquals("name", cols.get(2).path("name").asText());
+            assertFalse(cols.get(2).path("is_primary_key").asBoolean());
+
+            // Single quotes in keyspace/table names must be safely escaped
+            JsonNode quotedTables = (JsonNode) listTablesConn.invoke(null, cassConn, cfg, null, "ks'quote");
+            assertEquals(1, quotedTables.size(), quotedTables.toString());
+            assertEquals("t'1", quotedTables.get(0).path("name").asText());
+            JsonNode quotedCols = (JsonNode) getColumnsConn.invoke(null, cassConn, cfg, null, "ks'quote", "t'1");
+            assertEquals(1, quotedCols.size(), quotedCols.toString());
+            assertEquals("k", quotedCols.get(0).path("name").asText());
+        }
+    }
+
+    public static final class NoisyStdoutDriver implements java.sql.Driver {
+        @Override public java.sql.Connection connect(String url, java.util.Properties info) throws java.sql.SQLException {
+            if (!acceptsURL(url)) return null;
+            System.out.println("Log4j class not found, fallback to sl4j");
+            return java.sql.DriverManager.getConnection("jdbc:h2:mem:noisy_" + UUID.randomUUID(), "sa", "");
+        }
+        @Override public boolean acceptsURL(String url) { return url != null && url.startsWith("jdbc:catio-noisy-stdout:"); }
+        @Override public java.sql.DriverPropertyInfo[] getPropertyInfo(String url, java.util.Properties info) { return new java.sql.DriverPropertyInfo[0]; }
+        @Override public int getMajorVersion() { return 1; }
+        @Override public int getMinorVersion() { return 0; }
+        @Override public boolean jdbcCompliant() { return false; }
+        @Override public java.util.logging.Logger getParentLogger() { return java.util.logging.Logger.getGlobal(); }
+    }
+
+    public static final class ServiceLoaderFallbackDriver implements java.sql.Driver {
+        @Override public java.sql.Connection connect(String url, java.util.Properties info) throws java.sql.SQLException {
+            if (!acceptsURL(url)) return null;
+            return java.sql.DriverManager.getConnection("jdbc:h2:mem:sl_" + UUID.randomUUID(), "sa", "");
+        }
+        @Override public boolean acceptsURL(String url) { return url != null && url.startsWith("jdbc:catio-sl-fallback:"); }
+        @Override public java.sql.DriverPropertyInfo[] getPropertyInfo(String url, java.util.Properties info) { return new java.sql.DriverPropertyInfo[0]; }
+        @Override public int getMajorVersion() { return 1; }
+        @Override public int getMinorVersion() { return 0; }
+        @Override public boolean jdbcCompliant() { return false; }
+        @Override public java.util.logging.Logger getParentLogger() { return java.util.logging.Logger.getGlobal(); }
+    }
+
     public static final class NoopTrigger implements org.h2.api.Trigger {
         @Override public void init(java.sql.Connection conn, String schemaName, String triggerName, String tableName, boolean before, int type) {}
         @Override public void fire(java.sql.Connection conn, Object[] oldRow, Object[] newRow) {}

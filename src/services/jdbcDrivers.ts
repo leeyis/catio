@@ -29,7 +29,7 @@ export interface JdbcDriverStatus {
  *  affordance even outside the Tauri runtime (dev/test). */
 export const JDBC_DOWNLOADABLE = new Set<string>([
   'oracle', 'db2', 'snowflake', 'trino', 'hive', 'neo4j', 'saphana', 'teradata',
-  'vertica', 'firebird', 'exasol', 'informix', 'iris', 'databricks', 'tdengine', 'kylin',
+  'vertica', 'firebird', 'exasol', 'informix', 'gbase8s', 'iris', 'databricks', 'tdengine', 'kylin',
   'dameng', 'kingbase', 'iotdb', 'yashandb', 'xugu',
 ])
 

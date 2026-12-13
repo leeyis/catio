@@ -106,4 +106,61 @@ class CatioJdbcLegacySchemaTest {
             assertTrue(fbSchemas.isEmpty(), "schemaless engine must return empty schema list: " + fbSchemas);
         }
     }
+
+    @Test void chineseUnsupportedSchemaErrorsAndIx000FallBackToLegacyGetSchemas() throws Exception {
+        try (Connection actual = DriverManager.getConnection("jdbc:h2:mem:legacy_zh_ix000")) {
+            var fromChineseUnsupported = CatioJdbcPlugin.listSchemas(
+                legacy(actual, new SQLException("此方法不支持", "HY000"), false),
+                actual.getCatalog(),
+                quirks(false)
+            );
+            assertTrue(fromChineseUnsupported.toString().contains("PUBLIC"), fromChineseUnsupported.toString());
+
+            var fromChineseUnimplemented = CatioJdbcPlugin.listSchemas(
+                legacy(actual, new SQLException("接口未实现", "HY000"), false),
+                actual.getCatalog(),
+                quirks(false)
+            );
+            assertTrue(fromChineseUnimplemented.toString().contains("PUBLIC"), fromChineseUnimplemented.toString());
+
+            var fromIx000 = CatioJdbcPlugin.listSchemas(
+                legacy(actual, new SQLException("gbase driver error", "IX000"), false),
+                actual.getCatalog(),
+                quirks(false)
+            );
+            assertTrue(fromIx000.toString().contains("PUBLIC"), fromIx000.toString());
+        }
+    }
+
+    @Test void cassandraQuirksIgnoreCatalogSoGetSchemasDoesNotFailWhenDatabaseSet() throws Exception {
+        var cassandraCfg = new com.fasterxml.jackson.databind.ObjectMapper()
+            .createObjectNode()
+            .put("connection_string", "jdbc:cassandra://127.0.0.1:9042/catio_e2e");
+        var quirks = CatioJdbcPlugin.driverQuirks(cassandraCfg);
+        assertTrue(quirks.ignoreCatalogForSchemaMetadata(), "jdbc:cassandra: must set ignoreCatalogForSchemaMetadata=true");
+
+        try (Connection actual = DriverManager.getConnection("jdbc:h2:mem:cassandra_catalog_guard")) {
+            DatabaseMetaData real = actual.getMetaData();
+            DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
+                CatioJdbcLegacySchemaTest.class.getClassLoader(),
+                new Class<?>[]{DatabaseMetaData.class},
+                (proxy, method, args) -> {
+                    if ("getSchemas".equals(method.getName()) && args != null && args.length == 2 && args[0] != null) {
+                        throw new SQLException("Catalog name must exactly match or be null.");
+                    }
+                    try { return method.invoke(real, args); } catch (InvocationTargetException e) { throw e.getCause(); }
+                }
+            );
+            Connection conn = (Connection) Proxy.newProxyInstance(
+                CatioJdbcLegacySchemaTest.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> {
+                    if ("getMetaData".equals(method.getName())) return meta;
+                    try { return method.invoke(actual, args); } catch (InvocationTargetException e) { throw e.getCause(); }
+                }
+            );
+            var schemas = CatioJdbcPlugin.listSchemas(conn, "catio_e2e", quirks);
+            assertTrue(schemas.toString().contains("PUBLIC"), "listSchemas must succeed when database is set: " + schemas);
+        }
+    }
 }

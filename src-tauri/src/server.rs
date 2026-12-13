@@ -1432,7 +1432,11 @@ async fn dispatch(st: &AppState, actor: &User, cmd: &str, args: Value) -> Result
             let drv = conns.get(require(&args, "connId")?).await.ok_or_else(InvokeError::not_found)?;
             let sql = require(&args, "sql")?;
             let ns = opt_str(&args, "defaultNamespace");
-            let built = crate::db::query_explain_sql::build_explain_sql(drv.db_type(), sql);
+            let built = crate::db::query_explain_sql::build_explain_sql_for_profile(
+                drv.db_type(),
+                drv.driver_profile(),
+                sql,
+            );
             match built.sql {
                 Some(explain_sql) => to_json_val(
                     conns.query_in_session(require(&args,"connId")?,&explain_sql,1000,ns,None,None,opt_str(&args,"querySessionId")).await?,
