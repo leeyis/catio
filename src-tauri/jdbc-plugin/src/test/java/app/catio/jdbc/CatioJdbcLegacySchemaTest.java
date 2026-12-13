@@ -54,4 +54,56 @@ class CatioJdbcLegacySchemaTest {
             assertThrows(IllegalStateException.class, () -> CatioJdbcPlugin.listSchemas(legacy(actual, new IllegalStateException("driver broken"), false), actual.getCatalog(), quirks(false)));
         }
     }
+
+    @Test void indexOutOfBoundsAndMethodNotSupportedFallBackToLegacyGetSchemas() throws Exception {
+        try (Connection actual = DriverManager.getConnection("jdbc:h2:mem:legacy_oob")) {
+            var fromOob = CatioJdbcPlugin.listSchemas(
+                legacy(actual, new StringIndexOutOfBoundsException("begin 0, end -1, length 0"), false),
+                actual.getCatalog(),
+                quirks(false)
+            );
+            assertTrue(fromOob.toString().contains("PUBLIC"), fromOob.toString());
+
+            var fromSqlNotSupported = CatioJdbcPlugin.listSchemas(
+                legacy(actual, new SQLException("Method not supported"), false),
+                actual.getCatalog(),
+                quirks(false)
+            );
+            assertTrue(fromSqlNotSupported.toString().contains("PUBLIC"), fromSqlNotSupported.toString());
+        }
+    }
+
+    @Test void emptySchemasFallBackToGetCatalogsForCatalogEnginesLikeTdengine() throws Exception {
+        try (Connection actual = DriverManager.getConnection("jdbc:h2:mem:legacy_catalog_fallback")) {
+            DatabaseMetaData real = actual.getMetaData();
+            ResultSet emptyRs = actual.createStatement().executeQuery("SELECT '' AS TABLE_SCHEM WHERE 1=0");
+            ResultSet catRs = actual.createStatement().executeQuery("SELECT 'catio_ts' AS TABLE_CAT UNION ALL SELECT 'metrics' AS TABLE_CAT");
+            DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
+                CatioJdbcLegacySchemaTest.class.getClassLoader(),
+                new Class<?>[]{DatabaseMetaData.class},
+                (proxy, method, args) -> {
+                    if ("getSchemas".equals(method.getName())) return emptyRs;
+                    if ("getCatalogs".equals(method.getName())) return catRs;
+                    try { return method.invoke(real, args); } catch (InvocationTargetException e) { throw e.getCause(); }
+                }
+            );
+            Connection conn = (Connection) Proxy.newProxyInstance(
+                CatioJdbcLegacySchemaTest.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> {
+                    if ("getMetaData".equals(method.getName())) return meta;
+                    if ("getSchema".equals(method.getName())) return null;
+                    try { return method.invoke(actual, args); } catch (InvocationTargetException e) { throw e.getCause(); }
+                }
+            );
+            var schemas = CatioJdbcPlugin.listSchemas(conn, null, quirks(false));
+            assertTrue(schemas.toString().contains("catio_ts"), "must fall back to getCatalogs: " + schemas);
+            assertTrue(schemas.toString().contains("metrics"), "must fall back to getCatalogs: " + schemas);
+
+            // Schemaless engines (Firebird / Access) must NOT turn .fdb/.accdb file paths into schemas
+            var schemalessQuirks = new CatioJdbcPlugin.JdbcDriverQuirks(true, false, false, false, false, true);
+            var fbSchemas = CatioJdbcPlugin.listSchemas(conn, "/var/lib/firebird/data/catio.fdb", schemalessQuirks);
+            assertTrue(fbSchemas.isEmpty(), "schemaless engine must return empty schema list: " + fbSchemas);
+        }
+    }
 }

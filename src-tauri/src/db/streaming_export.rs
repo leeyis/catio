@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::dialect::{is_internal_row_identity_column, paginate, qualified_table, quote_ident};
+use crate::db::dialect::{
+    is_internal_row_identity_column, paginate, qualified_table_for_profile, quote_ident_for_profile,
+};
 use crate::db::driver::Driver;
 use crate::db::export::{build_insert_statements_typed, DEFAULT_INSERT_BATCH_SIZE};
 use crate::db::manager::ConnManager;
@@ -442,6 +444,7 @@ pub struct StreamingTableEncoder<W: Write> {
     writer: BufWriter<W>,
     format: ExportFormat,
     db: DatabaseType,
+    driver_profile: Option<String>,
     has_schemas: bool,
     schema: Option<String>,
     table: String,
@@ -548,6 +551,7 @@ impl<W: Write> StreamingTableEncoder<W> {
             writer,
             format,
             db,
+            driver_profile: None,
             has_schemas,
             schema,
             table,
@@ -556,6 +560,11 @@ impl<W: Write> StreamingTableEncoder<W> {
             wrote_json_item: false,
             finished: false,
         })
+    }
+
+    pub fn with_driver_profile(mut self, driver_profile: Option<String>) -> Self {
+        self.driver_profile = driver_profile;
+        self
     }
 
     pub fn write_batch(
@@ -622,8 +631,9 @@ impl<W: Write> StreamingTableEncoder<W> {
                 }
             }
             ExportFormat::Sql => {
-                let stmts = build_insert_statements_typed(
+                let stmts = build_export_insert_statements(
                     self.db,
+                    self.driver_profile.as_deref(),
                     self.has_schemas,
                     self.schema.as_deref(),
                     &self.table,
@@ -865,31 +875,99 @@ fn resolve_schema_opt(schema: &str) -> Option<&str> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_export_insert_statements(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    rows: &[Vec<Value>],
+    batch_size: usize,
+    binary_cells: &[[usize; 2]],
+) -> Result<Vec<String>, DbError> {
+    if db != DatabaseType::Jdbc || driver_profile.is_none() {
+        return build_insert_statements_typed(
+            db,
+            has_schemas,
+            schema,
+            table,
+            columns,
+            rows,
+            batch_size,
+            binary_cells,
+        );
+    }
+    if columns.is_empty() || rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    if rows.iter().any(|row| row.len() != columns.len())
+        || binary_cells
+            .iter()
+            .any(|[r, c]| *r >= rows.len() || *c >= columns.len())
+    {
+        return Err(DbError::QueryFailed("Invalid export row/column metadata".into()));
+    }
+    let binary: HashSet<[usize; 2]> = binary_cells.iter().copied().collect();
+    let target = qualified_table_for_profile(db, driver_profile, has_schemas, schema, table);
+    let names = columns
+        .iter()
+        .map(|c| quote_ident_for_profile(db, driver_profile, c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let batch = batch_size.max(1);
+    rows.chunks(batch)
+        .enumerate()
+        .map(|(chunk_index, chunk)| {
+            let values = chunk
+                .iter()
+                .enumerate()
+                .map(|(r, row)| {
+                    let cells = row
+                        .iter()
+                        .enumerate()
+                        .map(|(c, value)| {
+                            crate::db::typed_value::sql_value(
+                                db,
+                                value,
+                                binary.contains(&[chunk_index * batch + r, c]),
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(format!("({})", cells.join(", ")))
+                })
+                .collect::<Result<Vec<_>, DbError>>()?;
+            Ok(format!("INSERT INTO {target} ({names}) VALUES {};", values.join(", ")))
+        })
+        .collect()
+}
+
 fn build_count_sql(
     db: DatabaseType,
+    driver_profile: Option<&str>,
     has_schemas: bool,
     schema: Option<&str>,
     table: &str,
     where_clause: Option<&str>,
 ) -> String {
-    let tbl = qualified_table(db, has_schemas, schema, table);
+    let tbl = qualified_table_for_profile(db, driver_profile, has_schemas, schema, table);
     match where_clause {
         Some(w) => format!("SELECT COUNT(*) AS cnt FROM {tbl} WHERE {w}"),
         None => format!("SELECT COUNT(*) AS cnt FROM {tbl}"),
     }
 }
 
-fn build_select_page_sql(
+fn build_select_base_sql(
     db: DatabaseType,
+    driver_profile: Option<&str>,
     has_schemas: bool,
     schema: Option<&str>,
     table: &str,
     where_clause: Option<&str>,
     order_col: Option<&str>,
-    limit: u32,
-    offset: u32,
 ) -> String {
-    let tbl = qualified_table(db, has_schemas, schema, table);
+    let tbl = qualified_table_for_profile(db, driver_profile, has_schemas, schema, table);
     let mut base = format!("SELECT * FROM {tbl}");
     if let Some(w) = where_clause {
         base.push_str(" WHERE ");
@@ -897,13 +975,57 @@ fn build_select_page_sql(
     }
     if db == DatabaseType::Sqlserver {
         match order_col {
-            Some(c) => base.push_str(&format!(" ORDER BY {}", quote_ident(db, c))),
+            Some(c) => base.push_str(&format!(
+                " ORDER BY {}",
+                quote_ident_for_profile(db, driver_profile, c)
+            )),
             None => base.push_str(" ORDER BY (SELECT NULL)"),
         }
     } else if let Some(c) = order_col {
-        base.push_str(&format!(" ORDER BY {}", quote_ident(db, c)));
+        base.push_str(&format!(
+            " ORDER BY {}",
+            quote_ident_for_profile(db, driver_profile, c)
+        ));
     }
-    paginate(db, &base, limit, offset)
+    base
+}
+
+/// Fetch one page of table rows for streaming export.
+/// For `DatabaseType::Jdbc`, delegates to `read_drv.paginated_query_cancellable` so the
+/// Java sidecar handles cursor-window paging (`maxRows`/`offsetRows`) without emitting
+/// engine-incompatible `LIMIT n OFFSET m` syntax (Oracle, Informix, Firebird, Trino, Exasol).
+#[allow(clippy::too_many_arguments)]
+async fn fetch_export_page(
+    read_drv: &Arc<dyn Driver>,
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    where_clause: Option<&str>,
+    order_col: Option<&str>,
+    page_limit: u32,
+    offset: u32,
+    cancel: CancellationToken,
+) -> Result<crate::db::result::QueryResult, DbError> {
+    let base = build_select_base_sql(
+        db,
+        driver_profile,
+        has_schemas,
+        schema,
+        table,
+        where_clause,
+        order_col,
+    );
+    if db == DatabaseType::Jdbc {
+        return read_drv
+            .paginated_query_cancellable(&base, page_limit, offset, None, cancel)
+            .await;
+    }
+    let sql = paginate(db, &base, page_limit, offset);
+    read_drv
+        .query_cancellable(&sql, page_limit, None, cancel)
+        .await
 }
 
 fn parse_count_value(val: Option<&Value>) -> Option<u64> {
@@ -1073,8 +1195,13 @@ pub async fn start_streaming_export(
         .ok_or_else(|| DbError::NotFound(req.conn_id.clone()))?;
 
     let db = drv.db_type();
-    let schema_opt = resolve_schema_opt(&req.schema);
-    let has_schemas = schema_opt.is_some();
+    let driver_profile = drv.driver_profile().map(str::to_string);
+    let schema_opt = if drv.has_schemas() {
+        resolve_schema_opt(&req.schema)
+    } else {
+        None
+    };
+    let has_schemas = drv.has_schemas() && schema_opt.is_some();
 
     // Validate WHERE filter if provided (prevent SQL injection).
     let validated_where = match req.where_clause.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1222,7 +1349,14 @@ pub async fn start_streaming_export(
                 } else {
                     None
                 };
-                let count_sql = build_count_sql(db, has_schemas, schema_opt, &plan.name, where_for_tbl);
+                let count_sql = build_count_sql(
+                    db,
+                    driver_profile.as_deref(),
+                    has_schemas,
+                    schema_opt,
+                    &plan.name,
+                    where_for_tbl,
+                );
                 match read_drv
                     .query_cancellable(&count_sql, 1, None, cancel.clone())
                     .await
@@ -1371,14 +1505,21 @@ pub async fn start_streaming_export(
                             }
                             None => page_size,
                         };
-                        let sql = build_select_page_sql(
-                            db, has_schemas, schema_opt, &plan.name, where_for_tbl,
-                            plan.pk_order_col.as_deref(), page_limit, offset,
-                        );
-                        let mut qr = read_drv
-                            .query_cancellable(&sql, page_limit, None, cancel.clone())
-                            .await
-                            .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
+                        let mut qr = fetch_export_page(
+                            &read_drv,
+                            db,
+                            driver_profile.as_deref(),
+                            has_schemas,
+                            schema_opt,
+                            &plan.name,
+                            where_for_tbl,
+                            plan.pk_order_col.as_deref(),
+                            page_limit,
+                            offset,
+                            cancel.clone(),
+                        )
+                        .await
+                        .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                         strip_hidden_identity_columns(&mut qr, &cols);
                         if !sheet_started {
                             cols = qr.columns.iter().map(|c| c.name.clone()).collect();
@@ -1538,14 +1679,21 @@ pub async fn start_streaming_export(
                         }
                         None => page_size,
                     };
-                    let sql = build_select_page_sql(
-                        db, has_schemas, schema_opt, &plan.name, where_for_tbl,
-                        plan.pk_order_col.as_deref(), page_limit, offset,
-                    );
-                    let mut qr = read_drv
-                        .query_cancellable(&sql, page_limit, None, cancel.clone())
-                        .await
-                        .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
+                    let mut qr = fetch_export_page(
+                        &read_drv,
+                        db,
+                        driver_profile.as_deref(),
+                        has_schemas,
+                        schema_opt,
+                        &plan.name,
+                        where_for_tbl,
+                        plan.pk_order_col.as_deref(),
+                        page_limit,
+                        offset,
+                        cancel.clone(),
+                    )
+                    .await
+                    .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                     strip_hidden_identity_columns(&mut qr, &cols);
                     if !entry_open {
                         cols = qr.columns.iter().map(|c| c.name.clone()).collect();
@@ -1620,10 +1768,18 @@ pub async fn start_streaming_export(
                                 }
                             }
                             ExportFormat::Sql => {
-                                let stmts = build_insert_statements_typed(
-                                    db, has_schemas, schema_opt, &plan.name, &cols, &qr.rows,
-                                    batch_size, &qr.binary_cells,
-                                ).map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
+                                let stmts = build_export_insert_statements(
+                                    db,
+                                    driver_profile.as_deref(),
+                                    has_schemas,
+                                    schema_opt,
+                                    &plan.name,
+                                    &cols,
+                                    &qr.rows,
+                                    batch_size,
+                                    &qr.binary_cells,
+                                )
+                                .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                                 for stmt in stmts {
                                     writeln!(z, "{stmt}")
                                         .map_err(|e| (DbError::Io(e.to_string()), current_phase.clone(), exported_rows, known_total_rows))?;
@@ -1693,14 +1849,21 @@ pub async fn start_streaming_export(
                         }
                         None => page_size,
                     };
-                    let sql = build_select_page_sql(
-                        db, has_schemas, schema_opt, &plan.name, where_for_tbl,
-                        plan.pk_order_col.as_deref(), page_limit, offset,
-                    );
-                    let mut qr = read_drv
-                        .query_cancellable(&sql, page_limit, None, cancel.clone())
-                        .await
-                        .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
+                    let mut qr = fetch_export_page(
+                        &read_drv,
+                        db,
+                        driver_profile.as_deref(),
+                        has_schemas,
+                        schema_opt,
+                        &plan.name,
+                        where_for_tbl,
+                        plan.pk_order_col.as_deref(),
+                        page_limit,
+                        offset,
+                        cancel.clone(),
+                    )
+                    .await
+                    .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                     strip_hidden_identity_columns(&mut qr, &cols);
                     if !sheet_started {
                         cols = qr.columns.iter().map(|c| c.name.clone()).collect();
@@ -1761,14 +1924,21 @@ pub async fn start_streaming_export(
                         None => page_size,
                     };
                     if page_limit > 0 {
-                        let sql = build_select_page_sql(
-                            db, has_schemas, schema_opt, &plan.name, where_for_tbl,
-                            plan.pk_order_col.as_deref(), page_limit, 0,
-                        );
-                        let mut qr = read_drv
-                            .query_cancellable(&sql, page_limit, None, cancel.clone())
-                            .await
-                            .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
+                        let mut qr = fetch_export_page(
+                            &read_drv,
+                            db,
+                            driver_profile.as_deref(),
+                            has_schemas,
+                            schema_opt,
+                            &plan.name,
+                            where_for_tbl,
+                            plan.pk_order_col.as_deref(),
+                            page_limit,
+                            0,
+                            cancel.clone(),
+                        )
+                        .await
+                        .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                         strip_hidden_identity_columns(&mut qr, &cols);
                         cols = qr.columns.iter().map(|c| c.name.clone()).collect();
                         first_page = Some(qr);
@@ -1794,7 +1964,8 @@ pub async fn start_streaming_export(
                     &exported_at,
                     is_first,
                 )
-                .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
+                .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?
+                .with_driver_profile(driver_profile.clone());
 
                 if need_data {
                     let mut table_rows: u64 = 0;
@@ -1843,14 +2014,21 @@ pub async fn start_streaming_export(
                             }
                             None => page_size,
                         };
-                        let sql = build_select_page_sql(
-                            db, has_schemas, schema_opt, &plan.name, where_for_tbl,
-                            plan.pk_order_col.as_deref(), page_limit, offset,
-                        );
-                        let mut qr = read_drv
-                            .query_cancellable(&sql, page_limit, None, cancel.clone())
-                            .await
-                            .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
+                        let mut qr = fetch_export_page(
+                            &read_drv,
+                            db,
+                            driver_profile.as_deref(),
+                            has_schemas,
+                            schema_opt,
+                            &plan.name,
+                            where_for_tbl,
+                            plan.pk_order_col.as_deref(),
+                            page_limit,
+                            offset,
+                            cancel.clone(),
+                        )
+                        .await
+                        .map_err(|e| (e, current_phase.clone(), exported_rows, known_total_rows))?;
                         strip_hidden_identity_columns(&mut qr, &cols);
                         let got = qr.rows.len();
                         if got > 0 {
@@ -2340,5 +2518,217 @@ mod tests {
         assert!(sql.contains("CREATE TABLE `users` (`id` BIGINT PRIMARY KEY, `raw` BLOB);"));
         assert!(sql.contains("INSERT INTO `users` (`id`, `raw`) VALUES (1, X'deadbeef');"));
         assert!(sql.trim_end().ends_with("SET FOREIGN_KEY_CHECKS = 1;"));
+    }
+
+    #[tokio::test]
+    async fn jdbc_streaming_export_uses_paginated_query_without_limit_or_offset() {
+        use crate::db::driver::{ColumnDef, ErRelation, TableInfo, TableStructure};
+        use crate::db::result::{ColumnInfo, QueryResult};
+        use std::sync::Mutex;
+
+        struct RecordingJdbcDriver {
+            profile: String,
+            executed_sqls: Arc<Mutex<Vec<String>>>,
+            paginated_calls: Arc<Mutex<Vec<(String, u32, u32)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Driver for RecordingJdbcDriver {
+            fn db_type(&self) -> DatabaseType {
+                DatabaseType::Jdbc
+            }
+            fn driver_profile(&self) -> Option<&str> {
+                Some(&self.profile)
+            }
+            async fn test(&self) -> Result<String, DbError> {
+                Ok("mock-jdbc".into())
+            }
+            async fn query(&self, sql: &str, _max_rows: u32) -> Result<QueryResult, DbError> {
+                self.executed_sqls.lock().unwrap().push(sql.to_string());
+                let upper = sql.to_ascii_uppercase();
+                if upper.contains(" LIMIT ") || upper.contains(" OFFSET ") {
+                    return Err(DbError::QueryFailed(format!(
+                        "ORA-03049: invalid LIMIT/OFFSET in JDBC SQL: {sql}"
+                    )));
+                }
+                if upper.starts_with("SELECT COUNT(*)") {
+                    return Ok(QueryResult {
+                        columns: vec![ColumnInfo { name: "cnt".into(), type_name: "INT".into(), pk: false }],
+                        rows: vec![vec![json!(2)]],
+                        ..Default::default()
+                    });
+                }
+                Ok(QueryResult::default())
+            }
+            async fn paginated_query_cancellable(
+                &self,
+                sql: &str,
+                limit: u32,
+                offset: u32,
+                _namespace: Option<&str>,
+                _cancel: CancellationToken,
+            ) -> Result<QueryResult, DbError> {
+                self.paginated_calls
+                    .lock()
+                    .unwrap()
+                    .push((sql.to_string(), limit, offset));
+                let upper = sql.to_ascii_uppercase();
+                if upper.contains(" LIMIT ") || upper.contains(" OFFSET ") {
+                    return Err(DbError::QueryFailed(format!(
+                        "paginated_query base SQL must not contain LIMIT/OFFSET: {sql}"
+                    )));
+                }
+                let all_rows = vec![
+                    vec![json!(1), json!("alpha")],
+                    vec![json!(2), json!("beta")],
+                ];
+                let slice: Vec<Vec<Value>> = all_rows
+                    .into_iter()
+                    .skip(offset as usize)
+                    .take(limit as usize)
+                    .collect();
+                Ok(QueryResult {
+                    columns: vec![
+                        ColumnInfo { name: "ID".into(), type_name: "INT".into(), pk: true },
+                        ColumnInfo { name: "NAME".into(), type_name: "VARCHAR".into(), pk: false },
+                    ],
+                    rows: slice,
+                    ..Default::default()
+                })
+            }
+            async fn list_schemas(&self) -> Result<Vec<String>, DbError> {
+                Ok(vec!["HR".into()])
+            }
+            async fn list_tables(&self, _schema: &str) -> Result<Vec<TableInfo>, DbError> {
+                Ok(vec![TableInfo { name: "ITEMS".into(), kind: "table".into(), rows_estimate: None }])
+            }
+            async fn table_structure(&self, _schema: &str, _table: &str) -> Result<TableStructure, DbError> {
+                Ok(TableStructure {
+                    columns: vec![
+                        ColumnDef { name: "ID".into(), type_name: "INT".into(), nullable: false, default: None, key: "PK".into(), comment: String::new() },
+                        ColumnDef { name: "NAME".into(), type_name: "VARCHAR".into(), nullable: true, default: None, key: String::new(), comment: String::new() },
+                    ],
+                    ..Default::default()
+                })
+            }
+            async fn er_relations(&self, _schema: &str) -> Result<Vec<ErRelation>, DbError> {
+                Ok(vec![])
+            }
+        }
+
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let paginated = Arc::new(Mutex::new(Vec::new()));
+        let drv: Arc<dyn Driver> = Arc::new(RecordingJdbcDriver {
+            profile: "oracle".into(),
+            executed_sqls: executed.clone(),
+            paginated_calls: paginated.clone(),
+        });
+        let mgr = ConnManager::default();
+        mgr.insert("ora-1".into(), drv).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("items.csv");
+        let req = StreamingExportRequest {
+            conn_id: "ora-1".into(),
+            database: "FREEPDB1".into(),
+            schema: "HR".into(),
+            selected_tables: vec!["ITEMS".into()],
+            format: ExportFormat::Csv,
+            path: Some(out_path.to_string_lossy().into_owned()),
+            include_structure: false,
+            include_data: true,
+            ..Default::default()
+        };
+        let res = start_streaming_export(
+            &mgr,
+            req,
+            None,
+            None,
+            None,
+            ExportDestination::Desktop { path: out_path.clone() },
+            None,
+        )
+        .await
+        .expect("JDBC streaming export must succeed without LIMIT/OFFSET");
+        assert_eq!(res.exported_rows, 2);
+        let calls = paginated.lock().unwrap();
+        assert!(!calls.is_empty(), "JDBC streaming export must call paginated_query_cancellable");
+        assert_eq!(calls[0].0, r#"SELECT * FROM "HR"."ITEMS" ORDER BY "ID""#);
+        let csv = std::fs::read_to_string(&out_path).unwrap();
+        assert!(csv.contains("1,alpha") && csv.contains("2,beta"), "{csv}");
+
+        // Firebird (schemaless) must omit schema prefix from count & select SQL
+        let fb_exec = Arc::new(Mutex::new(Vec::new()));
+        let fb_paged = Arc::new(Mutex::new(Vec::new()));
+        let fb_drv: Arc<dyn Driver> = Arc::new(RecordingJdbcDriver {
+            profile: "firebird".into(),
+            executed_sqls: fb_exec.clone(),
+            paginated_calls: fb_paged.clone(),
+        });
+        assert!(!fb_drv.has_schemas());
+        mgr.insert("fb-1".into(), fb_drv).await;
+        let fb_out = dir.path().join("fb_items.csv");
+        start_streaming_export(
+            &mgr,
+            StreamingExportRequest {
+                conn_id: "fb-1".into(),
+                database: "/var/lib/firebird/data/catio.fdb".into(),
+                schema: "/var/lib/firebird/data/catio.fdb".into(),
+                selected_tables: vec!["ITEMS".into()],
+                format: ExportFormat::Csv,
+                path: Some(fb_out.to_string_lossy().into_owned()),
+                include_structure: false,
+                include_data: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            ExportDestination::Desktop { path: fb_out },
+            None,
+        )
+        .await
+        .expect("Firebird streaming export must omit schema prefix and LIMIT");
+        assert_eq!(fb_exec.lock().unwrap()[0], r#"SELECT COUNT(*) AS cnt FROM "ITEMS""#);
+        assert_eq!(fb_paged.lock().unwrap()[0].0, r#"SELECT * FROM "ITEMS" ORDER BY "ID""#);
+
+        // Hive SQL export must use backticks in count, select, AND emitted INSERT statements
+        let hive_exec = Arc::new(Mutex::new(Vec::new()));
+        let hive_paged = Arc::new(Mutex::new(Vec::new()));
+        let hive_drv: Arc<dyn Driver> = Arc::new(RecordingJdbcDriver {
+            profile: "hive".into(),
+            executed_sqls: hive_exec.clone(),
+            paginated_calls: hive_paged.clone(),
+        });
+        mgr.insert("hive-1".into(), hive_drv).await;
+        let hive_out = dir.path().join("hive_items.sql");
+        start_streaming_export(
+            &mgr,
+            StreamingExportRequest {
+                conn_id: "hive-1".into(),
+                database: "default".into(),
+                schema: "default".into(),
+                selected_tables: vec!["ITEMS".into()],
+                format: ExportFormat::Sql,
+                path: Some(hive_out.to_string_lossy().into_owned()),
+                include_structure: false,
+                include_data: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            ExportDestination::Desktop { path: hive_out.clone() },
+            None,
+        )
+        .await
+        .expect("Hive SQL streaming export must use backticks and paginated_query");
+        assert_eq!(hive_exec.lock().unwrap()[0], "SELECT COUNT(*) AS cnt FROM `default`.`ITEMS`");
+        assert_eq!(hive_paged.lock().unwrap()[0].0, "SELECT * FROM `default`.`ITEMS` ORDER BY `ID`");
+        let hive_sql = std::fs::read_to_string(&hive_out).unwrap();
+        assert!(
+            hive_sql.contains("INSERT INTO `default`.`ITEMS` (`ID`, `NAME`) VALUES (1, 'alpha'), (2, 'beta');"),
+            "{hive_sql}"
+        );
     }
 }

@@ -48,23 +48,30 @@ import java.util.logging.Logger;
 public final class CatioJdbcPlugin {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int MAX_ROWS = 10_000;
-    private static final JdbcDriverQuirks DEFAULT_QUIRKS = new JdbcDriverQuirks(false, false, false, false, false);
-    private static final JdbcDriverQuirks USE_CATALOG_QUIRKS = new JdbcDriverQuirks(false, false, false, true, false);
-    private static final JdbcDriverQuirks KINGBASE_QUIRKS = new JdbcDriverQuirks(false, false, false, false, true);
-    private static final JdbcDriverQuirks YASHAN_QUIRKS = new JdbcDriverQuirks(true, true, false, false, false);
-    private static final JdbcDriverQuirks IRIS_QUIRKS = new JdbcDriverQuirks(true, false, true, false, false);
-    private static final JdbcDriverQuirks ORACLE_QUIRKS = new JdbcDriverQuirks(false, true, false, false, false);
+    private static final JdbcDriverQuirks DEFAULT_QUIRKS = new JdbcDriverQuirks(false, false, false, false, false, false);
+    private static final JdbcDriverQuirks USE_CATALOG_QUIRKS = new JdbcDriverQuirks(false, false, false, true, false, false);
+    private static final JdbcDriverQuirks KINGBASE_QUIRKS = new JdbcDriverQuirks(false, false, false, false, true, false);
+    private static final JdbcDriverQuirks YASHAN_QUIRKS = new JdbcDriverQuirks(true, true, false, false, false, false);
+    private static final JdbcDriverQuirks IRIS_QUIRKS = new JdbcDriverQuirks(true, false, true, false, false, false);
+    private static final JdbcDriverQuirks ORACLE_QUIRKS = new JdbcDriverQuirks(false, true, false, false, false, false);
+    private static final JdbcDriverQuirks IOTDB_QUIRKS = new JdbcDriverQuirks(true, false, false, false, false, false);
+    private static final JdbcDriverQuirks SCHEMALESS_QUIRKS = new JdbcDriverQuirks(true, false, false, false, false, true);
     private static final List<JdbcDriverQuirkRule> DRIVER_QUIRK_RULES = List.of(
         new JdbcDriverQuirkRule("jdbc:mysql:", USE_CATALOG_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:mariadb:", USE_CATALOG_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:starrocks:", USE_CATALOG_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:doris:", USE_CATALOG_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:hive2:", USE_CATALOG_QUIRKS),
+        new JdbcDriverQuirkRule("jdbc:taos-rs:", USE_CATALOG_QUIRKS),
+        new JdbcDriverQuirkRule("jdbc:taos:", USE_CATALOG_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:kingbase", KINGBASE_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:yasdb:", YASHAN_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:iris:", IRIS_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:oracle:", ORACLE_QUIRKS),
-        new JdbcDriverQuirkRule("jdbc:dm:", ORACLE_QUIRKS)
+        new JdbcDriverQuirkRule("jdbc:dm:", ORACLE_QUIRKS),
+        new JdbcDriverQuirkRule("jdbc:iotdb:", IOTDB_QUIRKS),
+        new JdbcDriverQuirkRule("jdbc:firebirdsql:", SCHEMALESS_QUIRKS),
+        new JdbcDriverQuirkRule("jdbc:ucanaccess:", SCHEMALESS_QUIRKS)
     );
     private static String registeredDriverKey = "";
     private static final Map<Long,SessionRuntime.ActiveStatement> activeStatements = SessionRuntime.activeStatements;
@@ -74,8 +81,25 @@ public final class CatioJdbcPlugin {
         boolean useOracleMetadata,
         boolean caseInsensitiveSchemaMetadata,
         boolean useCatalogFallbackSql,
-        boolean ignoreCatalogForSchemaMetadata
+        boolean ignoreCatalogForSchemaMetadata,
+        boolean schemaless
     ) {
+        JdbcDriverQuirks(
+            boolean skipExecutionContext,
+            boolean useOracleMetadata,
+            boolean caseInsensitiveSchemaMetadata,
+            boolean useCatalogFallbackSql,
+            boolean ignoreCatalogForSchemaMetadata
+        ) {
+            this(
+                skipExecutionContext,
+                useOracleMetadata,
+                caseInsensitiveSchemaMetadata,
+                useCatalogFallbackSql,
+                ignoreCatalogForSchemaMetadata,
+                false
+            );
+        }
     }
 
     private record JdbcDriverQuirkRule(String urlPrefix, JdbcDriverQuirks quirks) {
@@ -139,11 +163,145 @@ public final class CatioJdbcPlugin {
             response.set("result",handle(method,params,connection));
         } catch(Throwable error) {
             if("openSession".equals(method))SessionRuntime.close(sessionId);
-            ObjectNode message=MAPPER.createObjectNode();message.put("message",error.getMessage()==null?error.toString():error.getMessage());
-            if(error instanceof SQLException sqlError)message.put("sql_state",sqlError.getSQLState());
+            ObjectNode message=MAPPER.createObjectNode();message.put("message",formatErrorMessage(error));
+            String sqlState = extractSqlState(error);
+            if(sqlState != null)message.put("sql_state",sqlState);
             response.set("error",message);
         } finally {SessionRuntime.leave();if(locked)session.operation.unlock();}
         return response;
+    }
+
+    static String formatErrorMessage(Throwable error) {
+        if (error == null) {
+            return "JDBC request failed";
+        }
+        String topMsg = error.getMessage();
+        String base = (topMsg == null || topMsg.isBlank()) ? error.getClass().getSimpleName() : topMsg.trim();
+        StringBuilder sb = new StringBuilder(base);
+        Set<Throwable> visited = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        visited.add(error);
+        Throwable current = nextCause(error);
+        int depth = 0;
+        while (current != null && depth < 8 && visited.add(current)) {
+            String causeMsg = current.getMessage();
+            String causeType = current.getClass().getSimpleName();
+            if (causeMsg != null && !causeMsg.isBlank()) {
+                String trimmed = causeMsg.trim();
+                if (!sb.toString().contains(trimmed)) {
+                    sb.append(" | Caused by: ").append(causeType).append(": ").append(trimmed);
+                }
+            } else if (!sb.toString().contains(causeType)) {
+                sb.append(" | Caused by: ").append(causeType);
+            }
+            current = nextCause(current);
+            depth++;
+        }
+        return sb.toString();
+    }
+
+    private static Throwable nextCause(Throwable error) {
+        if (error.getCause() != null && error.getCause() != error) {
+            return error.getCause();
+        }
+        if (error instanceof SQLException sqlEx && sqlEx.getNextException() != null && sqlEx.getNextException() != error) {
+            return sqlEx.getNextException();
+        }
+        return null;
+    }
+
+    private static String extractSqlState(Throwable error) {
+        Set<Throwable> visited = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        Throwable current = error;
+        int depth = 0;
+        while (current != null && depth < 8 && visited.add(current)) {
+            if (current instanceof SQLException sqlEx && sqlEx.getSQLState() != null && !sqlEx.getSQLState().isBlank()) {
+                return sqlEx.getSQLState();
+            }
+            current = nextCause(current);
+            depth++;
+        }
+        return null;
+    }
+
+    static void populateConnectionMetadata(Connection conn, ObjectNode result) {
+        DatabaseMetaData md = null;
+        try {
+            md = conn.getMetaData();
+        } catch (Throwable ignored) {
+        }
+        String product = "";
+        String version = "";
+        if (md != null) {
+            try {
+                String p = md.getDatabaseProductName();
+                if (p != null) {
+                    product = p.trim();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                String v = md.getDatabaseProductVersion();
+                if (v != null) {
+                    version = v.trim();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        String combined = (product + " " + version).trim();
+        if (!combined.isEmpty()) {
+            result.put("version", combined);
+        }
+        if (md != null) {
+            try {
+                result.put("transactions", md.supportsTransactions());
+            } catch (Throwable ignored) {
+            }
+            try {
+                result.put("er", md.supportsIntegrityEnhancementFacility());
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            result.put("writable", !conn.isReadOnly());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static ObjectNode buildExecutionContext(Connection conn, JdbcDriverQuirks quirks) {
+        String schema = null;
+        String catalog = null;
+        try {
+            schema = emptyToNull(conn.getSchema());
+        } catch (Throwable ignored) {
+        }
+        try {
+            catalog = emptyToNull(conn.getCatalog());
+        } catch (Throwable ignored) {
+        }
+        if (schema == null && quirks.useOracleMetadata()) {
+            try (Statement statement = conn.createStatement();
+                 ResultSet rows = statement.executeQuery("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL")) {
+                if (rows != null && rows.next()) {
+                    schema = emptyToNull(rows.getString(1));
+                }
+            } catch (SQLException ignored) {
+            }
+        }
+        String preferred;
+        if (quirks.schemaless()) {
+            preferred = null;
+        } else if (quirks.useCatalogFallbackSql()) {
+            preferred = catalog != null ? catalog : schema;
+        } else {
+            // Schema-based engines (Vertica, Oracle, PG-style, Db2, etc.) must NOT
+            // misreport the database/catalog name as a schema when getSchema() is null.
+            preferred = schema;
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        putNullable(out, "schema", schema);
+        putNullable(out, "catalog", catalog);
+        putNullable(out, "default_namespace", preferred);
+        return out;
     }
 
     private static JsonNode handle(String method, JsonNode params, JsonNode connection) throws Exception {
@@ -153,35 +311,14 @@ public final class CatioJdbcPlugin {
                 ObjectNode result = MAPPER.createObjectNode();
                 result.put("ok", true);
                 result.put("query_sessions",true);
-                // Report a human-readable server version so catio's test() can
-                // surface it (mirrors the native drivers' SELECT version()).
-                try {
-                    DatabaseMetaData md = conn.getMetaData();
-                    result.put("transactions", md.supportsTransactions());
-                    result.put("er", md.supportsIntegrityEnhancementFacility());
-                    result.put("writable", !conn.isReadOnly());
-                    String product = md.getDatabaseProductName();
-                    String version = md.getDatabaseProductVersion();
-                    result.put("version", ((product == null ? "" : product) + " "
-                        + (version == null ? "" : version)).trim());
-                } catch (Throwable ignored) {
-                    // best-effort: some drivers reject getMetaData pre-query, and a
-                    // few (e.g. 达梦/DM) can throw an Error here — never let reading
-                    // the version number fail the connection itself.
-                }
+                // Report product/version first and isolate each capability probe so
+                // unsupported metadata methods never wipe out the real version string.
+                populateConnectionMetadata(conn, result);
                 yield result;
             }
             case "getExecutionContext" -> {
-                Connection conn=openConnection(connection);String schema=null,catalog=null;
-                try{schema=conn.getSchema();}catch(Throwable ignored){}
-                try{catalog=conn.getCatalog();}catch(Throwable ignored){}
-                if((schema==null||schema.isBlank())&&driverQuirks(connection).useOracleMetadata()) {
-                    try(Statement statement=conn.createStatement();ResultSet rows=statement.executeQuery("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL")) {
-                        if(rows.next())schema=rows.getString(1);
-                    }catch(SQLException ignored){}
-                }
-                String preferred=driverQuirks(connection).useCatalogFallbackSql()?catalog:(schema==null||schema.isBlank()?catalog:schema);
-                yield MAPPER.createObjectNode().put("schema",schema).put("catalog",catalog).put("default_namespace",preferred);
+                Connection conn = openConnection(connection);
+                yield buildExecutionContext(conn, driverQuirks(connection));
             }
             case "sessionStatus" -> {
                 Connection conn=openConnection(connection);
@@ -211,7 +348,9 @@ public final class CatioJdbcPlugin {
                 optionalText(params, "database"),
                 optionalText(params, "schema"),
                 requireText(params, "table"),
-                params.path("includeStorage").asBoolean(true)
+                params.has("includeStorage")
+                    ? params.path("includeStorage").asBoolean(true)
+                    : params.path("include_storage").asBoolean(true)
             );
             case "listExtendedObjects" -> listExtendedObjects(
                 connection,
@@ -296,6 +435,16 @@ public final class CatioJdbcPlugin {
         }
         SessionRuntime.closeConnection(session);
 
+        Properties properties = buildConnectionProperties(url, connection);
+        Connection opened=DriverManager.getConnection(url,properties);
+        synchronized(session) {
+            if(session.closed){opened.close();throw new SQLException("JDBC SQL session closed while connecting");}
+            session.connection=opened;session.connectionKey=key;
+        }
+        return opened;
+    }
+
+    static Properties buildConnectionProperties(String url, JsonNode connection) {
         Properties properties = new Properties();
         String username = optionalText(connection, "username");
         String password = optionalText(connection, "password");
@@ -305,21 +454,31 @@ public final class CatioJdbcPlugin {
         if (password != null) {
             properties.setProperty("password", password);
         }
-        applyConnectTimeout(connection, properties);
+        applyConnectTimeout(url, connection, properties);
         if (isOracleUrl(url)) {
             applyOracleProperties(connection, properties);
         }
-        Connection opened=DriverManager.getConnection(url,properties);
-        synchronized(session) {
-            if(session.closed){opened.close();throw new SQLException("JDBC SQL session closed while connecting");}
-            session.connection=opened;session.connectionKey=key;
+        if (urlMatchesPrefix(url, "jdbc:exa:")) {
+            if (connection.has("ssl_reject_unauthorized")
+                && !connection.path("ssl_reject_unauthorized").asBoolean(true)
+                && !urlHasParam(url, "validateservercertificate")) {
+                properties.putIfAbsent("validateservercertificate", "0");
+            }
         }
-        return opened;
+        if ((urlMatchesPrefix(url, "jdbc:informix-sqli:") || urlMatchesPrefix(url, "jdbc:gbasedbt-sqli:"))
+            && !urlHasParam(url, "DELIMIDENT")) {
+            properties.putIfAbsent("DELIMIDENT", "y");
+        }
+        return properties;
     }
 
-    private static void applyConnectTimeout(JsonNode connection, Properties properties) {
+    private static void applyConnectTimeout(String url, JsonNode connection, Properties properties) {
         int connectTimeoutSecs = positiveInt(connection, "connect_timeout_secs", 30);
         DriverManager.setLoginTimeout(connectTimeoutSecs);
+        // Trino & Exasol strictly whitelist connection Properties and reject loginTimeout/connectTimeout.
+        if (urlMatchesPrefix(url, "jdbc:trino:") || urlMatchesPrefix(url, "jdbc:exa:")) {
+            return;
+        }
         String value = Integer.toString(connectTimeoutSecs);
         properties.putIfAbsent("loginTimeout", value);
         properties.putIfAbsent("connectTimeout", value);
@@ -465,26 +624,44 @@ public final class CatioJdbcPlugin {
         Map<String, TreeMap<Integer, String>> columns = new LinkedHashMap<>();
         Map<String, TreeMap<Integer, ObjectNode>> columnDefs = new LinkedHashMap<>();
         try (ResultSet rs = meta.getIndexInfo(catalog, schema, table, false, false)) {
-            while (rs.next()) {
-                String name = rs.getString("INDEX_NAME"), column = rs.getString("COLUMN_NAME");
-                if (name == null || column == null || rs.getShort("TYPE") == DatabaseMetaData.tableIndexStatistic) continue;
-                ObjectNode item = indexes.computeIfAbsent(name, k -> MAPPER.createObjectNode().put("name", k));
-                item.put("unique", !rs.getBoolean("NON_UNIQUE"));
-                item.put("method", rs.getShort("TYPE") == DatabaseMetaData.tableIndexHashed ? "hash" : "btree");
-                String filterCond = rs.getString("FILTER_CONDITION");
-                if (filterCond != null && !filterCond.isBlank()) {
-                    item.put("predicate", filterCond.trim());
+            if (rs != null) {
+                while (rs.next()) {
+                    String rawName = rs.getString("INDEX_NAME");
+                    String rawColumn = rs.getString("COLUMN_NAME");
+                    String name = rawName == null ? null : rawName.trim();
+                    String column = rawColumn == null ? null : rawColumn.trim();
+                    if (name == null || name.isEmpty() || column == null || column.isEmpty()
+                        || rs.getShort("TYPE") == DatabaseMetaData.tableIndexStatistic) {
+                        continue;
+                    }
+                    ObjectNode item = indexes.computeIfAbsent(name, k -> MAPPER.createObjectNode().put("name", k));
+                    item.put("unique", !rs.getBoolean("NON_UNIQUE"));
+                    item.put("method", rs.getShort("TYPE") == DatabaseMetaData.tableIndexHashed ? "hash" : "btree");
+                    String filterCond = null;
+                    try {
+                        filterCond = rs.getString("FILTER_CONDITION");
+                    } catch (SQLException | RuntimeException ignored) {
+                    }
+                    if (filterCond != null && !filterCond.isBlank()) {
+                        item.put("predicate", filterCond.trim());
+                    }
+                    int ordinal = rs.getInt("ORDINAL_POSITION");
+                    columns.computeIfAbsent(name, k -> new TreeMap<>()).put(ordinal, column);
+                    ObjectNode cdef = MAPPER.createObjectNode();
+                    cdef.put("name", column);
+                    String ascDesc = null;
+                    try {
+                        ascDesc = rs.getString("ASC_OR_DESC");
+                    } catch (SQLException | RuntimeException ignored) {
+                    }
+                    if ("A".equalsIgnoreCase(ascDesc)) cdef.put("order", "ASC");
+                    else if ("D".equalsIgnoreCase(ascDesc)) cdef.put("order", "DESC");
+                    columnDefs.computeIfAbsent(name, k -> new TreeMap<>()).put(ordinal, cdef);
                 }
-                int ordinal = rs.getInt("ORDINAL_POSITION");
-                columns.computeIfAbsent(name, k -> new TreeMap<>()).put(ordinal, column);
-                ObjectNode cdef = MAPPER.createObjectNode();
-                cdef.put("name", column);
-                String ascDesc = rs.getString("ASC_OR_DESC");
-                if ("A".equalsIgnoreCase(ascDesc)) cdef.put("order", "ASC");
-                else if ("D".equalsIgnoreCase(ascDesc)) cdef.put("order", "DESC");
-                columnDefs.computeIfAbsent(name, k -> new TreeMap<>()).put(ordinal, cdef);
             }
-        } catch (SQLFeatureNotSupportedException unsupported) { return MAPPER.createArrayNode(); }
+        } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError | NullPointerException unsupported) {
+            return MAPPER.createArrayNode();
+        }
         ArrayNode result = MAPPER.createArrayNode();
         indexes.forEach((name, item) -> {
             item.put("columns", String.join(", ", columns.get(name).values()));
@@ -510,25 +687,35 @@ public final class CatioJdbcPlugin {
     private static ArrayNode foreignKeys(DatabaseMetaData meta, String catalog, String schema, String table) throws SQLException {
         ArrayNode result = MAPPER.createArrayNode();
         try (ResultSet rs = meta.getImportedKeys(catalog, schema, table)) {
-            while (rs.next()) {
-                ObjectNode item = result.addObject();
-                String refSchema = rs.getString("PKTABLE_SCHEM");
-                if (refSchema == null || refSchema.isBlank()) refSchema = rs.getString("PKTABLE_CAT");
-                String fromSchema = rs.getString("FKTABLE_SCHEM");
-                if (fromSchema == null || fromSchema.isBlank()) fromSchema = rs.getString("FKTABLE_CAT");
-                item.put("ref_schema", refSchema);
-                item.put("from_schema", fromSchema);
-                item.put("key_seq", rs.getInt("KEY_SEQ"));
-                item.put("column", rs.getString("FKCOLUMN_NAME"));
-                item.put("references", (refSchema == null || refSchema.isBlank() ? "" : refSchema + ".")
-                    + rs.getString("PKTABLE_NAME") + "." + rs.getString("PKCOLUMN_NAME"));
-                item.put("ref_table", rs.getString("PKTABLE_NAME"));
-                item.put("ref_column", rs.getString("PKCOLUMN_NAME"));
-                item.put("constraint_name", rs.getString("FK_NAME"));
-                item.put("on_delete", foreignKeyRule(rs.getShort("DELETE_RULE")));
-                item.put("on_update", foreignKeyRule(rs.getShort("UPDATE_RULE")));
+            if (rs != null) {
+                while (rs.next()) {
+                    String fkCol = rs.getString("FKCOLUMN_NAME");
+                    String pkTable = rs.getString("PKTABLE_NAME");
+                    String pkCol = rs.getString("PKCOLUMN_NAME");
+                    if (fkCol == null || pkTable == null || pkCol == null) {
+                        continue;
+                    }
+                    ObjectNode item = result.addObject();
+                    String refSchema = rs.getString("PKTABLE_SCHEM");
+                    if (refSchema == null || refSchema.isBlank()) refSchema = rs.getString("PKTABLE_CAT");
+                    String fromSchema = rs.getString("FKTABLE_SCHEM");
+                    if (fromSchema == null || fromSchema.isBlank()) fromSchema = rs.getString("FKTABLE_CAT");
+                    item.put("ref_schema", refSchema);
+                    item.put("from_schema", fromSchema);
+                    item.put("key_seq", rs.getInt("KEY_SEQ"));
+                    item.put("column", fkCol.trim());
+                    item.put("references", (refSchema == null || refSchema.isBlank() ? "" : refSchema.trim() + ".")
+                        + pkTable.trim() + "." + pkCol.trim());
+                    item.put("ref_table", pkTable.trim());
+                    item.put("ref_column", pkCol.trim());
+                    item.put("constraint_name", rs.getString("FK_NAME"));
+                    item.put("on_delete", foreignKeyRule(rs.getShort("DELETE_RULE")));
+                    item.put("on_update", foreignKeyRule(rs.getShort("UPDATE_RULE")));
+                }
             }
-        } catch (SQLFeatureNotSupportedException unsupported) { return MAPPER.createArrayNode(); }
+        } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError | NullPointerException unsupported) {
+            return MAPPER.createArrayNode();
+        }
         return result;
     }
 
@@ -563,24 +750,26 @@ public final class CatioJdbcPlugin {
         return sql == null ? "" : sql.trim().replaceFirst(";\\s*$", "");
     }
 
-    private static void applyExecutionContext(JsonNode connection, Connection conn, String database, String schema) throws SQLException {
-        if (driverQuirks(connection).skipExecutionContext()) {
+    static void applyExecutionContext(JsonNode connection, Connection conn, String database, String schema) {
+        JdbcDriverQuirks quirks = driverQuirks(connection);
+        if (quirks.skipExecutionContext()) {
             return;
         }
         String catalog = emptyToNull(database);
         if (catalog != null) {
             try {
                 conn.setCatalog(catalog);
-            } catch (SQLFeatureNotSupportedException | AbstractMethodError ignored) {
+            } catch (SQLException | AbstractMethodError | RuntimeException ignored) {
             }
-            if (driverQuirks(connection).useCatalogFallbackSql()) {
+            if (quirks.useCatalogFallbackSql()) {
                 applyUseCatalogFallback(conn, catalog);
             }
         }
-        if (schema != null) {
+        String targetSchema = emptyToNull(schema);
+        if (targetSchema != null) {
             try {
-                conn.setSchema(schema);
-            } catch (SQLFeatureNotSupportedException | AbstractMethodError ignored) {
+                conn.setSchema(targetSchema);
+            } catch (SQLException | AbstractMethodError | RuntimeException ignored) {
             }
         }
     }
@@ -640,10 +829,13 @@ public final class CatioJdbcPlugin {
             return result;
         }
         try (ResultSet rs = conn.getMetaData().getCatalogs()) {
-            while (rs.next()) {
-                String name = rs.getString("TABLE_CAT");
-                addDatabase(result, name);
+            if (rs != null) {
+                while (rs.next()) {
+                    String name = rs.getString("TABLE_CAT");
+                    addDatabase(result, name);
+                }
             }
+        } catch (SQLFeatureNotSupportedException | AbstractMethodError | RuntimeException ignored) {
         }
         addDatabase(result, optionalText(connection, "database"));
         try {
@@ -673,6 +865,9 @@ public final class CatioJdbcPlugin {
 
     static JsonNode listSchemas(Connection conn, String database, JdbcDriverQuirks quirks) throws SQLException {
         ArrayNode result = MAPPER.createArrayNode();
+        if (quirks.schemaless()) {
+            return result;
+        }
         String catalog = metadataCatalog(database, quirks);
         if (quirks.useOracleMetadata()) {
             return oracleListSchemas(conn);
@@ -681,44 +876,110 @@ public final class CatioJdbcPlugin {
         if (quirks.caseInsensitiveSchemaMetadata()) {
             try (ResultSet rs = meta.getSchemas(catalog, null)) {
                 appendSchemas(result, rs, true);
-            } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+            } catch (SQLException | IndexOutOfBoundsException | UnsupportedOperationException | AbstractMethodError ignored) {
                 try (ResultSet rs = meta.getSchemas()) {
                     appendSchemas(result, rs, true);
-                } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignoredLegacy) {
+                } catch (SQLException | IndexOutOfBoundsException | UnsupportedOperationException | AbstractMethodError ignoredLegacy) {
                     // Both overloads may be absent on legacy drivers; try the actual default schema below.
                 }
             }
             try (ResultSet rs = meta.getSchemas(null, null)) {
                 appendSchemas(result, rs, true);
-            } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+            } catch (SQLException | IndexOutOfBoundsException | UnsupportedOperationException | AbstractMethodError ignored) {
             }
         } else {
             try (ResultSet rs = meta.getSchemas(catalog, null)) {
                 appendSchemas(result, rs, false);
-            } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
-                try (ResultSet rs = meta.getSchemas()) {
-                    appendSchemas(result, rs, false);
-                } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignoredLegacy) {
-                    // Unsupported capability is not a permission/query error; other SQLExceptions still propagate.
+            } catch (IndexOutOfBoundsException | UnsupportedOperationException | AbstractMethodError ignored) {
+                fallbackLegacyGetSchemas(meta, result, false);
+            } catch (SQLException e) {
+                if (!isUnsupportedSchemaMetadataError(e)) {
+                    throw e;
                 }
+                fallbackLegacyGetSchemas(meta, result, false);
             }
             if (result.isEmpty() && catalog != null) {
                 try (ResultSet rs = meta.getSchemas(null, null)) {
                     appendSchemas(result, rs, false);
-                } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+                } catch (IndexOutOfBoundsException | UnsupportedOperationException | AbstractMethodError ignored) {
+                } catch (SQLException e) {
+                    if (!isUnsupportedSchemaMetadataError(e)) {
+                        throw e;
+                    }
                 }
             }
+        }
+        if (result.isEmpty() && quirks.useCatalogFallbackSql()) {
+            appendCatalogsAsSchemas(meta, result, quirks.caseInsensitiveSchemaMetadata());
         }
         if (result.isEmpty()) {
             try {
                 String schema = conn.getSchema();
-                if (schema != null) {
+                if (schema != null && !schema.isBlank() && !looksLikeFilePath(schema)) {
                     addSchema(result, schema, quirks.caseInsensitiveSchemaMetadata());
                 }
-            } catch (SQLFeatureNotSupportedException | AbstractMethodError ignored) {
+            } catch (SQLException | IndexOutOfBoundsException | UnsupportedOperationException | AbstractMethodError ignored) {
             }
         }
+        if (result.isEmpty()) {
+            appendCatalogsAsSchemas(meta, result, quirks.caseInsensitiveSchemaMetadata());
+        }
         return result;
+    }
+
+    private static boolean isUnsupportedSchemaMetadataError(SQLException e) {
+        if (e instanceof SQLFeatureNotSupportedException) {
+            return true;
+        }
+        String state = e.getSQLState();
+        if (state != null && state.toUpperCase(Locale.ROOT).startsWith("0A")) {
+            return true;
+        }
+        String msg = e.getMessage();
+        if (msg == null) {
+            return false;
+        }
+        String lower = msg.toLowerCase(Locale.ROOT);
+        return lower.contains("not supported")
+            || lower.contains("unsupported")
+            || lower.contains("not implemented");
+    }
+
+    private static void fallbackLegacyGetSchemas(DatabaseMetaData meta, ArrayNode result, boolean caseInsensitive) throws SQLException {
+        try (ResultSet rs = meta.getSchemas()) {
+            appendSchemas(result, rs, caseInsensitive);
+        } catch (IndexOutOfBoundsException | UnsupportedOperationException | AbstractMethodError ignoredLegacy) {
+        } catch (SQLException e) {
+            if (!isUnsupportedSchemaMetadataError(e)) {
+                throw e;
+            }
+        }
+    }
+
+    private static void appendCatalogsAsSchemas(DatabaseMetaData meta, ArrayNode result, boolean caseInsensitive) {
+        try (ResultSet rs = meta.getCatalogs()) {
+            if (rs != null) {
+                while (rs.next()) {
+                    String cat = rs.getString("TABLE_CAT");
+                    if (cat != null && !cat.isBlank() && !looksLikeFilePath(cat)) {
+                        addSchema(result, cat, caseInsensitive);
+                    }
+                }
+            }
+        } catch (SQLException | IndexOutOfBoundsException | UnsupportedOperationException | AbstractMethodError ignored) {
+        }
+    }
+
+    private static boolean looksLikeFilePath(String value) {
+        if (value == null) {
+            return false;
+        }
+        String lower = value.trim().toLowerCase(Locale.ROOT);
+        return lower.contains("/")
+            || lower.contains("\\")
+            || lower.endsWith(".fdb")
+            || lower.endsWith(".accdb")
+            || lower.endsWith(".mdb");
     }
 
     private static JsonNode listTables(JsonNode connection, String database, String schema) throws SQLException {
@@ -757,15 +1018,21 @@ public final class CatioJdbcPlugin {
         }
 
         try (ResultSet rs = meta.getProcedures(catalog, schemaPattern, "%")) {
-            while (rs.next()) {
-                ObjectNode item = MAPPER.createObjectNode();
-                item.put("name", rs.getString("PROCEDURE_NAME"));
-                item.put("object_type", "PROCEDURE");
-                putNullable(item, "schema", schema);
-                putNullable(item, "comment", rs.getString("REMARKS"));
-                result.add(item);
+            if (rs != null) {
+                while (rs.next()) {
+                    String procName = rs.getString("PROCEDURE_NAME");
+                    if (procName == null || procName.isBlank()) {
+                        continue;
+                    }
+                    ObjectNode item = MAPPER.createObjectNode();
+                    item.put("name", procName);
+                    item.put("object_type", "PROCEDURE");
+                    putNullable(item, "schema", schema);
+                    putNullable(item, "comment", rs.getString("REMARKS"));
+                    result.add(item);
+                }
             }
-        } catch (SQLException ignored) {
+        } catch (SQLException | AbstractMethodError | RuntimeException ignored) {
         }
 
         Set<String> procedureNames = new HashSet<>();
@@ -775,18 +1042,20 @@ public final class CatioJdbcPlugin {
             }
         }
         try (ResultSet rs = meta.getFunctions(catalog, schemaPattern, "%")) {
-            while (rs.next()) {
-                String name = rs.getString("FUNCTION_NAME");
-                if (!procedureNames.contains(name)) {
-                    ObjectNode item = MAPPER.createObjectNode();
-                    item.put("name", name);
-                    item.put("object_type", "FUNCTION");
-                    putNullable(item, "schema", schema);
-                    putNullable(item, "comment", rs.getString("REMARKS"));
-                    result.add(item);
+            if (rs != null) {
+                while (rs.next()) {
+                    String name = rs.getString("FUNCTION_NAME");
+                    if (name != null && !name.isBlank() && !procedureNames.contains(name)) {
+                        ObjectNode item = MAPPER.createObjectNode();
+                        item.put("name", name);
+                        item.put("object_type", "FUNCTION");
+                        putNullable(item, "schema", schema);
+                        putNullable(item, "comment", rs.getString("REMARKS"));
+                        result.add(item);
+                    }
                 }
             }
-        } catch (SQLException ignored) {
+        } catch (SQLException | AbstractMethodError | RuntimeException ignored) {
         }
 
         return result;
@@ -815,6 +1084,9 @@ public final class CatioJdbcPlugin {
     }
 
     private static void appendSchemas(ArrayNode result, ResultSet rs, boolean caseInsensitive) throws SQLException {
+        if (rs == null) {
+            return;
+        }
         while (rs.next()) {
             String schema = rs.getString("TABLE_SCHEM");
             addSchema(result, schema, caseInsensitive);
@@ -908,13 +1180,22 @@ public final class CatioJdbcPlugin {
         String[] types
     ) throws SQLException {
         try (ResultSet rs = meta.getTables(catalog, schema, "%", types)) {
+            if (rs == null) {
+                return;
+            }
             while (rs.next()) {
+                String tableName = rs.getString("TABLE_NAME");
+                if (tableName == null || tableName.isBlank()) {
+                    continue;
+                }
+                String tableType = rs.getString("TABLE_TYPE");
                 ObjectNode item = MAPPER.createObjectNode();
-                item.put("name", rs.getString("TABLE_NAME"));
-                item.put("table_type", rs.getString("TABLE_TYPE"));
-                putNullable(item, "comment", rs.getString("REMARKS"));
+                item.put("name", tableName);
+                item.put("table_type", tableType == null ? "TABLE" : tableType);
+                putNullable(item, "comment", safeGetString(rs, "REMARKS"));
                 result.add(item);
             }
+        } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
         }
     }
 
@@ -927,14 +1208,23 @@ public final class CatioJdbcPlugin {
         String[] tableTypes
     ) throws SQLException {
         try (ResultSet rs = meta.getTables(catalog, schemaPattern, "%", tableTypes)) {
+            if (rs == null) {
+                return;
+            }
             while (rs.next()) {
+                String tableName = rs.getString("TABLE_NAME");
+                if (tableName == null || tableName.isBlank()) {
+                    continue;
+                }
+                String tableType = rs.getString("TABLE_TYPE");
                 ObjectNode item = MAPPER.createObjectNode();
-                item.put("name", rs.getString("TABLE_NAME"));
-                item.put("object_type", rs.getString("TABLE_TYPE"));
+                item.put("name", tableName);
+                item.put("object_type", tableType == null ? "TABLE" : tableType);
                 putNullable(item, "schema", schema);
-                putNullable(item, "comment", rs.getString("REMARKS"));
+                putNullable(item, "comment", safeGetString(rs, "REMARKS"));
                 result.add(item);
             }
+        } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
         }
     }
 
@@ -947,19 +1237,48 @@ public final class CatioJdbcPlugin {
         Set<String> primaryKeys
     ) throws SQLException {
         try (ResultSet rs = meta.getColumns(catalog, schema, table, "%")) {
+            if (rs == null) {
+                return;
+            }
             while (rs.next()) {
                 String name = rs.getString("COLUMN_NAME");
+                if (name == null || name.isBlank()) {
+                    continue;
+                }
+                String typeName = safeGetString(rs, "TYPE_NAME");
                 ObjectNode item = columnNode(result, name);
-                item.put("data_type", rs.getString("TYPE_NAME"));
-                item.put("is_nullable", rs.getInt("NULLABLE") != DatabaseMetaData.columnNoNulls);
-                putNullablePreferValue(item, "column_default", rs.getString("COLUMN_DEF"));
+                item.put("data_type", typeName == null ? "" : typeName);
+                int nullable = DatabaseMetaData.columnNullable;
+                try {
+                    nullable = rs.getInt("NULLABLE");
+                } catch (SQLException | RuntimeException ignored) {
+                }
+                item.put("is_nullable", nullable != DatabaseMetaData.columnNoNulls);
+                putNullablePreferValue(item, "column_default", safeGetString(rs, "COLUMN_DEF"));
                 item.put("is_primary_key", primaryKeys.contains(name));
                 item.putNull("extra");
-                putNullablePreferValue(item, "comment", rs.getString("REMARKS"));
-                putNullableInt(item, "numeric_precision", rs.getObject("COLUMN_SIZE"));
-                putNullableInt(item, "numeric_scale", rs.getObject("DECIMAL_DIGITS"));
-                putNullableInt(item, "character_maximum_length", rs.getObject("COLUMN_SIZE"));
+                putNullablePreferValue(item, "comment", safeGetString(rs, "REMARKS"));
+                putNullableInt(item, "numeric_precision", safeGetObject(rs, "COLUMN_SIZE"));
+                putNullableInt(item, "numeric_scale", safeGetObject(rs, "DECIMAL_DIGITS"));
+                putNullableInt(item, "character_maximum_length", safeGetObject(rs, "COLUMN_SIZE"));
             }
+        } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+        }
+    }
+
+    private static String safeGetString(ResultSet rs, String column) {
+        try {
+            return rs.getString(column);
+        } catch (SQLException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static Object safeGetObject(ResultSet rs, String column) {
+        try {
+            return rs.getObject(column);
+        } catch (SQLException | RuntimeException ignored) {
+            return null;
         }
     }
 
@@ -1005,19 +1324,28 @@ public final class CatioJdbcPlugin {
     }
 
     private static String connectionKey(JsonNode connection) {
+        JsonNode urlParamsNode = connection.path("url_params");
+        String urlParamsKey = urlParamsNode.isMissingNode() || urlParamsNode.isNull() ? "" : urlParamsNode.toString();
         return optionalText(connection, "connection_string")
-            + "|" + optionalText(connection, "url_params")
+            + "|" + urlParamsKey
             + "|" + optionalText(connection, "username")
             + "|" + optionalText(connection, "password")
-            + "|" + connection.path("sysdba").asBoolean(false);
+            + "|" + connection.path("sysdba").asBoolean(false)
+            + "|" + connection.path("ssl_reject_unauthorized").asText("");
     }
 
     private static Set<String> primaryKeys(DatabaseMetaData meta, String database, String schema, String table) throws SQLException {
         Set<String> primaryKeys = new HashSet<>();
         try (ResultSet rs = meta.getPrimaryKeys(emptyToNull(database), emptyToNull(schema), table)) {
-            while (rs.next()) {
-                primaryKeys.add(rs.getString("COLUMN_NAME"));
+            if (rs != null) {
+                while (rs.next()) {
+                    String col = rs.getString("COLUMN_NAME");
+                    if (col != null && !col.isBlank()) {
+                        primaryKeys.add(col.trim());
+                    }
+                }
             }
+        } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError | NullPointerException ignored) {
         }
         return primaryKeys;
     }
@@ -1025,7 +1353,7 @@ public final class CatioJdbcPlugin {
     private static Set<String> safePrimaryKeys(DatabaseMetaData meta, String database, String schema, String table) {
         try {
             return primaryKeys(meta, database, schema, table);
-        } catch (SQLException ignored) {
+        } catch (SQLException | AbstractMethodError | RuntimeException ignored) {
             return Collections.emptySet();
         }
     }
@@ -1047,7 +1375,8 @@ public final class CatioJdbcPlugin {
     }
 
     static String jdbcUrl(JsonNode connection) {
-        String url = appendJdbcUrlParams(optionalText(connection, "connection_string"), optionalText(connection, "url_params"));
+        String baseUrl = optionalText(connection, "connection_string");
+        String url = appendJdbcUrlParams(baseUrl, connection.path("url_params"));
         return jdbcUrlWithPasswordKey(url, optionalText(connection, "password"));
     }
 
@@ -1065,7 +1394,46 @@ public final class CatioJdbcPlugin {
         for (String part : query.split("[&;]")) {
             int equals = part.indexOf('=');
             String name = equals < 0 ? part : part.substring(0, equals);
-            if (name.equalsIgnoreCase(key)) {
+            if (name.trim().equalsIgnoreCase(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean urlHasParam(String url, String key) {
+        if (url == null || key == null || key.isBlank()) {
+            return false;
+        }
+        if (urlHasQueryParam(url, key)) {
+            return true;
+        }
+        int fragmentStart = url.indexOf('#');
+        String base = fragmentStart < 0 ? url : url.substring(0, fragmentStart);
+        String propsSection = null;
+        if (jdbcUrlUsesSemicolonProperties(base)) {
+            int semi = base.indexOf(';');
+            if (semi >= 0) {
+                propsSection = base.substring(semi + 1);
+            }
+        } else if (jdbcUrlUsesColonProperties(base)) {
+            int colon = findColonPropertiesIndex(base);
+            if (colon >= 0) {
+                propsSection = base.substring(colon + 1);
+            } else {
+                int semi = base.indexOf(';');
+                if (semi >= 0) {
+                    propsSection = base.substring(semi + 1);
+                }
+            }
+        }
+        if (propsSection == null || propsSection.isBlank()) {
+            return false;
+        }
+        for (String part : propsSection.split("[&;]")) {
+            int equals = part.indexOf('=');
+            String name = equals < 0 ? part : part.substring(0, equals);
+            if (name.trim().equalsIgnoreCase(key)) {
                 return true;
             }
         }
@@ -1081,6 +1449,31 @@ public final class CatioJdbcPlugin {
         return base + separator + key + "=" + encodedValue + fragment;
     }
 
+    static String appendJdbcUrlParams(String url, JsonNode urlParamsNode) {
+        if (url == null || urlParamsNode == null || urlParamsNode.isMissingNode() || urlParamsNode.isNull()) {
+            return url;
+        }
+        if (urlParamsNode.isObject()) {
+            LinkedHashMap<String, String> overrides = new LinkedHashMap<>();
+            var fields = urlParamsNode.fields();
+            while (fields.hasNext()) {
+                var entry = fields.next();
+                String k = entry.getKey() == null ? "" : entry.getKey().trim();
+                if (k.isEmpty()) {
+                    continue;
+                }
+                JsonNode valNode = entry.getValue();
+                String v = valNode == null || valNode.isNull() ? "" : valNode.asText("").trim();
+                putCaseInsensitive(overrides, k, v);
+            }
+            return appendJdbcUrlParams(url, overrides);
+        }
+        if (urlParamsNode.isTextual()) {
+            return appendJdbcUrlParams(url, urlParamsNode.asText());
+        }
+        return url;
+    }
+
     static String appendJdbcUrlParams(String url, String urlParams) {
         if (url == null || urlParams == null || urlParams.isBlank()) {
             return url;
@@ -1092,19 +1485,138 @@ public final class CatioJdbcPlugin {
         if (params.isEmpty()) {
             return url;
         }
+        LinkedHashMap<String, String> parsed = parseUrlParamString(params);
+        if (parsed.isEmpty()) {
+            return url;
+        }
+        return appendJdbcUrlParams(url, parsed);
+    }
 
+    private static String appendJdbcUrlParams(String url, Map<String, String> overrides) {
+        if (url == null || overrides == null || overrides.isEmpty()) {
+            return url;
+        }
         int fragmentStart = url.indexOf('#');
         String base = fragmentStart < 0 ? url : url.substring(0, fragmentStart);
         String fragment = fragmentStart < 0 ? "" : url.substring(fragmentStart);
-        if (jdbcUrlUsesColonProperties(base) && !params.endsWith(";")) {
-            params = params + ";";
+
+        if (jdbcUrlUsesSemicolonProperties(base)) {
+            int semi = base.indexOf(';');
+            String prefix = semi < 0 ? base : base.substring(0, semi);
+            String existingRaw = semi < 0 ? "" : base.substring(semi + 1);
+            LinkedHashMap<String, String> merged = mergeUrlParams(parseUrlParamString(existingRaw), overrides);
+            return prefix + ";" + formatUrlParams(merged, ";") + fragment;
         }
-        String separator = jdbcUrlParamSeparator(base);
-        return base + separator + params + fragment;
+
+        if (jdbcUrlUsesColonProperties(base)) {
+            int propColon = findColonPropertiesIndex(base);
+            String prefix;
+            String existingRaw;
+            String introducer;
+            if (propColon >= 0) {
+                prefix = base.substring(0, propColon);
+                existingRaw = base.substring(propColon + 1);
+                introducer = ":";
+            } else {
+                int schemeEnd = base.indexOf("://");
+                int semi = schemeEnd >= 0 ? base.indexOf(';', schemeEnd + 3) : base.indexOf(';');
+                if (semi >= 0) {
+                    prefix = base.substring(0, semi);
+                    existingRaw = base.substring(semi + 1);
+                    introducer = ";";
+                } else {
+                    prefix = base;
+                    existingRaw = "";
+                    introducer = ":";
+                }
+            }
+            LinkedHashMap<String, String> merged = mergeUrlParams(parseUrlParamString(existingRaw), overrides);
+            return prefix + introducer + formatUrlParams(merged, ";") + ";" + fragment;
+        }
+
+        int qIdx = base.indexOf('?');
+        String prefix = qIdx < 0 ? base : base.substring(0, qIdx);
+        String existingRaw = qIdx < 0 ? "" : base.substring(qIdx + 1);
+        LinkedHashMap<String, String> merged = mergeUrlParams(parseUrlParamString(existingRaw), overrides);
+        return prefix + "?" + formatUrlParams(merged, "&") + fragment;
+    }
+
+    private static LinkedHashMap<String, String> parseUrlParamString(String raw) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        if (raw == null || raw.isBlank()) {
+            return out;
+        }
+        for (String part : raw.split("[&;]")) {
+            String trimmed = part.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            int eq = trimmed.indexOf('=');
+            if (eq < 0) {
+                putCaseInsensitive(out, trimmed, null);
+            } else {
+                String k = trimmed.substring(0, eq).trim();
+                String v = trimmed.substring(eq + 1).trim();
+                if (!k.isEmpty()) {
+                    putCaseInsensitive(out, k, v);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static LinkedHashMap<String, String> mergeUrlParams(
+        LinkedHashMap<String, String> existing,
+        Map<String, String> overrides
+    ) {
+        LinkedHashMap<String, String> merged = new LinkedHashMap<>(existing);
+        for (Map.Entry<String, String> entry : overrides.entrySet()) {
+            putCaseInsensitive(merged, entry.getKey(), entry.getValue());
+        }
+        return merged;
+    }
+
+    private static void putCaseInsensitive(LinkedHashMap<String, String> map, String key, String value) {
+        String existingKey = null;
+        for (String k : map.keySet()) {
+            if (k.equalsIgnoreCase(key)) {
+                existingKey = k;
+                break;
+            }
+        }
+        if (existingKey != null && !existingKey.equals(key)) {
+            // Preserve position while updating key spelling and value
+            LinkedHashMap<String, String> rebuilt = new LinkedHashMap<>();
+            for (Map.Entry<String, String> entry : map.entrySet()) {
+                if (entry.getKey().equals(existingKey)) {
+                    rebuilt.put(key, value);
+                } else {
+                    rebuilt.put(entry.getKey(), entry.getValue());
+                }
+            }
+            map.clear();
+            map.putAll(rebuilt);
+        } else {
+            map.put(key, value);
+        }
+    }
+
+    private static String formatUrlParams(Map<String, String> params, String delimiter) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> entry : params.entrySet()) {
+            if (!sb.isEmpty()) {
+                sb.append(delimiter);
+            }
+            sb.append(entry.getKey());
+            if (entry.getValue() != null) {
+                sb.append('=').append(entry.getValue());
+            }
+        }
+        return sb.toString();
     }
 
     private static String jdbcUrlParamSeparator(String base) {
-        if (urlMatchesPrefix(base, "jdbc:sqlserver:")) {
+        if (jdbcUrlUsesSemicolonProperties(base)) {
             return base.endsWith(";") ? "" : ";";
         }
         if (jdbcUrlUsesColonProperties(base)) {
@@ -1116,20 +1628,37 @@ public final class CatioJdbcPlugin {
         return base.contains("?") ? (base.endsWith("?") || base.endsWith("&") ? "" : "&") : "?";
     }
 
+    private static boolean jdbcUrlUsesSemicolonProperties(String base) {
+        return urlMatchesPrefix(base, "jdbc:sqlserver:")
+            || urlMatchesPrefix(base, "jdbc:exa:")
+            || urlMatchesPrefix(base, "jdbc:bigquery:")
+            || urlMatchesPrefix(base, "jdbc:h2:");
+    }
+
     private static boolean jdbcUrlUsesColonProperties(String base) {
-        return urlMatchesPrefix(base, "jdbc:db2:") || urlMatchesPrefix(base, "jdbc:informix-sqli:");
+        return urlMatchesPrefix(base, "jdbc:db2:")
+            || urlMatchesPrefix(base, "jdbc:informix-sqli:")
+            || urlMatchesPrefix(base, "jdbc:gbasedbt-sqli:");
+    }
+
+    private static int findColonPropertiesIndex(String base) {
+        int schemeEnd = base.indexOf("://");
+        if (schemeEnd < 0) {
+            return -1;
+        }
+        int pathStart = base.indexOf('/', schemeEnd + 3);
+        if (pathStart >= 0) {
+            return base.indexOf(':', pathStart + 1);
+        }
+        int hostPortColon = base.indexOf(':', schemeEnd + 3);
+        if (hostPortColon < 0) {
+            return -1;
+        }
+        return base.indexOf(':', hostPortColon + 1);
     }
 
     private static boolean jdbcUrlHasColonProperties(String base) {
-        int schemeEnd = base.indexOf("://");
-        if (schemeEnd < 0) {
-            return false;
-        }
-        int pathStart = base.indexOf('/', schemeEnd + 3);
-        if (pathStart < 0) {
-            return false;
-        }
-        return base.indexOf(':', pathStart + 1) >= 0;
+        return findColonPropertiesIndex(base) >= 0;
     }
 
     private static String oracleEffectiveSchema(Connection conn, String schema) throws SQLException {
@@ -1468,7 +1997,7 @@ public final class CatioJdbcPlugin {
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         ObjectNode item = result.addObject();
-                        item.put("name", rs.getString(1).trim());
+                        item.put("name", trimToEmpty(rs.getString(1)));
                         putNullable(item, "timing", normalizeTriggerTiming(rs.getString(2)));
                         putNullable(item, "event", normalizeDb2TriggerEvent(rs.getString(3)));
                     }
@@ -1625,9 +2154,13 @@ public final class CatioJdbcPlugin {
                 ps.setString(2, table);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        colsByConstraint
-                            .computeIfAbsent(rs.getString(1).trim(), k -> new ArrayList<>())
-                            .add(rs.getString(2).trim());
+                        String cname = trimToEmpty(rs.getString(1));
+                        String col = trimToEmpty(rs.getString(2));
+                        if (!cname.isEmpty() && !col.isEmpty()) {
+                            colsByConstraint
+                                .computeIfAbsent(cname, k -> new ArrayList<>())
+                                .add(col);
+                        }
                     }
                 }
             } catch (SQLException ignored) {
@@ -1642,8 +2175,8 @@ public final class CatioJdbcPlugin {
                 ps.setString(2, table);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        String name = rs.getString(1).trim();
-                        String typeCode = rs.getString(2).trim().toUpperCase(Locale.ROOT);
+                        String name = trimToEmpty(rs.getString(1));
+                        String typeCode = trimToEmpty(rs.getString(2)).toUpperCase(Locale.ROOT);
                         String text = rs.getString(3);
                         String enforced = rs.getString(4);
                         String kind = switch (typeCode) {
@@ -1731,16 +2264,23 @@ public final class CatioJdbcPlugin {
     static String stripOracleStorageClauses(String ddl) {
         if (ddl == null || ddl.isBlank()) return "";
         String cleaned = ddl.trim();
-        // Remove Oracle / DM physical storage clauses appended after closing column list
+        // Remove Oracle / DM physical storage clauses (table-level and inline USING INDEX storage)
         cleaned = cleaned.replaceAll("(?is)\\s+SEGMENT\\s+CREATION\\s+(IMMEDIATE|DEFERRED)", "");
         cleaned = cleaned.replaceAll("(?is)\\s+PCTFREE\\s+\\d+", "");
         cleaned = cleaned.replaceAll("(?is)\\s+PCTUSED\\s+\\d+", "");
         cleaned = cleaned.replaceAll("(?is)\\s+INITRANS\\s+\\d+", "");
         cleaned = cleaned.replaceAll("(?is)\\s+MAXTRANS\\s+\\d+", "");
+        cleaned = cleaned.replaceAll("(?is)\\s+COMPUTE\\s+STATISTICS", "");
         cleaned = cleaned.replaceAll("(?is)\\s+(NO)?COMPRESS(\\s+BASIC|\\s+FOR\\s+\\w+)?", "");
         cleaned = cleaned.replaceAll("(?is)\\s+(NO)?LOGGING", "");
         cleaned = cleaned.replaceAll("(?is)\\s+STORAGE\\s*\\([^)]*\\)", "");
         cleaned = cleaned.replaceAll("(?is)\\s+TABLESPACE\\s+(\"[^\"]+\"|[A-Za-z0-9_$#]+)", "");
+        // Remove orphaned inline USING INDEX left after stripping its PCTFREE/STORAGE/TABLESPACE options
+        cleaned = cleaned.replaceAll(
+            "(?is)\\s+USING\\s+INDEX(?=\\s*(?:ENABLE|DISABLE|NOVALIDATE|VALIDATE|RELY|NORELY|,|\\)|;|$))",
+            ""
+        );
+        cleaned = cleaned.replaceAll("[ \\t]{2,}", " ");
         cleaned = cleaned.replaceAll("[ \\t]+\\n", "\n").replaceAll("\\n{3,}", "\n\n").trim();
         return cleaned;
     }
@@ -1859,8 +2399,8 @@ public final class CatioJdbcPlugin {
                 ps.setString(2, table);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        String col = rs.getString(1).trim();
-                        String ty = rs.getString(2).trim();
+                        String col = trimToEmpty(rs.getString(1));
+                        String ty = trimToEmpty(rs.getString(2));
                         int len = rs.getInt(3);
                         int scale = rs.getInt(4);
                         String nulls = rs.getString(5);
@@ -2158,6 +2698,10 @@ public final class CatioJdbcPlugin {
             return defaultValue;
         }
         return Math.max(0, value.asInt(defaultValue));
+    }
+
+    private static String trimToEmpty(String value) {
+        return value == null ? "" : value.trim();
     }
 
     private static String emptyToNull(String value) {

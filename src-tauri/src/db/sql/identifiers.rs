@@ -11,6 +11,41 @@ pub fn quote_ident_for_dialect(dialect: SqlDialect, ident: &str) -> String {
     }
 }
 
+/// Profile-aware identifier quoting. Refines `DatabaseType::Jdbc` via `driver_profile`:
+/// - `hive` / `tdengine` → backticks `` `...` ``
+/// - `access` / `ucanaccess` → brackets `[...]`
+/// - `iotdb` → tree path segments kept unquoted when safe, else backtick-escaped per segment
+/// - all other ANSI JDBC profiles → double quotes `"..."`
+pub fn quote_ident_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    ident: &str,
+) -> String {
+    if db == DatabaseType::Jdbc
+        && driver_profile.is_some_and(|p| p.trim().eq_ignore_ascii_case("iotdb"))
+    {
+        return quote_iotdb_ident(ident);
+    }
+    quote_ident_for_dialect(SqlDialect::from_database_type(db, driver_profile), ident)
+}
+
+fn quote_iotdb_ident(ident: &str) -> String {
+    if ident.is_empty() {
+        return "``".to_string();
+    }
+    ident
+        .split('.')
+        .map(|seg| {
+            if is_valid_unquoted_ident(seg) {
+                seg.to_string()
+            } else {
+                format!("`{}`", seg.replace('`', "``"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// DatabaseType convenience wrapper for identifier quoting.
 pub fn quote_ident(db: DatabaseType, ident: &str) -> String {
     quote_ident_for_dialect(SqlDialect::from_database_type(db, None), ident)
@@ -21,6 +56,38 @@ pub fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Profile-aware qualified table name. Omits schema prefix when `has_schemas` is false,
+/// schema is empty, or the JDBC profile is schemaless (`firebird`, `access`).
+pub fn qualified_table_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+) -> String {
+    let effective_has_schemas = has_schemas
+        && !(db == DatabaseType::Jdbc
+            && crate::db::drivers::jdbc_config::is_schemaless_profile(driver_profile));
+    let is_iotdb = db == DatabaseType::Jdbc
+        && driver_profile.is_some_and(|p| p.trim().eq_ignore_ascii_case("iotdb"));
+    match schema.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if effective_has_schemas => {
+            if is_iotdb {
+                let prefix = format!("{s}.");
+                if table.starts_with(&prefix) || table.eq_ignore_ascii_case(s) {
+                    return quote_ident_for_profile(db, driver_profile, table);
+                }
+            }
+            format!(
+                "{}.{}",
+                quote_ident_for_profile(db, driver_profile, s),
+                quote_ident_for_profile(db, driver_profile, table)
+            )
+        }
+        _ => quote_ident_for_profile(db, driver_profile, table),
+    }
+}
+
 /// Dialect-correct, identifier-quoted qualified table name. Qualifies with schema only
 /// when the engine has schema namespaces AND a non-empty schema was supplied.
 pub fn qualified_table(
@@ -29,12 +96,7 @@ pub fn qualified_table(
     schema: Option<&str>,
     table: &str,
 ) -> String {
-    match schema {
-        Some(s) if has_schemas && !s.is_empty() => {
-            format!("{}.{}", quote_ident(db, s), quote_ident(db, table))
-        }
-        _ => quote_ident(db, table),
-    }
+    qualified_table_for_profile(db, None, has_schemas, schema, table)
 }
 
 /// Strip matching `"..."`, `` `...` ``, or `[...]` identifier wrappers and unescape doubled
@@ -89,5 +151,47 @@ mod tests {
         assert!(!is_valid_unquoted_ident("1abc"));
         assert!(!is_valid_unquoted_ident("my table"));
         assert!(!is_valid_unquoted_ident("a;DROP"));
+    }
+
+    #[test]
+    fn profile_aware_quoting_handles_hive_tdengine_access_firebird_iotdb_and_ansi_jdbc() {
+        assert_eq!(
+            qualified_table_for_profile(DatabaseType::Jdbc, Some("hive"), true, Some("default"), "items"),
+            "`default`.`items`"
+        );
+        assert_eq!(
+            qualified_table_for_profile(DatabaseType::Jdbc, Some("tdengine"), true, Some("catio"), "meters"),
+            "`catio`.`meters`"
+        );
+        assert_eq!(
+            qualified_table_for_profile(DatabaseType::Jdbc, Some("access"), true, Some("PUBLIC"), "items"),
+            "[items]"
+        );
+        assert_eq!(
+            qualified_table_for_profile(DatabaseType::Jdbc, Some("firebird"), true, Some("/var/lib/firebird/data/a.fdb"), "ITEMS"),
+            r#""ITEMS""#
+        );
+        assert_eq!(
+            qualified_table_for_profile(DatabaseType::Jdbc, Some("iotdb"), true, Some("root.catio"), "d1"),
+            "root.catio.d1"
+        );
+        assert_eq!(
+            qualified_table_for_profile(DatabaseType::Jdbc, Some("iotdb"), true, Some("root.catio"), "root.catio.d1"),
+            "root.catio.d1"
+        );
+        assert_eq!(
+            quote_ident_for_profile(DatabaseType::Jdbc, Some("iotdb"), "root.sg.100"),
+            "root.sg.`100`"
+        );
+        for ansi in [
+            "oracle", "informix", "trino", "exasol", "db2", "vertica",
+            "saphana", "iris", "dameng", "yashandb", "xugu", "gbase8s", "cassandra", "kylin",
+        ] {
+            assert_eq!(
+                qualified_table_for_profile(DatabaseType::Jdbc, Some(ansi), true, Some("app"), "orders"),
+                r#""app"."orders""#,
+                "profile {ansi} must use ANSI double quotes"
+            );
+        }
     }
 }

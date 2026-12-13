@@ -274,6 +274,16 @@ describe('NewConnectionModal — multi-engine catalog', () => {
     expect(screen.queryByText('下载驱动')).toBeNull()
   })
 
+  it('shows a download button for IoTDB, YashanDB, and XuguDB synced with JDBC_DOWNLOADABLE', async () => {
+    for (const label of ['Apache IoTDB', 'YashanDB', 'XuguDB']) {
+      const view = wrap(<NewConnectionModal onClose={() => {}} />)
+      fireEvent.click(screen.getByText('PostgreSQL'))
+      fireEvent.click(screen.getByText(label))
+      await waitFor(() => expect(screen.getByText('下载驱动')).toBeTruthy())
+      view.unmount()
+    }
+  })
+
   it('threads a JDBC engine as dbType=jdbc + its driverProfile', async () => {
     h.testConnection.mockResolvedValue({ version: 'Oracle 21c', latencyMs: 9 })
     const { container } = wrap(<NewConnectionModal onClose={() => {}} />)

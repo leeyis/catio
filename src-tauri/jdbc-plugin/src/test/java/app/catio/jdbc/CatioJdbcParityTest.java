@@ -171,6 +171,12 @@ class CatioJdbcParityTest {
         assertFalse(ddlTextNo.toUpperCase().contains("CREATE CACHED TABLE"), () -> ddlTextNo);
         assertFalse(ddlTextNo.toUpperCase().contains("CREATE MEMORY TABLE"), () -> ddlTextNo);
 
+        // Rust jdbc.rs sends snake_case include_storage; must also be honored
+        ObjectNode ddlSnakeNoStorage = params.deepCopy().put("include_storage", false);
+        JsonNode ddlSnakeStripped = call("getTableDdl", ddlSnakeNoStorage);
+        assertFalse(ddlSnakeStripped.path("ddl").asText().toUpperCase().contains("CREATE CACHED TABLE"));
+        assertFalse(ddlSnakeStripped.path("ddl").asText().toUpperCase().contains("CREATE MEMORY TABLE"));
+
         JsonNode ext = call("listExtendedObjects", JSON.createObjectNode().put("schema", "PUBLIC"));
         assertTrue(ext.path("sequences").isArray());
         boolean foundSeq = false;
@@ -190,6 +196,241 @@ class CatioJdbcParityTest {
 
         String h2Ddl = "CREATE CACHED TABLE \"PUBLIC\".\"T\"(\"ID\" INT PRIMARY KEY);";
         assertEquals("CREATE TABLE \"PUBLIC\".\"T\"(\"ID\" INT PRIMARY KEY);", CatioJdbcPlugin.stripH2StorageClauses(h2Ddl));
+    }
+
+    @Test void stripsInlineUsingIndexStorageClausesFromOracleDdl() {
+        String oracleDdl = "CREATE TABLE \"SYSTEM\".\"ITEMS\" (\n"
+            + "  \"ID\" NUMBER(*,0),\n"
+            + "  PRIMARY KEY (\"ID\")\n"
+            + "  USING INDEX PCTFREE 10 INITRANS 2 MAXTRANS 255 COMPUTE STATISTICS\n"
+            + "  STORAGE(INITIAL 65536 NEXT 1048576 MINEXTENTS 1) TABLESPACE \"SYSTEM\" ENABLE\n"
+            + ") SEGMENT CREATION IMMEDIATE PCTFREE 10 PCTUSED 40 NOCOMPRESS LOGGING STORAGE(INITIAL 65536) TABLESPACE \"SYSTEM\"";
+        String stripped = CatioJdbcPlugin.stripOracleStorageClauses(oracleDdl);
+        assertTrue(stripped.contains("PRIMARY KEY (\"ID\")"), stripped);
+        assertFalse(stripped.toUpperCase().contains("USING INDEX"), "inline USING INDEX storage must be stripped: " + stripped);
+        assertFalse(stripped.toUpperCase().contains("COMPUTE STATISTICS"), stripped);
+        assertFalse(stripped.toUpperCase().contains("PCTFREE"), stripped);
+        assertFalse(stripped.toUpperCase().contains("STORAGE("), stripped);
+        assertFalse(stripped.toUpperCase().contains("TABLESPACE"), stripped);
+    }
+
+    @Test void appendJdbcUrlParamsHandlesSeparatorsOverridesAndJsonObject() {
+        // Cassandra: ?/& separator
+        assertEquals(
+            "jdbc:cassandra://127.0.0.1:9042/ks?localdatacenter=datacenter1",
+            CatioJdbcPlugin.appendJdbcUrlParams("jdbc:cassandra://127.0.0.1:9042/ks", "localdatacenter=datacenter1")
+        );
+        // Neo4j: existing ? param must not duplicate ? and explicit option overrides template default
+        assertEquals(
+            "jdbc:neo4j://127.0.0.1:7687?enableSQLTranslation=false&timeout=5000",
+            CatioJdbcPlugin.appendJdbcUrlParams(
+                "jdbc:neo4j://127.0.0.1:7687?enableSQLTranslation=true",
+                "enableSQLTranslation=false&timeout=5000"
+            )
+        );
+        // Exasol: semicolon separator
+        assertEquals(
+            "jdbc:exa:127.0.0.1:8563;validateservercertificate=0;fingerprint=ABCD",
+            CatioJdbcPlugin.appendJdbcUrlParams(
+                "jdbc:exa:127.0.0.1:8563",
+                "validateservercertificate=0&fingerprint=ABCD"
+            )
+        );
+        // Informix & GBase 8s: colon introducer + semicolon between params
+        assertEquals(
+            "jdbc:informix-sqli://127.0.0.1:9088/catio:INFORMIXSERVER=informix;DELIMIDENT=y;",
+            CatioJdbcPlugin.appendJdbcUrlParams(
+                "jdbc:informix-sqli://127.0.0.1:9088/catio",
+                "INFORMIXSERVER=informix&DELIMIDENT=y"
+            )
+        );
+        assertEquals(
+            "jdbc:gbasedbt-sqli://127.0.0.1:9088/testdb:GBASEDBTSERVER=gbase01;DB_LOCALE=zh_CN.utf8;",
+            CatioJdbcPlugin.appendJdbcUrlParams(
+                "jdbc:gbasedbt-sqli://127.0.0.1:9088/testdb",
+                "GBASEDBTSERVER=gbase01&DB_LOCALE=zh_CN.utf8"
+            )
+        );
+        // ObjectNode url_params passed from Rust jdbc.rs
+        ObjectNode connObj = JSON.createObjectNode();
+        connObj.put("connection_string", "jdbc:cassandra://127.0.0.1:9042");
+        ObjectNode urlParams = connObj.putObject("url_params");
+        urlParams.put("localdatacenter", "datacenter1");
+        assertEquals(
+            "jdbc:cassandra://127.0.0.1:9042?localdatacenter=datacenter1",
+            CatioJdbcPlugin.jdbcUrl(connObj)
+        );
+    }
+
+    @Test void iotdbQuirksSkipExecutionContext() {
+        ObjectNode iotdbConn = JSON.createObjectNode()
+            .put("connection_string", "jdbc:iotdb://127.0.0.1:6667/");
+        assertTrue(
+            CatioJdbcPlugin.driverQuirks(iotdbConn).skipExecutionContext(),
+            "jdbc:iotdb: must skip setCatalog/setSchema execution context"
+        );
+    }
+
+    @Test void applyExecutionContextIsolatesSetCatalogFailureSoSetSchemaStillRuns() throws Exception {
+        java.util.List<String> calls = new java.util.ArrayList<>();
+        java.sql.Connection proxyConn = (java.sql.Connection) java.lang.reflect.Proxy.newProxyInstance(
+            CatioJdbcParityTest.class.getClassLoader(),
+            new Class<?>[]{java.sql.Connection.class},
+            (p, m, args) -> {
+                if ("setCatalog".equals(m.getName())) {
+                    calls.add("setCatalog:" + args[0]);
+                    throw new java.sql.SQLException("[E2016] 非法字符");
+                }
+                if ("setSchema".equals(m.getName())) {
+                    calls.add("setSchema:" + args[0]);
+                    return null;
+                }
+                return null;
+            }
+        );
+        Method applyCtx = CatioJdbcPlugin.class.getDeclaredMethod(
+            "applyExecutionContext", JsonNode.class, java.sql.Connection.class, String.class, String.class
+        );
+        applyCtx.setAccessible(true);
+        ObjectNode xuguConn = JSON.createObjectNode().put("connection_string", "jdbc:xugu://127.0.0.1:5138/SYSTEM");
+        assertDoesNotThrow(() -> applyCtx.invoke(null, xuguConn, proxyConn, "SYSTEM", "SYSDBA"));
+        assertTrue(calls.contains("setSchema:SYSDBA"), "setSchema must still run after setCatalog fails: " + calls);
+    }
+
+    @Test void nullResultSetsAndNullIndexNamesDoNotThrowNpe() throws Exception {
+        java.sql.DatabaseMetaData nullMeta = (java.sql.DatabaseMetaData) java.lang.reflect.Proxy.newProxyInstance(
+            CatioJdbcParityTest.class.getClassLoader(),
+            new Class<?>[]{java.sql.DatabaseMetaData.class},
+            (p, m, args) -> {
+                if ("getIndexInfo".equals(m.getName()) || "getImportedKeys".equals(m.getName()) || "getPrimaryKeys".equals(m.getName())) {
+                    return null;
+                }
+                return null;
+            }
+        );
+        Method indexesMethod = CatioJdbcPlugin.class.getDeclaredMethod(
+            "indexes", java.sql.DatabaseMetaData.class, String.class, String.class, String.class
+        );
+        indexesMethod.setAccessible(true);
+        JsonNode idxRes = (JsonNode) indexesMethod.invoke(null, nullMeta, null, null, "T");
+        assertTrue(idxRes.isArray() && idxRes.isEmpty());
+
+        Method fkMethod = CatioJdbcPlugin.class.getDeclaredMethod(
+            "foreignKeys", java.sql.DatabaseMetaData.class, String.class, String.class, String.class
+        );
+        fkMethod.setAccessible(true);
+        JsonNode fkRes = (JsonNode) fkMethod.invoke(null, nullMeta, null, null, "T");
+        assertTrue(fkRes.isArray() && fkRes.isEmpty());
+
+        Method pkMethod = CatioJdbcPlugin.class.getDeclaredMethod(
+            "primaryKeys", java.sql.DatabaseMetaData.class, String.class, String.class, String.class
+        );
+        pkMethod.setAccessible(true);
+        java.util.Set<?> pkRes = (java.util.Set<?>) pkMethod.invoke(null, nullMeta, null, null, "T");
+        assertTrue(pkRes.isEmpty());
+
+        // Driver internally throwing NPE on null indexName (GBase 8s / Firebird) must degrade cleanly
+        java.sql.DatabaseMetaData npeMeta = (java.sql.DatabaseMetaData) java.lang.reflect.Proxy.newProxyInstance(
+            CatioJdbcParityTest.class.getClassLoader(),
+            new Class<?>[]{java.sql.DatabaseMetaData.class},
+            (p, m, args) -> {
+                if ("getIndexInfo".equals(m.getName())) {
+                    throw new NullPointerException("Cannot invoke \"String.trim()\" because \"indexName\" is null");
+                }
+                return null;
+            }
+        );
+        JsonNode npeIdxRes = (JsonNode) indexesMethod.invoke(null, npeMeta, null, null, "T");
+        assertTrue(npeIdxRes.isArray() && npeIdxRes.isEmpty());
+    }
+
+    @Test void buildConnectionPropertiesRespectsTrinoExasolInformixGbase8sRules() {
+        // Trino: must NOT inject loginTimeout / connectTimeout into Properties
+        ObjectNode trino = JSON.createObjectNode().put("username", "trino").put("connect_timeout_secs", 45);
+        java.util.Properties trinoProps = CatioJdbcPlugin.buildConnectionProperties("jdbc:trino://127.0.0.1:8080/memory/default", trino);
+        assertNull(trinoProps.getProperty("connectTimeout"));
+        assertNull(trinoProps.getProperty("loginTimeout"));
+        assertEquals("trino", trinoProps.getProperty("user"));
+
+        // Exasol: no timeout props; ssl_reject_unauthorized=false -> validateservercertificate=0
+        ObjectNode exa = JSON.createObjectNode().put("username", "sys").put("ssl_reject_unauthorized", false);
+        java.util.Properties exaProps = CatioJdbcPlugin.buildConnectionProperties("jdbc:exa:127.0.0.1:8563", exa);
+        assertNull(exaProps.getProperty("connectTimeout"));
+        assertNull(exaProps.getProperty("loginTimeout"));
+        assertEquals("0", exaProps.getProperty("validateservercertificate"));
+
+        // Exasol: explicit URL param must NOT be overridden
+        java.util.Properties exaExplicit = CatioJdbcPlugin.buildConnectionProperties(
+            "jdbc:exa:127.0.0.1:8563;validateservercertificate=1", exa
+        );
+        assertNull(exaExplicit.getProperty("validateservercertificate"));
+
+        // Informix & GBase 8s: default DELIMIDENT=y unless explicitly set in URL
+        ObjectNode ifx = JSON.createObjectNode().put("username", "informix");
+        assertEquals("y", CatioJdbcPlugin.buildConnectionProperties("jdbc:informix-sqli://127.0.0.1:9088/catio", ifx).getProperty("DELIMIDENT"));
+        assertEquals("y", CatioJdbcPlugin.buildConnectionProperties("jdbc:gbasedbt-sqli://127.0.0.1:9088/testdb", ifx).getProperty("DELIMIDENT"));
+        assertNull(CatioJdbcPlugin.buildConnectionProperties("jdbc:informix-sqli://127.0.0.1:9088/catio:DELIMIDENT=n;", ifx).getProperty("DELIMIDENT"));
+    }
+
+    @Test void formatErrorMessageWalksCauseChainWhenBlankOrWrapped() {
+        Throwable blankWithCause = new java.sql.SQLException("", new IllegalStateException("local DC must be explicitly set"));
+        String msg1 = CatioJdbcPlugin.formatErrorMessage(blankWithCause);
+        assertTrue(msg1.contains("IllegalStateException"), msg1);
+        assertTrue(msg1.contains("local DC must be explicitly set"), msg1);
+
+        Throwable nullMsgWithCause = new java.sql.SQLException((String) null, new IllegalArgumentException("missing datacenter"));
+        String msg2 = CatioJdbcPlugin.formatErrorMessage(nullMsgWithCause);
+        assertTrue(msg2.contains("missing datacenter"), msg2);
+
+        Throwable wrapped = new java.sql.SQLException("Unexpected error while creating connection.", new IllegalStateException("root cause"));
+        String msg3 = CatioJdbcPlugin.formatErrorMessage(wrapped);
+        assertTrue(msg3.contains("Unexpected error while creating connection.") && msg3.contains("root cause"), msg3);
+    }
+
+    @Test void testConnectionPreservesVersionWhenCapabilityProbesThrow() {
+        java.sql.DatabaseMetaData partialMeta = (java.sql.DatabaseMetaData) java.lang.reflect.Proxy.newProxyInstance(
+            CatioJdbcParityTest.class.getClassLoader(),
+            new Class<?>[]{java.sql.DatabaseMetaData.class},
+            (p, m, args) -> switch (m.getName()) {
+                case "getDatabaseProductName" -> "Apache Hive";
+                case "getDatabaseProductVersion" -> "4.0.0";
+                case "supportsTransactions" -> false;
+                case "supportsIntegrityEnhancementFacility" -> throw new java.sql.SQLFeatureNotSupportedException("not supported");
+                default -> null;
+            }
+        );
+        java.sql.Connection partialConn = (java.sql.Connection) java.lang.reflect.Proxy.newProxyInstance(
+            CatioJdbcParityTest.class.getClassLoader(),
+            new Class<?>[]{java.sql.Connection.class},
+            (p, m, args) -> switch (m.getName()) {
+                case "getMetaData" -> partialMeta;
+                case "isReadOnly" -> throw new java.sql.SQLFeatureNotSupportedException("readOnly unsupported");
+                default -> null;
+            }
+        );
+        ObjectNode out = JSON.createObjectNode();
+        CatioJdbcPlugin.populateConnectionMetadata(partialConn, out);
+        assertEquals("Apache Hive 4.0.0", out.path("version").asText());
+        assertFalse(out.path("transactions").asBoolean(true));
+    }
+
+    @Test void executionContextDoesNotFallbackNullSchemaToCatalogForSchemaEngines() {
+        java.sql.Connection verticaConn = (java.sql.Connection) java.lang.reflect.Proxy.newProxyInstance(
+            CatioJdbcParityTest.class.getClassLoader(),
+            new Class<?>[]{java.sql.Connection.class},
+            (p, m, args) -> switch (m.getName()) {
+                case "getSchema" -> null;
+                case "getCatalog" -> "docker";
+                default -> null;
+            }
+        );
+        ObjectNode verticaCfg = JSON.createObjectNode().put("connection_string", "jdbc:vertica://127.0.0.1:5433/docker");
+        ObjectNode ctx = CatioJdbcPlugin.buildExecutionContext(verticaConn, CatioJdbcPlugin.driverQuirks(verticaCfg));
+        assertTrue(ctx.path("default_namespace").isNull(), "Vertica null schema must not fall back to catalog 'docker': " + ctx);
+
+        ObjectNode hiveCfg = JSON.createObjectNode().put("connection_string", "jdbc:hive2://127.0.0.1:10000/default");
+        ObjectNode hiveCtx = CatioJdbcPlugin.buildExecutionContext(verticaConn, CatioJdbcPlugin.driverQuirks(hiveCfg));
+        assertEquals("docker", hiveCtx.path("default_namespace").asText(), "Catalog engines still use catalog");
     }
 
     public static final class NoopTrigger implements org.h2.api.Trigger {

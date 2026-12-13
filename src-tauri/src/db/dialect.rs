@@ -97,6 +97,15 @@ pub fn quote_ident(db: DatabaseType, ident: &str) -> String {
     identifiers::quote_ident(db, ident)
 }
 
+/// Profile-aware identifier quoting (refining `DatabaseType::Jdbc` for Hive/TDengine/Access/IoTDB).
+pub fn quote_ident_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    ident: &str,
+) -> String {
+    identifiers::quote_ident_for_profile(db, driver_profile, ident)
+}
+
 /// SQL 字符串字面量转义（单引号加倍）。
 pub fn quote_literal(s: &str) -> String {
     identifiers::quote_literal(s)
@@ -117,6 +126,45 @@ pub fn paginate(db: DatabaseType, sql: &str, limit: u32, offset: u32) -> String 
 /// given; otherwise returns the bare quoted table.
 pub fn qualified_table(db: DatabaseType, has_schemas: bool, schema: Option<&str>, table: &str) -> String {
     identifiers::qualified_table(db, has_schemas, schema, table)
+}
+
+/// Profile-aware qualified table name (handles Hive/TDengine backticks, Access brackets,
+/// Firebird/Access schemaless omission, and IoTDB unquoted tree paths).
+pub fn qualified_table_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+) -> String {
+    identifiers::qualified_table_for_profile(db, driver_profile, has_schemas, schema, table)
+}
+
+/// Profile-aware variant of `build_table_query_sql`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_table_query_sql_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    where_clause: Option<&str>,
+    order_by: Option<&str>,
+    limit: u32,
+    offset: u32,
+    with_row_identity: bool,
+) -> String {
+    let sql = build_table_select_sql_for_profile(
+        db,
+        driver_profile,
+        has_schemas,
+        schema,
+        table,
+        where_clause,
+        order_by,
+        with_row_identity,
+    );
+    paginate(db, &sql, limit, offset)
 }
 
 /// 服务端表查询的拼接(对齐 dbx 网格的 whereFilterInput/orderByInput)。
@@ -163,7 +211,7 @@ pub fn build_table_select_sql_for_profile(
     order_by: Option<&str>,
     with_row_identity: bool,
 ) -> String {
-    let qualified = qualified_table(db, has_schemas, schema, table);
+    let qualified = qualified_table_for_profile(db, driver_profile, has_schemas, schema, table);
     let mut sql = if with_row_identity {
         match virtual_row_id_kind(db, driver_profile) {
             Some(VirtualRowIdKind::PostgresCtid) => format!("SELECT ctid AS __ctid, * FROM {qualified}"),
@@ -204,6 +252,29 @@ pub fn build_column_distinct_values_sql(
     where_clause: Option<&str>,
     limit: u32,
 ) -> Result<(String, u32), crate::db::DbError> {
+    build_column_distinct_values_sql_for_profile(
+        db,
+        None,
+        has_schemas,
+        schema,
+        table,
+        column,
+        where_clause,
+        limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_column_distinct_values_sql_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    column: &str,
+    where_clause: Option<&str>,
+    limit: u32,
+) -> Result<(String, u32), crate::db::DbError> {
     use crate::db::DbError;
     if matches!(
         db,
@@ -228,8 +299,8 @@ pub fn build_column_distinct_values_sql(
         Some(raw) => Some(crate::db::pagination::validate_read_where_clause(db, raw)?),
         None => None,
     };
-    let qualified = qualified_table(db, has_schemas, schema, table);
-    let col = quote_ident(db, column);
+    let qualified = qualified_table_for_profile(db, driver_profile, has_schemas, schema, table);
+    let col = quote_ident_for_profile(db, driver_profile, column);
     let mut base = format!(
         "SELECT {col} AS __catio_val, COUNT(*) AS __catio_cnt FROM {qualified}"
     );
@@ -250,6 +321,17 @@ pub fn build_column_distinct_values_sql(
 /// Supports single and composite foreign keys via `key_pairs` (`[(ref_column, value)]`).
 pub fn build_fk_preview_sql(
     db: DatabaseType,
+    has_schemas: bool,
+    ref_schema: Option<&str>,
+    ref_table: &str,
+    key_pairs: &[(String, serde_json::Value)],
+) -> Result<String, crate::db::DbError> {
+    build_fk_preview_sql_for_profile(db, None, has_schemas, ref_schema, ref_table, key_pairs)
+}
+
+pub fn build_fk_preview_sql_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
     has_schemas: bool,
     ref_schema: Option<&str>,
     ref_table: &str,
@@ -279,7 +361,7 @@ pub fn build_fk_preview_sql(
                 "Foreign-key column name cannot be empty".into(),
             ));
         }
-        let quoted_col = quote_ident(db, col);
+        let quoted_col = quote_ident_for_profile(db, driver_profile, col);
         if val.is_null() {
             predicates.push(format!("{quoted_col} IS NULL"));
         } else {
@@ -287,7 +369,7 @@ pub fn build_fk_preview_sql(
             predicates.push(format!("{quoted_col} = {literal}"));
         }
     }
-    let qualified = qualified_table(db, has_schemas, ref_schema, ref_table);
+    let qualified = qualified_table_for_profile(db, driver_profile, has_schemas, ref_schema, ref_table);
     let where_part = predicates.join(" AND ");
     let sql = match db {
         DatabaseType::Sqlserver => format!("SELECT TOP (1) * FROM {qualified} WHERE {where_part}"),
@@ -551,5 +633,50 @@ mod tests {
         assert_eq!(jdbc, r#"SELECT * FROM "HR"."EMPLOYEES" WHERE "EMP_ID" = 99"#);
 
         assert!(build_fk_preview_sql(DatabaseType::Sqlite, true, Some("main"), "t", &[]).is_err());
+    }
+
+    #[test]
+    fn table_select_uses_profile_aware_quoting_for_hive_tdengine_access_firebird_iotdb() {
+        // Hive & TDengine require backticks
+        assert_eq!(
+            build_table_select_sql_for_profile(
+                DatabaseType::Jdbc, Some("hive"), true, Some("default"), "items", None, None, false
+            ),
+            "SELECT * FROM `default`.`items`"
+        );
+        assert_eq!(
+            build_table_select_sql_for_profile(
+                DatabaseType::Jdbc, Some("tdengine"), true, Some("catio"), "meters", None, None, false
+            ),
+            "SELECT * FROM `catio`.`meters`"
+        );
+        // MS Access requires brackets and NO schema prefix
+        assert_eq!(
+            build_table_select_sql_for_profile(
+                DatabaseType::Jdbc, Some("access"), false, Some("PUBLIC"), "items", None, None, false
+            ),
+            "SELECT * FROM [items]"
+        );
+        // Firebird has NO schema prefix (ANSI double quotes)
+        assert_eq!(
+            build_table_select_sql_for_profile(
+                DatabaseType::Jdbc, Some("firebird"), false, Some("/data/catio.fdb"), "ITEMS", None, None, false
+            ),
+            r#"SELECT * FROM "ITEMS""#
+        );
+        // IoTDB tree path must not wrap root.catio / d1 in double quotes
+        assert_eq!(
+            build_table_select_sql_for_profile(
+                DatabaseType::Jdbc, Some("iotdb"), true, Some("root.catio"), "d1", None, None, false
+            ),
+            "SELECT * FROM root.catio.d1"
+        );
+        // ANSI JDBC (Oracle, Informix, etc.) keeps double quotes
+        assert_eq!(
+            build_table_select_sql_for_profile(
+                DatabaseType::Jdbc, Some("informix"), true, Some("informix"), "items", None, None, false
+            ),
+            r#"SELECT * FROM "informix"."items""#
+        );
     }
 }

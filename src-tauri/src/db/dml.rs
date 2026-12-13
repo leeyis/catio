@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 use crate::db::{DatabaseType, DbError};
-use crate::db::dialect::{qualified_table, quote_ident, quote_literal};
+use crate::db::dialect::{
+    qualified_table_for_profile, quote_ident_for_profile, quote_literal,
+};
 use crate::db::driver::EditRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,9 +45,13 @@ fn string_literal(db: DatabaseType, s: &str) -> String {
     }
 }
 
-fn predicate(db: DatabaseType, key: &[(String, Value)]) -> String {
+fn predicate_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    key: &[(String, Value)],
+) -> String {
     key.iter().map(|(column, value)| {
-        let col = quote_ident(db, column);
+        let col = quote_ident_for_profile(db, driver_profile, column);
         if value.is_null() { format!("{col} IS NULL") }
         else { format!("{col} = {}", value_to_sql_for(db, value)) }
     }).collect::<Vec<_>>().join(" AND ")
@@ -53,21 +59,68 @@ fn predicate(db: DatabaseType, key: &[(String, Value)]) -> String {
 
 pub fn build_update(db: DatabaseType, schema: Option<&str>, table: &str,
     pk: &[(String, Value)], edits: &[CellEdit]) -> String {
-    let table = qualified_table(db, true, schema, table);
-    let set = edits.iter().map(|e| format!("{} = {}", quote_ident(db, &e.column), value_to_sql_for(db, &e.new_value)))
-        .collect::<Vec<_>>().join(", ");
-    format!("UPDATE {table} SET {set} WHERE {}", predicate(db, pk))
+    build_update_for_profile(db, None, true, schema, table, pk, edits)
+}
+
+pub fn build_update_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    pk: &[(String, Value)],
+    edits: &[CellEdit],
+) -> String {
+    let table = qualified_table_for_profile(db, driver_profile, has_schemas, schema, table);
+    let set = edits.iter().map(|e| {
+        format!(
+            "{} = {}",
+            quote_ident_for_profile(db, driver_profile, &e.column),
+            value_to_sql_for(db, &e.new_value)
+        )
+    }).collect::<Vec<_>>().join(", ");
+    format!("UPDATE {table} SET {set} WHERE {}", predicate_for_profile(db, driver_profile, pk))
 }
 
 pub fn build_delete(db: DatabaseType, schema: Option<&str>, table: &str, pk: &[(String, Value)]) -> String {
-    let table = qualified_table(db, true, schema, table);
-    format!("DELETE FROM {table} WHERE {}", predicate(db, pk))
+    build_delete_for_profile(db, None, true, schema, table, pk)
+}
+
+pub fn build_delete_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    pk: &[(String, Value)],
+) -> String {
+    let table = qualified_table_for_profile(db, driver_profile, has_schemas, schema, table);
+    format!("DELETE FROM {table} WHERE {}", predicate_for_profile(db, driver_profile, pk))
 }
 
 pub fn build_insert(db: DatabaseType, schema: Option<&str>, table: &str, cells: &[CellEdit]) -> String {
-    let table = qualified_table(db, true, schema, table);
-    let cols = cells.iter().map(|c| quote_ident(db, &c.column)).collect::<Vec<_>>().join(", ");
-    let values = cells.iter().map(|c| value_to_sql_for(db, &c.new_value)).collect::<Vec<_>>().join(", ");
+    build_insert_for_profile(db, None, true, schema, table, cells)
+}
+
+pub fn build_insert_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    schema: Option<&str>,
+    table: &str,
+    cells: &[CellEdit],
+) -> String {
+    let table = qualified_table_for_profile(db, driver_profile, has_schemas, schema, table);
+    let cols = cells
+        .iter()
+        .map(|c| quote_ident_for_profile(db, driver_profile, &c.column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = cells
+        .iter()
+        .map(|c| value_to_sql_for(db, &c.new_value))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!("INSERT INTO {table} ({cols}) VALUES ({values})")
 }
 
@@ -94,7 +147,17 @@ pub fn optimistic_cell_predicate(
     value: &Value,
     binary: bool,
 ) -> Result<String, DbError> {
-    let col = quote_ident(db, column);
+    optimistic_cell_predicate_for_profile(db, None, column, value, binary)
+}
+
+pub fn optimistic_cell_predicate_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    column: &str,
+    value: &Value,
+    binary: bool,
+) -> Result<String, DbError> {
+    let col = quote_ident_for_profile(db, driver_profile, column);
     if value.is_null() {
         return Ok(format!("{col} IS NULL"));
     }
@@ -122,13 +185,29 @@ pub fn build_optimistic_predicate(
     binary_cols: &HashSet<String>,
     pk_cols: &HashSet<&str>,
 ) -> Result<Vec<String>, DbError> {
+    build_optimistic_predicate_for_profile(db, None, original_cells, binary_cols, pk_cols)
+}
+
+pub fn build_optimistic_predicate_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    original_cells: &[(String, Value)],
+    binary_cols: &HashSet<String>,
+    pk_cols: &HashSet<&str>,
+) -> Result<Vec<String>, DbError> {
     let mut out = Vec::new();
     let mut seen = HashSet::<&str>::new();
     for (col, val) in original_cells {
         if pk_cols.contains(col.as_str()) || !seen.insert(col.as_str()) {
             continue;
         }
-        out.push(optimistic_cell_predicate(db, col, val, binary_cols.contains(col))?);
+        out.push(optimistic_cell_predicate_for_profile(
+            db,
+            driver_profile,
+            col,
+            val,
+            binary_cols.contains(col),
+        )?);
     }
     Ok(out)
 }
@@ -773,6 +852,15 @@ pub fn build_conditional_update_sql(
     db: DatabaseType,
     req: &ConditionalUpdateRequest,
 ) -> Result<(String, String), DbError> {
+    build_conditional_update_sql_for_profile(db, None, true, req)
+}
+
+pub fn build_conditional_update_sql_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    req: &ConditionalUpdateRequest,
+) -> Result<(String, String), DbError> {
     if matches!(
         db,
         DatabaseType::Mongodb | DatabaseType::Redis | DatabaseType::Elasticsearch | DatabaseType::Clickhouse
@@ -795,13 +883,13 @@ pub fn build_conditional_update_sql(
     }
 
     let schema = req.schema.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let target = qualified_table(db, true, schema, &req.table);
+    let target = qualified_table_for_profile(db, driver_profile, has_schemas, schema, &req.table);
 
     let mut set_parts = Vec::with_capacity(req.updates.len());
     for (col, val) in &req.updates {
         validate_ident_name(col, "update column")?;
         let lit = crate::db::typed_value::sql_value(db, val, bin_set.contains(col))?;
-        set_parts.push(format!("{} = {lit}", quote_ident(db, col)));
+        set_parts.push(format!("{} = {lit}", quote_ident_for_profile(db, driver_profile, col)));
     }
 
     let conj = match req.conjunction.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -818,7 +906,7 @@ pub fn build_conditional_update_sql(
     let mut structured_parts = Vec::with_capacity(req.filters.len());
     for f in &req.filters {
         validate_ident_name(&f.column, "filter column")?;
-        let col = quote_ident(db, &f.column);
+        let col = quote_ident_for_profile(db, driver_profile, &f.column);
         let op = f.operator.trim().to_ascii_lowercase();
         let expr = match op.as_str() {
             "is_null" => format!("{col} IS NULL"),
@@ -1100,5 +1188,46 @@ mod tests {
         let mut bad_where = req;
         bad_where.where_clause = Some("1=1; DELETE FROM orders".into());
         assert!(build_conditional_update_sql(DatabaseType::Postgres, &bad_where).is_err());
+    }
+
+    #[test]
+    fn profile_aware_dml_handles_firebird_access_hive_tdengine_and_iotdb() {
+        assert_eq!(
+            build_update_for_profile(
+                DatabaseType::Jdbc, Some("firebird"), false, Some("/data/catio.fdb"), "ITEMS",
+                &[("ID".into(), json!(1))],
+                &[CellEdit { column: "NAME".into(), new_value: json!("v2") }],
+            ),
+            r#"UPDATE "ITEMS" SET "NAME" = 'v2' WHERE "ID" = 1"#
+        );
+        assert_eq!(
+            build_update_for_profile(
+                DatabaseType::Jdbc, Some("access"), false, Some("PUBLIC"), "items",
+                &[("id".into(), json!(1))],
+                &[CellEdit { column: "name".into(), new_value: json!("v2") }],
+            ),
+            "UPDATE [items] SET [name] = 'v2' WHERE [id] = 1"
+        );
+        assert_eq!(
+            build_insert_for_profile(
+                DatabaseType::Jdbc, Some("hive"), true, Some("default"), "items",
+                &[CellEdit { column: "id".into(), new_value: json!(1) }],
+            ),
+            "INSERT INTO `default`.`items` (`id`) VALUES (1)"
+        );
+        assert_eq!(
+            build_delete_for_profile(
+                DatabaseType::Jdbc, Some("tdengine"), true, Some("catio"), "meters",
+                &[("ts".into(), json!(100))],
+            ),
+            "DELETE FROM `catio`.`meters` WHERE `ts` = 100"
+        );
+        assert_eq!(
+            build_insert_for_profile(
+                DatabaseType::Jdbc, Some("iotdb"), true, Some("root.catio"), "d1",
+                &[CellEdit { column: "s1".into(), new_value: json!(42) }],
+            ),
+            "INSERT INTO root.catio.d1 (s1) VALUES (42)"
+        );
     }
 }

@@ -30,7 +30,7 @@ export interface JdbcDriverStatus {
 export const JDBC_DOWNLOADABLE = new Set<string>([
   'oracle', 'db2', 'snowflake', 'trino', 'hive', 'neo4j', 'saphana', 'teradata',
   'vertica', 'firebird', 'exasol', 'informix', 'iris', 'databricks', 'tdengine', 'kylin',
-  'dameng', 'kingbase',
+  'dameng', 'kingbase', 'iotdb', 'yashandb', 'xugu',
 ])
 
 /** Current install/download status for an engine's JDBC driver. */

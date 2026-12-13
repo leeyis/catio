@@ -36,8 +36,12 @@ pub fn build(profile: &str, host: &str, port: u16, database: &str) -> Result<Jdb
         "snowflake"   => (format!("jdbc:snowflake://{host}:{port}/{}", query_db(d)), "net.snowflake.client.jdbc.SnowflakeDriver"),
         "hive"        => (format!("jdbc:hive2://{host}:{port}{slash_db}"), "org.apache.hive.jdbc.HiveDriver"),
         "trino"       => (format!("jdbc:trino://{host}:{port}{slash_db}"), "io.trino.jdbc.TrinoDriver"),
-        "cassandra"   => (format!("jdbc:cassandra://{host}:{port}{slash_db}"), "com.ing.data.cassandra.jdbc.CassandraDriver"),
-        "neo4j"       => (format!("jdbc:neo4j:bolt://{host}:{port}"), "org.neo4j.jdbc.Driver"),
+        "cassandra"   => {
+            let ks = d.trim_matches('/');
+            let path = if ks.is_empty() { String::new() } else { format!("/{ks}") };
+            (format!("jdbc:cassandra://{host}:{port}{path}"), "com.ing.data.cassandra.jdbc.CassandraDriver")
+        }
+        "neo4j"       => (format!("jdbc:neo4j://{host}:{port}?enableSQLTranslation=true"), "org.neo4j.jdbc.Neo4jDriver"),
         "dameng"      => (format!("jdbc:dm://{host}:{port}"), "dm.jdbc.driver.DmDriver"),
         "saphana"     => (format!("jdbc:sap://{host}:{port}/{}", if d.is_empty() { String::new() } else { format!("?databaseName={d}") }), "com.sap.db.jdbc.Driver"),
         "teradata"    => (format!("jdbc:teradata://{host}/{}", if d.is_empty() { String::new() } else { format!("DATABASE={d}") }), "com.teradata.jdbc.TeraDriver"),
@@ -100,6 +104,36 @@ fn query_db(d: &str) -> String {
     if d.is_empty() { String::new() } else { format!("?db={d}") }
 }
 
+/// True for JDBC engine profiles that have no SQL schema/namespace qualifier
+/// (e.g. Firebird `.fdb` and MS Access `.accdb`/`.mdb`).
+pub fn is_schemaless_profile(profile: Option<&str>) -> bool {
+    let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        p.to_ascii_lowercase().as_str(),
+        "firebird" | "access" | "ucanaccess"
+    )
+}
+
+/// True for JDBC URLs whose engine has no SQL schema qualifier.
+pub fn is_schemaless_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("jdbc:firebirdsql:") || lower.starts_with("jdbc:ucanaccess:")
+}
+
+/// True for JDBC engine profiles whose UI namespace selector represents catalogs/databases
+/// (requiring `setCatalog` / `USE <db>` in addition to `setSchema`).
+pub fn is_catalog_namespace_profile(profile: Option<&str>) -> bool {
+    let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        p.to_ascii_lowercase().as_str(),
+        "hive" | "tdengine" | "mysql" | "mariadb" | "starrocks" | "doris" | "kyuubi" | "cassandra"
+    )
+}
+
 /// Default JDBC driver-class for a profile without building a URL (for UI hints).
 pub fn driver_class(profile: &str) -> Option<String> {
     build(profile, "h", 1, "").ok().map(|t| t.driver_class)
@@ -146,14 +180,17 @@ pub fn download_spec(profile: &str) -> Option<DriverDownload> {
         "informix"   => maven("com.ibm.informix", "jdbc", "4.50.10.1", None),
         "iris"       => maven("com.intersystems", "intersystems-jdbc", "3.11.0", None),
         "databricks" => maven("com.databricks", "databricks-jdbc", "2.6.40", None),
-        "tdengine"   => maven("com.taosdata.jdbc", "taos-jdbcdriver", "3.4.0", None),
-        "kylin"      => maven("org.apache.kylin", "kylin-jdbc", "4.0.4", None),
+        "tdengine"   => maven("com.taosdata.jdbc", "taos-jdbcdriver", "3.4.0", Some("dist")),
+        "kylin"      => maven("org.apache.kylin", "kylin-jdbc", "5.0.5", None),
+        "iotdb"      => maven("org.apache.iotdb", "iotdb-jdbc", "1.3.3", Some("jar-with-dependencies")),
+        "yashandb"   => maven("com.yashandb", "yashandb-jdbc", "1.10.19", None),
+        "xugu"       => maven("com.xugudb", "xugu-jdbc", "12.3.4", None),
         "dameng"     => maven("com.dameng", "DmJdbcDriver18", "8.1.3.140", None),
         "kingbase"   => maven("cn.com.kingbase", "kingbase8", "9.0.1", None),
         // Not a clean single-jar download → user supplies the JAR:
         //   cassandra (needs the driver + deps; no published uber-jar),
-        //   yashandb/gbase8s/xugu/sundb/bigquery/access (proprietary /
-        //   not on Maven Central). h2 is bundled in the plugin.
+        //   gbase8s/sundb/bigquery/access (proprietary / not on Maven Central).
+        //   h2 is bundled in the plugin.
         _ => return None,
     })
 }
@@ -214,9 +251,22 @@ mod tests {
     #[test]
     fn proprietary_engines_have_no_download() {
         // 仍无 Maven Central 自包含 jar 的引擎保持手动。
-        for p in ["yashandb", "gbase8s", "xugu", "sundb", "bigquery", "access", "cassandra", "h2"] {
+        for p in ["gbase8s", "sundb", "bigquery", "access", "cassandra", "h2"] {
             assert!(download_spec(p).is_none(), "{p} should be manual");
         }
+    }
+
+    #[test]
+    fn schemaless_profiles_identified() {
+        assert!(is_schemaless_profile(Some("firebird")));
+        assert!(is_schemaless_profile(Some("Firebird")));
+        assert!(is_schemaless_profile(Some("access")));
+        assert!(is_schemaless_profile(Some("ucanaccess")));
+        assert!(!is_schemaless_profile(Some("oracle")));
+        assert!(!is_schemaless_profile(None));
+        assert!(is_schemaless_url("jdbc:firebirdsql://127.0.0.1:3050//data/a.fdb"));
+        assert!(is_schemaless_url("jdbc:ucanaccess:///tmp/a.accdb"));
+        assert!(!is_schemaless_url("jdbc:h2:mem:test"));
     }
 
     #[test]
@@ -236,5 +286,51 @@ mod tests {
                   "yashandb","bigquery","iris","tdengine","databricks","xugu","iotdb","kylin","access","h2"] {
             assert!(driver_class(p).is_some(), "missing driver class for {p}");
         }
+    }
+
+    #[test]
+    fn neo4j_uses_v6_driver_class_and_sql_translation_url() {
+        let t = build("neo4j", "127.0.0.1", 7687, "").unwrap();
+        assert_eq!(t.driver_class, "org.neo4j.jdbc.Neo4jDriver");
+        assert_eq!(t.url, "jdbc:neo4j://127.0.0.1:7687?enableSQLTranslation=true");
+    }
+
+    #[test]
+    fn cassandra_omits_trailing_slash_when_database_empty() {
+        assert_eq!(
+            build("cassandra", "127.0.0.1", 9042, "").unwrap().url,
+            "jdbc:cassandra://127.0.0.1:9042"
+        );
+        assert_eq!(
+            build("cassandra", "127.0.0.1", 9042, "/").unwrap().url,
+            "jdbc:cassandra://127.0.0.1:9042"
+        );
+        assert_eq!(
+            build("cassandra", "127.0.0.1", 9042, "ks1").unwrap().url,
+            "jdbc:cassandra://127.0.0.1:9042/ks1"
+        );
+    }
+
+    #[test]
+    fn tdengine_kylin_iotdb_yashandb_xugu_maven_downloads() {
+        let td = download_spec("tdengine").expect("tdengine downloadable");
+        assert_eq!(td.file_name, "taos-jdbcdriver-3.4.0-dist.jar");
+        assert!(td.url.ends_with("/com/taosdata/jdbc/taos-jdbcdriver/3.4.0/taos-jdbcdriver-3.4.0-dist.jar"));
+
+        let ky = download_spec("kylin").expect("kylin downloadable");
+        assert_eq!(ky.file_name, "kylin-jdbc-5.0.5.jar");
+        assert!(ky.url.ends_with("/org/apache/kylin/kylin-jdbc/5.0.5/kylin-jdbc-5.0.5.jar"));
+
+        let iot = download_spec("iotdb").expect("iotdb downloadable");
+        assert_eq!(iot.file_name, "iotdb-jdbc-1.3.3-jar-with-dependencies.jar");
+        assert!(iot.url.ends_with("/org/apache/iotdb/iotdb-jdbc/1.3.3/iotdb-jdbc-1.3.3-jar-with-dependencies.jar"));
+
+        let yas = download_spec("yashandb").expect("yashandb downloadable");
+        assert_eq!(yas.file_name, "yashandb-jdbc-1.10.19.jar");
+        assert!(yas.url.ends_with("/com/yashandb/yashandb-jdbc/1.10.19/yashandb-jdbc-1.10.19.jar"));
+
+        let xg = download_spec("xugu").expect("xugu downloadable");
+        assert_eq!(xg.file_name, "xugu-jdbc-12.3.4.jar");
+        assert!(xg.url.ends_with("/com/xugudb/xugu-jdbc/12.3.4/xugu-jdbc-12.3.4.jar"));
     }
 }

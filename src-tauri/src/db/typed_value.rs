@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use serde_json::Value;
 use crate::db::{DatabaseType, DbError, driver::EditRequest, result::QueryResult};
-use crate::db::dialect::{quote_ident, qualified_table};
+use crate::db::dialect::{qualified_table_for_profile, quote_ident_for_profile};
 
 pub fn binary_hex(value: &Value) -> Result<&str, DbError> {
     let text = value.as_str().ok_or_else(|| DbError::QueryFailed("Binary values must be 0x-prefixed hexadecimal text".into()))?;
@@ -72,13 +72,22 @@ fn validate_columns(names: &[String], values: &[(String, Value)]) -> Result<Hash
 }
 
 pub fn edit_sql(db: DatabaseType, req: &EditRequest) -> Result<String, DbError> {
+    edit_sql_for_profile(db, None, true, req)
+}
+
+pub fn edit_sql_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    has_schemas: bool,
+    req: &EditRequest,
+) -> Result<String, DbError> {
     let binary = validate_columns(&req.binary_columns, &req.cells)?;
     let binary_pk = validate_columns(req.binary_pk_columns.as_deref().unwrap_or(&[]), &req.pk)?;
     let binary_orig = validate_columns(&req.binary_original_columns, &req.original_cells)?;
-    let target = qualified_table(db, true, req.schema.as_deref(), &req.table);
+    let target = qualified_table_for_profile(db, driver_profile, has_schemas, req.schema.as_deref(), &req.table);
     let values = req.cells.iter().map(|(name, value)| sql_value(db, value, binary.contains(name)))
         .collect::<Result<Vec<_>,_>>()?;
-    let mut predicate_parts = req.pk.iter().map(|(name,value)| Ok(format!("{} = {}", quote_ident(db,name),
+    let mut predicate_parts = req.pk.iter().map(|(name,value)| Ok(format!("{} = {}", quote_ident_for_profile(db, driver_profile, name),
         sql_value(db,value,binary_pk.contains(name))?))).collect::<Result<Vec<_>,DbError>>()?;
     if matches!(req.kind.as_str(), "update" | "delete") && !req.original_cells.is_empty() {
         let pk_names: HashSet<&str> = req.pk.iter().map(|(name, _)| name.as_str()).collect();
@@ -89,8 +98,9 @@ pub fn edit_sql(db: DatabaseType, req: &EditRequest) -> Result<String, DbError> 
         for col in &binary_pk {
             all_binary_orig.insert(col.clone());
         }
-        let extra = crate::db::dml::build_optimistic_predicate(
+        let extra = crate::db::dml::build_optimistic_predicate_for_profile(
             db,
+            driver_profile,
             &req.original_cells,
             &all_binary_orig,
             &pk_names,
@@ -99,8 +109,15 @@ pub fn edit_sql(db: DatabaseType, req: &EditRequest) -> Result<String, DbError> 
     }
     let predicates = predicate_parts.join(" AND ");
     Ok(match req.kind.as_str() {
-        "insert" => format!("INSERT INTO {target} ({}) VALUES ({})", req.cells.iter().map(|(c,_)|quote_ident(db,c)).collect::<Vec<_>>().join(", "), values.join(", ")),
-        "update" => format!("UPDATE {target} SET {} WHERE {predicates}", req.cells.iter().zip(values).map(|((c,_),v)|format!("{} = {v}",quote_ident(db,c))).collect::<Vec<_>>().join(", ")),
+        "insert" => format!(
+            "INSERT INTO {target} ({}) VALUES ({})",
+            req.cells.iter().map(|(c,_)| quote_ident_for_profile(db, driver_profile, c)).collect::<Vec<_>>().join(", "),
+            values.join(", ")
+        ),
+        "update" => format!(
+            "UPDATE {target} SET {} WHERE {predicates}",
+            req.cells.iter().zip(values).map(|((c,_),v)| format!("{} = {v}", quote_ident_for_profile(db, driver_profile, c))).collect::<Vec<_>>().join(", ")
+        ),
         "delete" => format!("DELETE FROM {target} WHERE {predicates}"),
         _ => return Err(DbError::Unsupported("Unknown edit operation".into())),
     })
@@ -155,5 +172,29 @@ mod tests {
     fn json_shapes_are_never_type_tags() {
         let value=json!({"$catioBinary":{"hex":"00ff"}});
         assert_eq!(sql_value(DatabaseType::Sqlite,&value,false).unwrap(),"'{\"$catioBinary\":{\"hex\":\"00ff\"}}'");
+    }
+    #[test]
+    fn edit_sql_for_profile_respects_access_firebird_and_hive() {
+        let req = EditRequest {
+            schema: Some("PUBLIC".into()),
+            table: "items".into(),
+            kind: "update".into(),
+            pk: vec![("id".into(), json!(1))],
+            cells: vec![("name".into(), json!("new"))],
+            original_cells: vec![("name".into(), json!("old"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            edit_sql_for_profile(DatabaseType::Jdbc, Some("access"), false, &req).unwrap(),
+            "UPDATE [items] SET [name] = 'new' WHERE [id] = 1 AND [name] = 'old'"
+        );
+        assert_eq!(
+            edit_sql_for_profile(DatabaseType::Jdbc, Some("firebird"), false, &req).unwrap(),
+            r#"UPDATE "items" SET "name" = 'new' WHERE "id" = 1 AND "name" = 'old'"#
+        );
+        assert_eq!(
+            edit_sql_for_profile(DatabaseType::Jdbc, Some("hive"), true, &req).unwrap(),
+            "UPDATE `PUBLIC`.`items` SET `name` = 'new' WHERE `id` = 1 AND `name` = 'old'"
+        );
     }
 }

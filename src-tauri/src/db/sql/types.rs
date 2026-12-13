@@ -45,9 +45,17 @@ impl SqlDialect {
             || p.contains("doris")
             || p.contains("starrocks")
             || p.contains("oceanbase")
+            || p.contains("hive")
+            || p.contains("tdengine")
+            || p == "taos"
         {
             Self::Mysql
-        } else if p.contains("sqlserver") || p.contains("mssql") || p.contains("sybase") {
+        } else if p.contains("sqlserver")
+            || p.contains("mssql")
+            || p.contains("sybase")
+            || p == "access"
+            || p.contains("ucanaccess")
+        {
             Self::Sqlserver
         } else if p.contains("postgres")
             || p.contains("gauss")

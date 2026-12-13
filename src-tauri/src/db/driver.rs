@@ -295,6 +295,25 @@ pub fn validate_web_sandbox_options(options: Option<&str>) -> Result<(), DbError
                 decoded_k.trim()
             )));
         }
+        // Reject percent-decoded parameter/RCE smuggling inside option values.
+        let lower_v = decoded_v.to_ascii_lowercase();
+        if lower_v.contains("init=")
+            || lower_v.contains("runscript")
+            || lower_v.contains("jndi:")
+            || lower_v.contains("ldap:")
+            || lower_v.contains("rmi:")
+            || lower_v.contains("file:")
+            || lower_v.contains("socketfactory")
+            || lower_v.contains("autodeserialize")
+            || lower_v.contains("queryinterceptors")
+            || lower_v.contains("statementinterceptors")
+            || lower_v.contains("allowloadlocalinfile")
+        {
+            return Err(DbError::Unsupported(format!(
+                "Unsafe value in connection option '{}' is disabled in web server mode",
+                decoded_k.trim()
+            )));
+        }
         if norm_k == "authmechanismproperties" {
             let lv = decoded_v.to_ascii_lowercase();
             let has_drive = decoded_v.as_bytes().windows(2).any(|w| {
@@ -809,6 +828,13 @@ pub struct BulkImportRequest {
 pub trait Driver: Send + Sync {
     fn db_type(&self) -> DatabaseType;
     fn driver_profile(&self) -> Option<&str> { None }
+    /// Whether this driver qualifies table names with a schema/namespace prefix (`schema.table`).
+    /// Defaults to `true` (MySQL still qualifies `db`.`table`); schemaless JDBC engines
+    /// (`firebird`, `access`) return `false`.
+    fn has_schemas(&self) -> bool {
+        !(self.db_type() == DatabaseType::Jdbc
+            && crate::db::drivers::jdbc_config::is_schemaless_profile(self.driver_profile()))
+    }
     fn capabilities(&self) -> Capabilities {
         crate::db::capabilities::capabilities_for(self.db_type())
     }
@@ -995,7 +1021,7 @@ pub trait Driver: Send + Sync {
         let sql = crate::db::dialect::build_table_select_sql_for_profile(
             self.db_type(),
             self.driver_profile(),
-            true,
+            self.has_schemas(),
             schema,
             table,
             where_clause,

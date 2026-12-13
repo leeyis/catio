@@ -245,3 +245,58 @@ async fn jdbc_h2_introspects_constraints_triggers_native_ddl_and_extended_object
         ext.sequences
     );
 }
+
+#[tokio::test]
+async fn jdbc_h2_forwards_options_url_params_and_streams_export_without_limit() {
+    if std::env::var("CATIO_TEST_JDBC").ok().as_deref() != Some("1") {
+        eprintln!("SKIP jdbc_h2_forwards_options_url_params_and_streams_export_without_limit: set CATIO_TEST_JDBC=1 to run");
+        return;
+    }
+    // Pass H2 options via `args.options` -> `connection["url_params"]` -> Java appendJdbcUrlParams
+    let args = ConnectArgs {
+        db_type: DatabaseType::Jdbc,
+        driver_profile: Some("h2".into()),
+        user: "sa".into(),
+        secret: Some(String::new()),
+        database: Some("mem:catio_opts_export".into()),
+        options: Some("DB_CLOSE_DELAY=-1&MODE=Oracle".into()),
+        ..Default::default()
+    };
+    let drv = connect(&args).await.expect("connect H2 with options forwarded");
+    // In H2 MODE=Oracle, DUAL is available and VARCHAR2 works — proves options reached JDBC URL!
+    let dual = drv.query("SELECT 1 AS OK FROM DUAL", 1).await.expect("Oracle-mode DUAL query via forwarded options");
+    assert_eq!(dual.rows[0][0], json!(1));
+
+    drv.query(r#"CREATE TABLE "EXPORT_ITEMS" ("ID" INT PRIMARY KEY, "LABEL" VARCHAR2(40))"#, 0).await.unwrap();
+    drv.query(r#"INSERT INTO "EXPORT_ITEMS" VALUES (1, 'one')"#, 0).await.unwrap();
+    drv.query(r#"INSERT INTO "EXPORT_ITEMS" VALUES (2, 'two')"#, 0).await.unwrap();
+
+    let mgr = catio_lib::db::manager::ConnManager::default();
+    mgr.insert("h2-exp".into(), drv).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("export.csv");
+    let res = catio_lib::db::streaming_export::start_streaming_export(
+        &mgr,
+        catio_lib::db::streaming_export::StreamingExportRequest {
+            conn_id: "h2-exp".into(),
+            database: "PUBLIC".into(),
+            schema: "PUBLIC".into(),
+            selected_tables: vec!["EXPORT_ITEMS".into()],
+            format: catio_lib::db::streaming_export::ExportFormat::Csv,
+            path: Some(out.to_string_lossy().into_owned()),
+            include_structure: false,
+            include_data: true,
+            ..Default::default()
+        },
+        None,
+        None,
+        None,
+        catio_lib::db::streaming_export::ExportDestination::Desktop { path: out.clone() },
+        None,
+    )
+    .await
+    .expect("streaming export over JDBC H2 (Oracle mode) must succeed via paginated_query");
+    assert_eq!(res.exported_rows, 2);
+    let csv = std::fs::read_to_string(&out).unwrap();
+    assert!(csv.contains("1,one") && csv.contains("2,two"), "{csv}");
+}
