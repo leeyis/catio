@@ -1163,6 +1163,10 @@ async fn web_mode_sanitizes_connect_args_options_against_host_file_reads() {
         json!({ "dbType": "mysql", "host": "127.0.0.1", "port": 3306, "user": "root", "ssl": false, "options": "socket=/var/run/mysqld/mysqld.sock" }),
         json!({ "dbType": "mysql", "host": "127.0.0.1", "port": 3306, "user": "root", "ssl": false, "options": "ssl_ca=/etc/ssl/ca.pem;local_infile=1" }),
         json!({ "dbType": "postgres", "host": "127.0.0.1", "port": 5432, "user": "pg", "ssl": false, "options": "sslrootcert=/etc/passwd" }),
+        json!({ "dbType": "jdbc", "driverProfile": "trino", "host": "127.0.0.1", "port": 8080, "user": "trino", "ssl": false, "options": ":socketFactory=evil.Factory" }),
+        json!({ "dbType": "jdbc", "driverProfile": "trino", "host": "127.0.0.1", "port": 8080, "user": "trino", "ssl": false, "options": "SSLTrustStorePath=/etc/passwd" }),
+        json!({ "dbType": "jdbc", "driverProfile": "oracle", "host": "127.0.0.1", "port": 1521, "user": "sys", "ssl": false, "options": "oracle.net.wallet_location=/etc/wallet" }),
+        json!({ "dbType": "jdbc", "driverProfile": "gbase8s", "host": "127.0.0.1", "port": 9088, "user": "gbasedbt", "ssl": false, "options": "GBASEDBTSERVER=gbase01;SQLH_FILE=/etc/passwd" }),
     ];
 
     for args in blocked_cases {

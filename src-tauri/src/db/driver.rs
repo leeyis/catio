@@ -275,7 +275,33 @@ pub fn validate_web_sandbox_options(options: Option<&str>) -> Result<(), DbError
         "allowunsignedextensions",
         "externalaccess",
     ];
-    let body = raw.trim_start_matches(['?', '&', ';']);
+    const FORBIDDEN_KEY_SUBSTRINGS: &[&str] = &[
+        "keystore",
+        "truststore",
+        "keytab",
+        "krb5",
+        "kerberosconfig",
+        "kerberoscredentialcache",
+        "walletlocation",
+        "tnsadmin",
+        "privatekeyfile",
+        "oauthpvtkey",
+        "sqlhfile",
+        "tracedirectory",
+        "logpath",
+        "configfile",
+        "socketfactory",
+        "sslfactory",
+        "serverrsapublickeyfile",
+        "authenticationplugin",
+        "autodeserialize",
+        "queryinterceptors",
+        "statementinterceptors",
+        "allowloadlocalinfile",
+        "allowurlinlocalinfile",
+        "loadextension",
+    ];
+    let body = raw.trim_start_matches(['?', '&', ';', ':']);
     for part in body.split(['&', ';']) {
         let trimmed = part.trim();
         if trimmed.is_empty() {
@@ -284,15 +310,26 @@ pub fn validate_web_sandbox_options(options: Option<&str>) -> Result<(), DbError
         let (raw_k, raw_v) = trimmed.split_once('=').unwrap_or((trimmed, ""));
         let decoded_k = percent_decode_option(raw_k)?;
         let decoded_v = percent_decode_option(raw_v)?;
-        let lower_k = decoded_k.trim().to_ascii_lowercase();
+        let trimmed_k = decoded_k.trim();
+        if trimmed_k.contains(':') {
+            return Err(DbError::Unsupported(format!(
+                "Invalid ':' in connection option '{}' is disabled in web server mode",
+                trimmed_k
+            )));
+        }
+        let lower_k = trimmed_k.to_ascii_lowercase();
         let norm_k: String = lower_k
             .chars()
-            .filter(|c| *c != '_' && *c != '-' && !c.is_whitespace())
+            .filter(|c| *c != '_' && *c != '-' && *c != '.' && !c.is_whitespace())
             .collect();
-        if FORBIDDEN_NORMALIZED_KEYS.contains(&norm_k.as_str()) {
+        if FORBIDDEN_NORMALIZED_KEYS.contains(&norm_k.as_str())
+            || FORBIDDEN_KEY_SUBSTRINGS
+                .iter()
+                .any(|needle| norm_k.contains(needle))
+        {
             return Err(DbError::Unsupported(format!(
                 "Connection option '{}' is disabled in web server mode",
-                decoded_k.trim()
+                trimmed_k
             )));
         }
         // Reject percent-decoded parameter/RCE smuggling inside option values.

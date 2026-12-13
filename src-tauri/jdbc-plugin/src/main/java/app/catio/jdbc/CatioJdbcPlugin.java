@@ -1087,20 +1087,44 @@ public final class CatioJdbcPlugin {
     }
 
     private static JsonNode listObjects(JsonNode connection, String database, String schema) throws SQLException {
+        return listObjects(openConnection(connection), connection, database, schema);
+    }
+
+    static JsonNode listObjects(Connection conn, JsonNode connection, String database, String schema) throws SQLException {
         ArrayNode result = MAPPER.createArrayNode();
-        Connection conn = openConnection(connection);
         if (driverQuirks(connection).useOracleMetadata()) {
             return oracleListObjects(conn, oracleEffectiveSchema(conn, schema), schema);
+        }
+        String url = jdbcUrl(connection);
+        boolean usedCassandraTables = false;
+        if (isCassandraUrl(url)) {
+            String ks = cassandraEffectiveKeyspace(conn, database, schema);
+            if (ks != null) {
+                ArrayNode live = cassandraListTables(conn, ks);
+                if (live != null) {
+                    for (JsonNode tbl : live) {
+                        ObjectNode item = MAPPER.createObjectNode();
+                        item.put("name", tbl.path("name").asText());
+                        item.put("object_type", tbl.path("table_type").asText("TABLE"));
+                        putNullable(item, "schema", schema);
+                        item.putNull("comment");
+                        result.add(item);
+                    }
+                    usedCassandraTables = true;
+                }
+            }
         }
         DatabaseMetaData meta = conn.getMetaData();
         JdbcDriverQuirks quirks = driverQuirks(connection);
         String catalog = metadataCatalog(database, quirks);
         String schemaPattern = resolveSchemaPattern(meta, database, schema, quirks);
 
-        String[] tableTypes = new String[] {"TABLE", "VIEW", "MATERIALIZED VIEW", "SYSTEM TABLE", "SYSTEM VIEW"};
-        appendTableObjects(result, meta, catalog, schemaPattern, schema, tableTypes);
-        if (result.isEmpty() && catalog != null) {
-            appendTableObjects(result, meta, null, schemaPattern, schema, tableTypes);
+        if (!usedCassandraTables) {
+            String[] tableTypes = new String[] {"TABLE", "VIEW", "MATERIALIZED VIEW", "SYSTEM TABLE", "SYSTEM VIEW"};
+            appendTableObjects(result, meta, catalog, schemaPattern, schema, tableTypes);
+            if (result.isEmpty() && catalog != null) {
+                appendTableObjects(result, meta, null, schemaPattern, schema, tableTypes);
+            }
         }
 
         try (ResultSet rs = meta.getProcedures(catalog, schemaPattern, "%")) {

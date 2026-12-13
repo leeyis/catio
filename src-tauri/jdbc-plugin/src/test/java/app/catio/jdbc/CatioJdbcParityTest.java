@@ -642,6 +642,16 @@ class CatioJdbcParityTest {
             assertEquals(2, tables.size(), "must see newly created table despite stale metadata snapshot: " + tables);
             assertTrue(tables.toString().contains("old_tbl") && tables.toString().contains("new_tbl"), tables.toString());
 
+            Method listObjectsConn = CatioJdbcPlugin.class.getDeclaredMethod(
+                "listObjects", java.sql.Connection.class, JsonNode.class, String.class, String.class
+            );
+            listObjectsConn.setAccessible(true);
+            JsonNode objects = (JsonNode) listObjectsConn.invoke(null, cassConn, cfg, "catio_e2e", "catio_e2e");
+            assertTrue(
+                objects.toString().contains("old_tbl") && objects.toString().contains("new_tbl"),
+                "listObjects must also see live Cassandra tables from system_schema: " + objects
+            );
+
             Method getColumnsConn = CatioJdbcPlugin.class.getDeclaredMethod(
                 "getColumns", java.sql.Connection.class, JsonNode.class, String.class, String.class, String.class
             );
