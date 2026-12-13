@@ -287,6 +287,23 @@ pub fn strip_mysql_storage_options(ddl: &str) -> String {
     let head: String = chars[..=close_idx].iter().collect();
     let tail: String = chars[close_idx + 1..].iter().collect();
 
+    // StarRocks / Apache Doris / SelectDB OLAP tables: preserve model keys
+    // (`PRIMARY KEY`/`UNIQUE KEY`/`DUPLICATE KEY`/`AGGREGATE KEY`), comments,
+    // `PARTITION BY`, and `DISTRIBUTED BY ...` bucketing, stripping ONLY the
+    // trailing physical `PROPERTIES (...)` clause.
+    if is_olap_mysql_tail(&tail) {
+        let cleaned_tail = strip_olap_properties_clause(&tail);
+        let mut out = head;
+        if !cleaned_tail.is_empty() {
+            if !cleaned_tail.starts_with([' ', '\n', '\r', '\t']) {
+                out.push(' ');
+            }
+            out.push_str(&cleaned_tail);
+        }
+        let out = out.trim_end().to_string();
+        return if has_semi { format!("{out};") } else { out };
+    }
+
     // Preserve any PARTITION BY block at the end of `tail`.
     let tail_upper = tail.to_ascii_uppercase();
     let part_pos = tail_upper.find("/*!50100 PARTITION BY")
@@ -315,6 +332,204 @@ pub fn strip_mysql_storage_options(ddl: &str) -> String {
         out.push(';');
     }
     out
+}
+
+/// Detect StarRocks / Doris / SelectDB OLAP table DDL tail (`ENGINE=OLAP` or `DISTRIBUTED BY`).
+fn is_olap_mysql_tail(tail: &str) -> bool {
+    let upper = tail.to_ascii_uppercase();
+    if upper.contains("DISTRIBUTED BY") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = upper[i..].find("ENGINE") {
+        let pos = i + rel;
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_';
+        let after_kw = pos + "ENGINE".len();
+        if before_ok {
+            let rest = upper[after_kw..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val = after_eq.trim_start();
+                if let Some(rem) = val.strip_prefix("OLAP") {
+                    if rem
+                        .as_bytes()
+                        .first()
+                        .map_or(true, |b| !b.is_ascii_alphanumeric() && *b != b'_')
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        i = after_kw;
+    }
+    false
+}
+
+/// Strip the trailing top-level `PROPERTIES (...)` block from StarRocks / Doris / SelectDB DDL,
+/// respecting quoted strings and nested parentheses while preserving all structural clauses.
+fn strip_olap_properties_clause(tail: &str) -> String {
+    let chars: Vec<char> = tail.chars().collect();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut last_props_span: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                if chars.get(i + 1) == Some(&'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if ch == '`' {
+                if chars.get(i + 1) == Some(&'`') {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                i += 1;
+            }
+            '`' => {
+                in_backtick = true;
+                i += 1;
+            }
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if depth == 0 && (ch.is_ascii_alphabetic() || ch == '_') => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                if word.eq_ignore_ascii_case("PROPERTIES") {
+                    let mut j = i;
+                    while j < chars.len() && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    if chars.get(j) == Some(&'(') {
+                        let mut pdepth = 1usize;
+                        let mut ps = false;
+                        let mut pd = false;
+                        let mut pb = false;
+                        j += 1;
+                        while j < chars.len() && pdepth > 0 {
+                            let c2 = chars[j];
+                            if ps {
+                                if c2 == '\\' && j + 1 < chars.len() {
+                                    j += 2;
+                                    continue;
+                                }
+                                if c2 == '\'' {
+                                    if chars.get(j + 1) == Some(&'\'') {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    ps = false;
+                                }
+                            } else if pd {
+                                if c2 == '\\' && j + 1 < chars.len() {
+                                    j += 2;
+                                    continue;
+                                }
+                                if c2 == '"' {
+                                    if chars.get(j + 1) == Some(&'"') {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    pd = false;
+                                }
+                            } else if pb {
+                                if c2 == '`' {
+                                    if chars.get(j + 1) == Some(&'`') {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    pb = false;
+                                }
+                            } else {
+                                match c2 {
+                                    '\'' => ps = true,
+                                    '"' => pd = true,
+                                    '`' => pb = true,
+                                    '(' => pdepth += 1,
+                                    ')' => pdepth -= 1,
+                                    _ => {}
+                                }
+                            }
+                            j += 1;
+                        }
+                        if pdepth == 0 {
+                            last_props_span = Some((start, j));
+                            i = j;
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    let Some((start, end)) = last_props_span else {
+        return tail.trim_end().to_string();
+    };
+    let before: String = chars[..start].iter().collect();
+    let after: String = chars[end..].iter().collect();
+    let before_trimmed = before.trim_end();
+    let after_trimmed = after.trim();
+    if after_trimmed.is_empty() {
+        before_trimmed.to_string()
+    } else if before_trimmed.is_empty() {
+        after_trimmed.to_string()
+    } else {
+        format!("{before_trimmed}\n{after_trimmed}")
+    }
 }
 
 fn extract_mysql_table_comment(opts: &str) -> Option<String> {
@@ -1156,5 +1371,70 @@ mod tests {
         assert_eq!(defs[1].nullable, Some(true));
 
         assert_eq!(defs[2].expression.as_deref(), Some("lower(email)"));
+    }
+
+    #[test]
+    fn mysql_storage_stripper_preserves_olap_keys_and_distribution_while_stripping_properties() {
+        let starrocks = concat!(
+            "CREATE TABLE `users` (\n",
+            "  `id` int(11) NOT NULL COMMENT \"\",\n",
+            "  `name` varchar(64) NULL COMMENT \"\"\n",
+            ") ENGINE=OLAP\n",
+            "PRIMARY KEY(`id`)\n",
+            "COMMENT \"user table\"\n",
+            "DISTRIBUTED BY HASH(`id`) BUCKETS 1\n",
+            "PROPERTIES (\n",
+            "\"compression\" = \"LZ4\",\n",
+            "\"replication_num\" = \"1\"\n",
+            ");"
+        );
+        let stripped_sr = strip_mysql_storage_options(starrocks);
+        assert!(stripped_sr.contains("PRIMARY KEY(`id`)"), "{stripped_sr}");
+        assert!(stripped_sr.contains("DISTRIBUTED BY HASH(`id`) BUCKETS 1"), "{stripped_sr}");
+        assert!(stripped_sr.contains("COMMENT \"user table\""), "{stripped_sr}");
+        assert!(!stripped_sr.contains("PROPERTIES"), "{stripped_sr}");
+        assert!(!stripped_sr.contains("replication_num"), "{stripped_sr}");
+        assert!(stripped_sr.ends_with(';'), "{stripped_sr}");
+
+        let doris = concat!(
+            "CREATE TABLE `orders` (\n",
+            "  `id` INT NOT NULL,\n",
+            "  `dt` DATE NOT NULL\n",
+            ") ENGINE=OLAP\n",
+            "UNIQUE KEY(`id`, `dt`)\n",
+            "PARTITION BY RANGE(`dt`) (PARTITION p2026 VALUES [(\"2026-01-01\"), (\"2027-01-01\")))\n",
+            "DISTRIBUTED BY HASH(`id`) BUCKETS 4\n",
+            "PROPERTIES (\n",
+            "\"replication_allocation\" = \"tag.location.default: 1\",\n",
+            "\"storage_format\" = \"V2\"\n",
+            ");"
+        );
+        let stripped_doris = strip_mysql_storage_options(doris);
+        assert!(stripped_doris.contains("UNIQUE KEY(`id`, `dt`)"), "{stripped_doris}");
+        assert!(stripped_doris.contains("PARTITION BY RANGE(`dt`)"), "{stripped_doris}");
+        assert!(stripped_doris.contains("DISTRIBUTED BY HASH(`id`) BUCKETS 4"), "{stripped_doris}");
+        assert!(!stripped_doris.contains("PROPERTIES"), "{stripped_doris}");
+        assert!(!stripped_doris.contains("storage_format"), "{stripped_doris}");
+
+        let agg_and_dup = concat!(
+            "CREATE TABLE `metrics` (\n",
+            "  `ts` datetime NOT NULL,\n",
+            "  `k` bigint NOT NULL\n",
+            ")\n",
+            "AGGREGATE KEY(`ts`, `k`)\n",
+            "DISTRIBUTED BY RANDOM BUCKETS 2\n",
+            "PROPERTIES (\"replication_num\" = \"1\")"
+        );
+        let stripped_agg = strip_mysql_storage_options(agg_and_dup);
+        assert!(stripped_agg.contains("AGGREGATE KEY(`ts`, `k`)"), "{stripped_agg}");
+        assert!(stripped_agg.contains("DISTRIBUTED BY RANDOM BUCKETS 2"), "{stripped_agg}");
+        assert!(!stripped_agg.contains("PROPERTIES"), "{stripped_agg}");
+        assert!(!stripped_agg.ends_with(';'), "{stripped_agg}");
+
+        let dup = "CREATE TABLE `events` (`id` bigint NOT NULL) ENGINE=OLAP DUPLICATE KEY(`id`) DISTRIBUTED BY HASH(`id`) BUCKETS 1 PROPERTIES (\"replication_num\" = \"1\");";
+        let stripped_dup = strip_mysql_storage_options(dup);
+        assert!(stripped_dup.contains("DUPLICATE KEY(`id`)"), "{stripped_dup}");
+        assert!(stripped_dup.contains("DISTRIBUTED BY HASH(`id`) BUCKETS 1"), "{stripped_dup}");
+        assert!(!stripped_dup.contains("PROPERTIES"), "{stripped_dup}");
     }
 }

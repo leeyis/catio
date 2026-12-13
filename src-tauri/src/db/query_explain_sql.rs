@@ -24,6 +24,26 @@ pub fn supports_explain_plan(db: DatabaseType) -> bool {
 
 /// 为给定 SQL 拼出按方言的 EXPLAIN 语句。
 pub fn build_explain_sql(db: DatabaseType, sql: &str) -> ExplainSqlResult {
+    build_explain_sql_for_profile(db, None, sql)
+}
+
+fn uses_plain_mysql_explain(driver_profile: Option<&str>) -> bool {
+    driver_profile
+        .map(str::trim)
+        .is_some_and(|p| {
+            matches!(
+                p.to_ascii_lowercase().as_str(),
+                "starrocks" | "doris" | "selectdb" | "databend"
+            )
+        })
+}
+
+/// 为给定 SQL 拼出按方言与 driver_profile 细化的 EXPLAIN 语句。
+pub fn build_explain_sql_for_profile(
+    db: DatabaseType,
+    driver_profile: Option<&str>,
+    sql: &str,
+) -> ExplainSqlResult {
     if !supports_explain_plan(db) {
         return err("unsupported");
     }
@@ -38,6 +58,7 @@ pub fn build_explain_sql(db: DatabaseType, sql: &str) -> ExplainSqlResult {
     let built = match db {
         DatabaseType::Postgres | DatabaseType::Duckdb => format!("EXPLAIN (FORMAT JSON) {source}"),
         DatabaseType::Sqlite | DatabaseType::Rqlite => format!("EXPLAIN QUERY PLAN {source}"),
+        DatabaseType::Mysql if uses_plain_mysql_explain(driver_profile) => format!("EXPLAIN {source}"),
         DatabaseType::Mysql => format!("EXPLAIN FORMAT=JSON {source}"),
         _ => return err("unsupported"),
     };
@@ -163,5 +184,41 @@ mod tests {
         assert!(supports_explain_plan(DatabaseType::Mysql));
         assert!(!supports_explain_plan(DatabaseType::Mongodb));
         assert!(!supports_explain_plan(DatabaseType::Redis));
+    }
+
+    #[test]
+    fn mysql_olap_profiles_use_plain_explain_while_standard_mysql_keeps_format_json() {
+        for profile in ["starrocks", "doris", "selectdb", "databend", "StarRocks", "DORIS"] {
+            let r = build_explain_sql_for_profile(
+                DatabaseType::Mysql,
+                Some(profile),
+                "SELECT * FROM orders;",
+            );
+            assert!(r.ok, "profile={profile}: {r:?}");
+            assert_eq!(
+                r.sql.as_deref(),
+                Some("EXPLAIN SELECT * FROM orders"),
+                "profile={profile}"
+            );
+            // Writes must still be rejected as unsafe regardless of profile.
+            let bad = build_explain_sql_for_profile(
+                DatabaseType::Mysql,
+                Some(profile),
+                "DELETE FROM orders",
+            );
+            assert!(!bad.ok, "profile={profile} must still reject DML");
+        }
+        for profile in [None, Some("mysql"), Some("mariadb"), Some("tidb"), Some("polardb"), Some("oceanbase"), Some("tdsql")] {
+            let r = build_explain_sql_for_profile(
+                DatabaseType::Mysql,
+                profile,
+                "SELECT * FROM orders;",
+            );
+            assert_eq!(
+                r.sql.as_deref(),
+                Some("EXPLAIN FORMAT=JSON SELECT * FROM orders"),
+                "profile={profile:?}"
+            );
+        }
     }
 }

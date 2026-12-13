@@ -1,4 +1,9 @@
-use catio_lib::db::{driver::{connect, ConnectArgs}, DatabaseType, query_explain_sql::build_explain_sql, query_session::TransactionState};
+use catio_lib::db::{
+    driver::{connect, ConnectArgs},
+    query_explain_sql::{build_explain_sql, build_explain_sql_for_profile},
+    query_session::TransactionState,
+    DatabaseType,
+};
 use serde_json::json;
 fn args(db_type: DatabaseType) -> ConnectArgs { ConnectArgs { db_type, host: ":memory:".into(), port: 0, user: String::new(), database: None,
     driver_profile: None, options: None, secret: None, ssl: false, ssl_mode: None, ca_cert_path: None, ssl_reject_unauthorized: None, transport: None, tls_server_name: None, ..Default::default() } }
@@ -32,4 +37,30 @@ async fn rqlite_plan_does_not_execute_a_write() {
     let result=d.query(&sql,1000).await;let count=d.query(&format!("SELECT COUNT(*) FROM {table}"),1).await.unwrap();
     d.query(&format!("DROP TABLE {table}"),0).await.unwrap();
     assert!(result.unwrap().columns.iter().any(|c|c.name=="detail"));assert_eq!(count.rows[0][0],json!(0));
+}
+
+#[test]
+fn mysql_olap_profiles_build_plain_explain_without_format_json() {
+    for profile in ["starrocks", "doris", "selectdb", "databend"] {
+        let res = build_explain_sql_for_profile(
+            DatabaseType::Mysql,
+            Some(profile),
+            "SELECT id FROM orders WHERE id = 1;",
+        );
+        assert!(res.ok, "{profile}: {res:?}");
+        assert_eq!(
+            res.sql.as_deref(),
+            Some("EXPLAIN SELECT id FROM orders WHERE id = 1"),
+            "OLAP profile {profile} must use plain EXPLAIN"
+        );
+    }
+    let std_mysql = build_explain_sql_for_profile(
+        DatabaseType::Mysql,
+        Some("mysql"),
+        "SELECT id FROM orders WHERE id = 1;",
+    );
+    assert_eq!(
+        std_mysql.sql.as_deref(),
+        Some("EXPLAIN FORMAT=JSON SELECT id FROM orders WHERE id = 1")
+    );
 }

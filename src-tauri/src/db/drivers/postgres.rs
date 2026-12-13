@@ -20,15 +20,15 @@ pub struct PostgresDriver {
     pg_config: tokio_postgres::Config,
     tls_server_name: Option<String>,
     is_query_session: bool,
-    backend_pid: std::sync::atomic::AtomicI32,
+    backend_pid: std::sync::atomic::AtomicI64,
+    catalog: PgCatalogDialect,
     cancel_tls: Option<rustls::ClientConfig>,
     // Console statements share a pinned session per connection; metadata and atomic
     // grid/import jobs keep their independent pool leases. Temp tables and explicit
     // BEGIN/COMMIT/ROLLBACK must not vanish between console executions.
     console: tokio::sync::Mutex<Option<PgConsoleConn>>,
     console_poisoned: Arc<std::sync::atomic::AtomicBool>,
-    // reserved for family dialect dispatch (cockroachdb/redshift/etc.)
-    #[allow(dead_code)]
+    // Family dialect dispatch (cockroachdb/opengauss/kingbase/redshift/etc.)
     profile: Option<String>,
 }
 
@@ -127,14 +127,17 @@ impl PostgresDriver {
             Pool::builder(mgr).max_size(4).build()
                 .map_err(|e| DbError::ConnectFailed(e.to_string()))?
         };
-        // 立即取一个连接验证可达 + 认证
-        let _client = pool.get().await.map_err(|e| map_pool_error(e))?;
+        // 立即取一个连接验证可达 + 认证，并在 KingbaseES 等方言上探测系统目录（pg_catalog vs sys_catalog）
+        let client = pool.get().await.map_err(map_pool_error)?;
+        let catalog = detect_catalog_dialect(&client, args.driver_profile.as_deref()).await;
+        drop(client);
         Ok(Self {
             pool,
             pg_config,
             tls_server_name,
             is_query_session: false,
-            backend_pid: std::sync::atomic::AtomicI32::new(0),
+            backend_pid: std::sync::atomic::AtomicI64::new(0),
+            catalog,
             profile: args.driver_profile.clone(),
             cancel_tls,
             console: tokio::sync::Mutex::new(None),
@@ -185,7 +188,7 @@ impl PostgresDriver {
                 .pg_config
                 .connect(connector)
                 .await
-                .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+                .map_err(|e| DbError::ConnectFailed(format_pg_error(&e)))?;
             tokio::spawn(async move {
                 loop {
                     match futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await {
@@ -201,7 +204,7 @@ impl PostgresDriver {
                 .pg_config
                 .connect(NoTls)
                 .await
-                .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+                .map_err(|e| DbError::ConnectFailed(format_pg_error(&e)))?;
             tokio::spawn(async move {
                 loop {
                     match futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await {
@@ -401,9 +404,51 @@ mod no_verify {
     }
 }
 
+/// Format PostgreSQL server error details (SQLSTATE + message + optional detail/hint)
+/// so connection/query errors never collapse to tokio-postgres's opaque "db error".
+fn format_pg_db_error(
+    code: &str,
+    message: &str,
+    detail: Option<&str>,
+    hint: Option<&str>,
+) -> String {
+    let mut out = if code.is_empty() {
+        message.to_string()
+    } else {
+        format!("[{code}] {message}")
+    };
+    if let Some(d) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(" — ");
+        out.push_str(d);
+    }
+    if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(" (hint: ");
+        out.push_str(h);
+        out.push(')');
+    }
+    out
+}
+
+fn format_pg_error(e: &tokio_postgres::Error) -> String {
+    if let Some(db) = e.as_db_error() {
+        format_pg_db_error(db.code().code(), db.message(), db.detail(), db.hint())
+    } else if let Some(src) = std::error::Error::source(e) {
+        let base = e.to_string();
+        let src_str = src.to_string();
+        if base.contains(&src_str) {
+            base
+        } else {
+            format!("{base}: {src_str}")
+        }
+    } else {
+        e.to_string()
+    }
+}
+
 /// Map a deadpool PoolError to DbError.
 /// tokio_postgres::Error::Display returns "db error" (no details); match on PoolError::Backend
-/// to extract SqlState for auth failures (28P01 = invalid_password, 28000 = invalid_auth).
+/// to extract SqlState for auth failures (28P01 = invalid_password, 28000 = invalid_auth)
+/// and surface full SQLSTATE + server message for all other backend errors.
 fn map_pool_error(e: PoolError) -> DbError {
     if let PoolError::Backend(ref pg_err) = e {
         if let Some(code) = pg_err.code() {
@@ -413,6 +458,7 @@ fn map_pool_error(e: PoolError) -> DbError {
                 return DbError::AuthFailed;
             }
         }
+        return DbError::ConnectFailed(format_pg_error(pg_err));
     }
     DbError::ConnectFailed(e.to_string())
 }
@@ -710,9 +756,9 @@ fn pg_columns_sql() -> &'static str {
      ) AS is_uni, \
      ( \
        SELECT col_description(a.attrelid, a.attnum) \
-       FROM pg_attribute a \
-       JOIN pg_class cl ON cl.oid = a.attrelid \
-       JOIN pg_namespace nc ON nc.oid = cl.relnamespace \
+       FROM pg_catalog.pg_attribute a \
+       JOIN pg_catalog.pg_class cl ON cl.oid = a.attrelid \
+       JOIN pg_catalog.pg_namespace nc ON nc.oid = cl.relnamespace \
        WHERE nc.nspname = c.table_schema AND cl.relname = c.table_name \
          AND a.attname = c.column_name \
      ) AS column_comment \
@@ -721,11 +767,15 @@ fn pg_columns_sql() -> &'static str {
      ORDER BY c.ordinal_position"
 }
 
-/// Table-comment SQL for PostgreSQL (obj_description(oid, 'pg_class')).
+/// Table-comment SQL for PostgreSQL (obj_description(c.oid, 'pg_class')).
+/// Avoids PG 9.4 `to_regclass` / `::regclass` casts for openGauss / Vastbase / KWDB compatibility.
 /// Params: $1 = schema, $2 = table.
 fn pg_table_comment_sql() -> &'static str {
-    "SELECT obj_description( \
-       (quote_ident($1) || '.' || quote_ident($2))::regclass, 'pg_class')"
+    "SELECT obj_description(c.oid, 'pg_class') \
+     FROM pg_catalog.pg_class c \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relname = $2 \
+     LIMIT 1"
 }
 
 /// Foreign-key introspection SQL for PostgreSQL. Params: $1 = schema, $2 = table.
@@ -770,9 +820,9 @@ fn pg_triggers_sql() -> &'static str {
        CASE WHEN (t.tgtype & 8)  <> 0 THEN 'DELETE' END, \
        CASE WHEN (t.tgtype & 16) <> 0 THEN 'UPDATE' END \
      ]::text[], ' OR ') AS events \
-     FROM pg_trigger t \
-     JOIN pg_class c ON c.oid = t.tgrelid \
-     JOIN pg_namespace n ON n.oid = c.relnamespace \
+     FROM pg_catalog.pg_trigger t \
+     JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal \
      ORDER BY t.tgname"
 }
@@ -809,6 +859,840 @@ mod comment_sql_tests {
         let sql = pg_triggers_sql();
         assert!(sql.contains("pg_trigger"), "触发器 SQL 必须查 pg_trigger");
         assert!(sql.contains("tgisinternal"), "应排除内部约束触发器");
+    }
+}
+
+/// System-catalog dialect for PostgreSQL-wire engines:
+/// - `PgCatalog`: PostgreSQL, CockroachDB, openGauss, GaussDB, Vastbase, HighGo, KWDB, Kingbase PG-mode.
+/// - `SysCatalog`: KingbaseES V8R3 Oracle compatibility mode (`sys_catalog.sys_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PgCatalogDialect {
+    PgCatalog,
+    SysCatalog,
+}
+
+impl PgCatalogDialect {
+    fn schema(self) -> &'static str {
+        match self {
+            Self::PgCatalog => "pg_catalog",
+            Self::SysCatalog => "sys_catalog",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::PgCatalog => "pg",
+            Self::SysCatalog => "sys",
+        }
+    }
+
+    fn table(self, suffix: &str) -> String {
+        format!("{}.{}_{}", self.schema(), self.prefix(), suffix)
+    }
+
+    fn fn_call(self, suffix: &str) -> String {
+        match self {
+            Self::PgCatalog => format!("pg_{suffix}"),
+            Self::SysCatalog => format!("sys_catalog.sys_{suffix}"),
+        }
+    }
+}
+
+fn is_kingbase_profile(profile: Option<&str>) -> bool {
+    profile
+        .map(str::trim)
+        .is_some_and(|p| p.to_ascii_lowercase().contains("kingbase"))
+}
+
+async fn detect_catalog_dialect(
+    client: &tokio_postgres::Client,
+    profile: Option<&str>,
+) -> PgCatalogDialect {
+    if !is_kingbase_profile(profile) {
+        return PgCatalogDialect::PgCatalog;
+    }
+    if client
+        .query_opt("SELECT 1 FROM pg_catalog.pg_namespace LIMIT 1", &[])
+        .await
+        .is_ok()
+    {
+        return PgCatalogDialect::PgCatalog;
+    }
+    if client
+        .query_opt("SELECT 1 FROM sys_catalog.sys_namespace LIMIT 1", &[])
+        .await
+        .is_ok()
+    {
+        return PgCatalogDialect::SysCatalog;
+    }
+    PgCatalogDialect::PgCatalog
+}
+
+/// Safely decode backend PID from either INT8 (CockroachDB, KWDB, openGauss/Vastbase 48-bit thread ID)
+/// or INT4 (standard PostgreSQL / HighGo / Kingbase). Falls back to 0, never panicking.
+fn decode_backend_pid_candidate(i64_val: Option<i64>, i32_val: Option<i32>) -> i64 {
+    i64_val.or_else(|| i32_val.map(i64::from)).unwrap_or(0)
+}
+
+fn parse_backend_pid_row(row: &tokio_postgres::Row) -> i64 {
+    let i64_val = row.try_get::<_, i64>(0).ok();
+    let i32_val = row.try_get::<_, i32>(0).ok();
+    let pid = decode_backend_pid_candidate(i64_val, i32_val);
+    if i64_val.is_some() || i32_val.is_some() {
+        return pid;
+    }
+    row.try_get::<_, u32>(0)
+        .map(i64::from)
+        .ok()
+        .or_else(|| {
+            row.try_get::<_, String>(0)
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn pg_backend_pid_sql(dialect: PgCatalogDialect) -> &'static str {
+    match dialect {
+        PgCatalogDialect::PgCatalog => "SELECT pg_catalog.pg_backend_pid()",
+        PgCatalogDialect::SysCatalog => "SELECT sys_catalog.sys_backend_pid()",
+    }
+}
+
+async fn fetch_backend_pid(client: &tokio_postgres::Client, dialect: PgCatalogDialect) -> i64 {
+    let fallback = match dialect {
+        PgCatalogDialect::PgCatalog => PgCatalogDialect::SysCatalog,
+        PgCatalogDialect::SysCatalog => PgCatalogDialect::PgCatalog,
+    };
+    if let Ok(row) = client.query_one(pg_backend_pid_sql(dialect), &[]).await {
+        return parse_backend_pid_row(&row);
+    }
+    if let Ok(row) = client.query_one(pg_backend_pid_sql(fallback), &[]).await {
+        return parse_backend_pid_row(&row);
+    }
+    0
+}
+
+fn pg_transaction_state_sql(dialect: PgCatalogDialect) -> String {
+    format!(
+        "SELECT state FROM {} WHERE pid::bigint = $1",
+        dialect.table("stat_activity")
+    )
+}
+
+fn pg_table_has_row_identity_sql(dialect: PgCatalogDialect, has_schema: bool) -> String {
+    let cls = dialect.table("class");
+    let ns = dialect.table("namespace");
+    let attr = dialect.table("attribute");
+    let ns_filter = if has_schema {
+        "n.nspname = $1 AND c.relname = $2"
+    } else {
+        "n.nspname = current_schema() AND c.relname = $1"
+    };
+    format!(
+        "SELECT EXISTS (\
+           SELECT 1 FROM {cls} c \
+           JOIN {ns} n ON n.oid = c.relnamespace \
+           JOIN {attr} a ON a.attrelid = c.oid \
+           WHERE {ns_filter} \
+             AND c.relkind = 'r' \
+             AND a.attname = 'ctid' \
+             AND a.attnum < 0 \
+             AND NOT EXISTS (\
+               SELECT 1 FROM {attr} u \
+               WHERE u.attrelid = c.oid AND u.attname = '__ctid' AND NOT u.attisdropped\
+             )\
+         )"
+    )
+}
+
+fn pg_list_schemas_sql(dialect: PgCatalogDialect) -> String {
+    let ns = dialect.table("namespace");
+    match dialect {
+        PgCatalogDialect::PgCatalog => format!(
+            "SELECT n.nspname AS schema_name \
+             FROM {ns} n \
+             WHERE n.nspname NOT IN ('information_schema', 'pg_catalog', 'pg_toast') \
+             AND n.nspname NOT LIKE 'pg_toast_temp_%' \
+             AND n.nspname NOT LIKE 'pg_temp_%' \
+             ORDER BY n.nspname"
+        ),
+        PgCatalogDialect::SysCatalog => format!(
+            "SELECT n.nspname AS schema_name \
+             FROM {ns} n \
+             WHERE n.nspname NOT IN ('information_schema', 'pg_catalog', 'pg_toast', 'sys_catalog') \
+             AND n.nspname NOT LIKE 'pg_toast_temp_%' \
+             AND n.nspname NOT LIKE 'pg_temp_%' \
+             AND n.nspname NOT LIKE 'sys_toast_temp_%' \
+             AND n.nspname NOT LIKE 'sys_temp_%' \
+             ORDER BY n.nspname"
+        ),
+    }
+}
+
+fn pg_list_tables_sql(dialect: PgCatalogDialect) -> String {
+    let cls = dialect.table("class");
+    let ns = dialect.table("namespace");
+    format!(
+        "SELECT c.relname AS table_name, \
+         CASE c.relkind \
+           WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'VIEW' \
+           ELSE 'BASE TABLE' \
+         END AS table_type, \
+         c.reltuples::bigint AS rows_estimate \
+         FROM {cls} c \
+         JOIN {ns} n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relkind IN ('r','v','m','f','p') \
+         ORDER BY c.relname"
+    )
+}
+
+fn pg_columns_sql_for(dialect: PgCatalogDialect) -> String {
+    match dialect {
+        PgCatalogDialect::PgCatalog => pg_columns_sql().to_string(),
+        PgCatalogDialect::SysCatalog => {
+            let attr = dialect.table("attribute");
+            let cls = dialect.table("class");
+            let ns = dialect.table("namespace");
+            let attrdef = dialect.table("attrdef");
+            let con = dialect.table("constraint");
+            let get_expr = dialect.fn_call("get_expr");
+            format!(
+                "SELECT a.attname AS column_name, \
+                 sys_catalog.format_type(a.atttypid, a.atttypmod) AS full_type, \
+                 NOT a.attnotnull AS is_nullable, \
+                 {get_expr}(d.adbin, d.adrelid) AS column_default, \
+                 EXISTS ( \
+                   SELECT 1 FROM {con} con \
+                   WHERE con.conrelid = c.oid AND con.contype = 'p' AND a.attnum = ANY(con.conkey) \
+                 ) AS is_pk, \
+                 EXISTS ( \
+                   SELECT 1 FROM {con} con \
+                   WHERE con.conrelid = c.oid AND con.contype = 'f' AND a.attnum = ANY(con.conkey) \
+                 ) AS is_fk, \
+                 EXISTS ( \
+                   SELECT 1 FROM {con} con \
+                   WHERE con.conrelid = c.oid AND con.contype = 'u' AND a.attnum = ANY(con.conkey) \
+                 ) AS is_uni, \
+                 col_description(a.attrelid, a.attnum) AS column_comment \
+                 FROM {attr} a \
+                 JOIN {cls} c ON c.oid = a.attrelid \
+                 JOIN {ns} n ON n.oid = c.relnamespace \
+                 LEFT JOIN {attrdef} d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                 WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
+                 ORDER BY a.attnum"
+            )
+        }
+    }
+}
+
+fn pg_table_comment_sql_for(dialect: PgCatalogDialect) -> String {
+    match dialect {
+        PgCatalogDialect::PgCatalog => pg_table_comment_sql().to_string(),
+        PgCatalogDialect::SysCatalog => {
+            let cls = dialect.table("class");
+            let ns = dialect.table("namespace");
+            format!(
+                "SELECT obj_description(c.oid, 'sys_class') \
+                 FROM {cls} c \
+                 JOIN {ns} n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 \
+                 LIMIT 1"
+            )
+        }
+    }
+}
+
+fn pg_triggers_sql_for(dialect: PgCatalogDialect) -> String {
+    match dialect {
+        PgCatalogDialect::PgCatalog => pg_triggers_sql().to_string(),
+        PgCatalogDialect::SysCatalog => {
+            let trg = dialect.table("trigger");
+            let cls = dialect.table("class");
+            let ns = dialect.table("namespace");
+            format!(
+                "SELECT t.tgname, \
+                 CASE \
+                   WHEN (t.tgtype & 64) <> 0 THEN 'INSTEAD OF' \
+                   WHEN (t.tgtype & 2) <> 0 THEN 'BEFORE' \
+                   ELSE 'AFTER' \
+                 END AS timing, \
+                 array_to_string(ARRAY[ \
+                   CASE WHEN (t.tgtype & 4)  <> 0 THEN 'INSERT' END, \
+                   CASE WHEN (t.tgtype & 8)  <> 0 THEN 'DELETE' END, \
+                   CASE WHEN (t.tgtype & 16) <> 0 THEN 'UPDATE' END \
+                 ]::text[], ' OR ') AS events \
+                 FROM {trg} t \
+                 JOIN {cls} c ON c.oid = t.tgrelid \
+                 JOIN {ns} n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal \
+                 ORDER BY t.tgname"
+            )
+        }
+    }
+}
+
+fn pg_table_attnums_sql(dialect: PgCatalogDialect) -> String {
+    let attr = dialect.table("attribute");
+    let cls = dialect.table("class");
+    let ns = dialect.table("namespace");
+    format!(
+        "SELECT a.attnum::int, a.attname \
+         FROM {attr} a \
+         JOIN {cls} t ON t.oid = a.attrelid \
+         JOIN {ns} n ON n.oid = t.relnamespace \
+         WHERE n.nspname = $1 AND t.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY a.attnum"
+    )
+}
+
+/// PG 9.2+ compatible index query (no `LATERAL`, no `WITH ORDINALITY`).
+/// Column names and expressions are assembled in Rust from `indkey` + table attributes + `index_def`.
+fn pg_indexes_sql(dialect: PgCatalogDialect) -> String {
+    let idx = dialect.table("index");
+    let cls = dialect.table("class");
+    let ns = dialect.table("namespace");
+    let am = dialect.table("am");
+    let get_expr = dialect.fn_call("get_expr");
+    let get_indexdef = dialect.fn_call("get_indexdef");
+    format!(
+        "SELECT i.relname AS index_name, \
+         ix.indkey::text AS indkey, \
+         ix.indisunique AS is_unique, \
+         COALESCE(am.amname, 'btree') AS index_type, \
+         {get_expr}(ix.indpred, ix.indrelid) AS predicate, \
+         {get_indexdef}(ix.indexrelid) AS index_def \
+         FROM {idx} ix \
+         JOIN {cls} t ON t.oid = ix.indrelid \
+         JOIN {cls} i ON i.oid = ix.indexrelid \
+         JOIN {ns} n ON n.oid = t.relnamespace \
+         LEFT JOIN {am} am ON am.oid = i.relam \
+         WHERE n.nspname = $1 AND t.relname = $2 \
+         ORDER BY i.relname"
+    )
+}
+
+/// PG 9.2+ compatible FK constraint query for ER relations (no `LATERAL`, no `WITH ORDINALITY`, no `cardinality()`).
+fn pg_er_constraints_sql(dialect: PgCatalogDialect) -> String {
+    let con = dialect.table("constraint");
+    let cls = dialect.table("class");
+    let ns = dialect.table("namespace");
+    format!(
+        "SELECT ft.oid::text, ft.relname, pt.oid::text, pt.relname, fn.nspname, pn.nspname, \
+         c.oid::text, c.conkey::text, c.confkey::text \
+         FROM {con} c \
+         JOIN {cls} ft ON ft.oid = c.conrelid \
+         JOIN {ns} fn ON fn.oid = ft.relnamespace \
+         JOIN {cls} pt ON pt.oid = c.confrelid \
+         JOIN {ns} pn ON pn.oid = pt.relnamespace \
+         WHERE c.contype = 'f' AND fn.nspname = $1 \
+         ORDER BY ft.relname, c.oid"
+    )
+}
+
+fn pg_er_attributes_sql(dialect: PgCatalogDialect) -> String {
+    let attr = dialect.table("attribute");
+    let con = dialect.table("constraint");
+    let cls = dialect.table("class");
+    let ns = dialect.table("namespace");
+    format!(
+        "SELECT a.attrelid::text, a.attnum::int, a.attname \
+         FROM {attr} a \
+         WHERE a.attnum > 0 AND NOT a.attisdropped \
+           AND a.attrelid IN ( \
+             SELECT c.conrelid FROM {con} c \
+             JOIN {cls} ft ON ft.oid = c.conrelid \
+             JOIN {ns} fn ON fn.oid = ft.relnamespace \
+             WHERE c.contype = 'f' AND fn.nspname = $1 \
+             UNION \
+             SELECT c.confrelid FROM {con} c \
+             JOIN {cls} ft ON ft.oid = c.conrelid \
+             JOIN {ns} fn ON fn.oid = ft.relnamespace \
+             WHERE c.contype = 'f' AND fn.nspname = $1 \
+           )"
+    )
+}
+
+fn pg_table_fk_constraints_sql(dialect: PgCatalogDialect) -> String {
+    let con = dialect.table("constraint");
+    let cls = dialect.table("class");
+    let ns = dialect.table("namespace");
+    format!(
+        "SELECT c.conname, ft.oid::text, pt.oid::text, pn.nspname, pt.relname, \
+         c.conkey::text, c.confkey::text, c.confdeltype::text, c.confupdtype::text \
+         FROM {con} c \
+         JOIN {cls} ft ON ft.oid = c.conrelid \
+         JOIN {ns} fn ON fn.oid = ft.relnamespace \
+         JOIN {cls} pt ON pt.oid = c.confrelid \
+         JOIN {ns} pn ON pn.oid = pt.relnamespace \
+         WHERE c.contype = 'f' AND fn.nspname = $1 AND ft.relname = $2 \
+         ORDER BY c.conname"
+    )
+}
+
+fn pg_fk_action_code(code: &str) -> &'static str {
+    match code.trim() {
+        "r" => "RESTRICT",
+        "c" => "CASCADE",
+        "n" => "SET NULL",
+        "d" => "SET DEFAULT",
+        _ => "NO ACTION",
+    }
+}
+
+fn pg_list_functions_sql(dialect: PgCatalogDialect) -> String {
+    let proc = dialect.table("proc");
+    let ns = dialect.table("namespace");
+    format!(
+        "SELECT p.proname \
+         FROM {proc} p \
+         JOIN {ns} n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1 AND p.prokind IN ('f','p') \
+         ORDER BY p.proname"
+    )
+}
+
+fn pg_list_functions_fallback_sql(dialect: PgCatalogDialect) -> String {
+    let proc = dialect.table("proc");
+    let ns = dialect.table("namespace");
+    format!(
+        "SELECT p.proname \
+         FROM {proc} p \
+         JOIN {ns} n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1 AND NOT p.proisagg \
+         ORDER BY p.proname"
+    )
+}
+
+fn is_missing_prokind_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("prokind")
+        && (lower.contains("does not exist")
+            || lower.contains("not found")
+            || lower.contains("unknown column")
+            || lower.contains("undefined column"))
+}
+
+fn pg_ddl_constraints_sql(dialect: PgCatalogDialect) -> String {
+    let con = dialect.table("constraint");
+    let cls = dialect.table("class");
+    let ns = dialect.table("namespace");
+    let get_condef = dialect.fn_call("get_constraintdef");
+    format!(
+        "SELECT con.conname, {get_condef}(con.oid, true) \
+         FROM {con} con \
+         JOIN {cls} c ON c.oid = con.conrelid \
+         JOIN {ns} n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = $2 \
+         ORDER BY CASE con.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'f' THEN 2 ELSE 3 END, con.conname"
+    )
+}
+
+fn pg_ddl_indexes_sql(dialect: PgCatalogDialect) -> String {
+    let idx = dialect.table("index");
+    let cls = dialect.table("class");
+    let ns = dialect.table("namespace");
+    let con = dialect.table("constraint");
+    let get_indexdef = dialect.fn_call("get_indexdef");
+    format!(
+        "SELECT {get_indexdef}(ix.indexrelid) \
+         FROM {idx} ix \
+         JOIN {cls} t ON t.oid = ix.indrelid \
+         JOIN {ns} n ON n.oid = t.relnamespace \
+         LEFT JOIN {con} con ON con.conindid = ix.indexrelid \
+         WHERE n.nspname = $1 AND t.relname = $2 AND con.oid IS NULL \
+         ORDER BY ix.indexrelid"
+    )
+}
+
+/// Parse PostgreSQL `int2vector` (`"3 1 0"`) or `int2[]` (`"{3,1,0}"`) text into attnums.
+fn parse_pg_attnum_list(raw: &str) -> Vec<i16> {
+    raw.trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<i16>().ok())
+        .collect()
+}
+
+/// Extract the top-level comma-separated column/expression items inside the first `(...)`
+/// column list of `CREATE [UNIQUE] INDEX ... ON tbl [USING method] (<cols>) ...`.
+fn extract_indexdef_column_exprs(index_def: &str) -> Vec<String> {
+    let chars: Vec<char> = index_def.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    let mut close_idx = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if ch == '"' {
+                if chars.get(i + 1) == Some(&'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else {
+            match ch {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '(' => {
+                    if depth == 0 && open_idx.is_none() {
+                        open_idx = Some(i);
+                    }
+                    depth += 1;
+                }
+                ')' => {
+                    if depth > 0 {
+                        depth -= 1;
+                        if depth == 0 && open_idx.is_some() {
+                            close_idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let (Some(start), Some(end)) = (open_idx, close_idx) else {
+        return Vec::new();
+    };
+    let inner = &chars[start + 1..end];
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut item_depth = 0usize;
+    let mut s_quote = false;
+    let mut d_quote = false;
+    let mut j = 0usize;
+    while j < inner.len() {
+        let ch = inner[j];
+        if s_quote {
+            cur.push(ch);
+            if ch == '\'' {
+                if inner.get(j + 1) == Some(&'\'') {
+                    cur.push('\'');
+                    j += 2;
+                    continue;
+                }
+                s_quote = false;
+            }
+        } else if d_quote {
+            cur.push(ch);
+            if ch == '"' {
+                if inner.get(j + 1) == Some(&'"') {
+                    cur.push('"');
+                    j += 2;
+                    continue;
+                }
+                d_quote = false;
+            }
+        } else {
+            match ch {
+                '\'' => {
+                    s_quote = true;
+                    cur.push(ch);
+                }
+                '"' => {
+                    d_quote = true;
+                    cur.push(ch);
+                }
+                '(' => {
+                    item_depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    item_depth = item_depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ',' if item_depth == 0 => {
+                    let trimmed = cur.trim().to_string();
+                    if !trimmed.is_empty() {
+                        items.push(trimmed);
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        j += 1;
+    }
+    let trimmed = cur.trim().to_string();
+    if !trimmed.is_empty() {
+        items.push(trimmed);
+    }
+    items
+}
+
+fn resolve_pg_index_columns(
+    indkey_raw: &str,
+    attnum_to_name: &std::collections::HashMap<i16, String>,
+    index_def: Option<&str>,
+) -> Vec<String> {
+    let attnums = parse_pg_attnum_list(indkey_raw);
+    let exprs = index_def.map(extract_indexdef_column_exprs).unwrap_or_default();
+    if attnums.is_empty() {
+        return exprs;
+    }
+    let mut cols = Vec::with_capacity(attnums.len());
+    for (pos, attnum) in attnums.into_iter().enumerate() {
+        if attnum > 0 {
+            if let Some(name) = attnum_to_name.get(&attnum) {
+                cols.push(name.clone());
+                continue;
+            }
+        }
+        if let Some(expr) = exprs.get(pos) {
+            cols.push(expr.clone());
+        }
+    }
+    cols
+}
+
+struct RawPgErConstraint {
+    from_oid: String,
+    from_table: String,
+    to_oid: String,
+    to_table: String,
+    from_schema: String,
+    to_schema: String,
+    constraint_id: String,
+    conkey_raw: String,
+    confkey_raw: String,
+}
+
+fn build_pg_er_relations(
+    constraints: Vec<RawPgErConstraint>,
+    attr_map: &std::collections::HashMap<(String, i16), String>,
+) -> Vec<ErRelation> {
+    let mut out = Vec::new();
+    for c in constraints {
+        let from_keys = parse_pg_attnum_list(&c.conkey_raw);
+        let to_keys = parse_pg_attnum_list(&c.confkey_raw);
+        if from_keys.is_empty() || from_keys.len() != to_keys.len() {
+            continue;
+        }
+        let col_count = from_keys.len() as u32;
+        for (idx, (fk_att, pk_att)) in from_keys.into_iter().zip(to_keys.into_iter()).enumerate() {
+            let (Some(from_col), Some(to_col)) = (
+                attr_map.get(&(c.from_oid.clone(), fk_att)),
+                attr_map.get(&(c.to_oid.clone(), pk_att)),
+            ) else {
+                continue;
+            };
+            out.push(ErRelation {
+                from: c.from_table.clone(),
+                from_col: from_col.clone(),
+                to: c.to_table.clone(),
+                to_col: to_col.clone(),
+                from_schema: Some(c.from_schema.clone()),
+                to_schema: Some(c.to_schema.clone()),
+                constraint_id: Some(c.constraint_id.clone()),
+                ordinal: Some((idx + 1) as u32),
+                column_count: Some(col_count),
+            });
+        }
+    }
+    ErRelation::complete_groups(out)
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn decode_backend_pid_handles_i64_i32_negative_and_48bit_thread_ids() {
+        // CockroachDB INT8
+        assert_eq!(decode_backend_pid_candidate(Some(1_086_840), None), 1_086_840);
+        // KWDB INT8 (-1)
+        assert_eq!(decode_backend_pid_candidate(Some(-1), None), -1);
+        // openGauss / Vastbase 48-bit thread ID (> i32::MAX)
+        assert_eq!(
+            decode_backend_pid_candidate(Some(140_425_734_125_120), None),
+            140_425_734_125_120
+        );
+        // Standard PG INT4
+        assert_eq!(decode_backend_pid_candidate(None, Some(42_310)), 42_310);
+        // Fallback when query fails
+        assert_eq!(decode_backend_pid_candidate(None, None), 0);
+
+        assert_eq!(
+            pg_backend_pid_sql(PgCatalogDialect::PgCatalog),
+            "SELECT pg_catalog.pg_backend_pid()"
+        );
+        assert_eq!(
+            pg_backend_pid_sql(PgCatalogDialect::SysCatalog),
+            "SELECT sys_catalog.sys_backend_pid()"
+        );
+        assert!(
+            pg_transaction_state_sql(PgCatalogDialect::PgCatalog).contains("pid::bigint"),
+            "transaction_state SQL must cast pid to bigint to support both i32 and i64 backends"
+        );
+    }
+
+    #[test]
+    fn table_has_row_identity_sql_avoids_to_regclass_and_checks_ctid_attnum() {
+        for dialect in [PgCatalogDialect::PgCatalog, PgCatalogDialect::SysCatalog] {
+            for has_schema in [true, false] {
+                let sql = pg_table_has_row_identity_sql(dialect, has_schema);
+                let upper = sql.to_ascii_uppercase();
+                assert!(!upper.contains("TO_REGCLASS"), "must not use to_regclass: {sql}");
+                assert!(!upper.contains("::REGCLASS"), "must not use ::regclass: {sql}");
+                assert!(sql.contains("attname = 'ctid'"), "must check ctid system column: {sql}");
+                assert!(sql.contains("attnum < 0"), "must check attnum < 0: {sql}");
+                assert!(sql.contains("__ctid"), "must preserve __ctid user-column guard: {sql}");
+            }
+        }
+        let sys_sql = pg_table_has_row_identity_sql(PgCatalogDialect::SysCatalog, true);
+        assert!(sys_sql.contains("sys_catalog.sys_class"), "{sys_sql}");
+        assert!(sys_sql.contains("sys_catalog.sys_namespace"), "{sys_sql}");
+        assert!(sys_sql.contains("sys_catalog.sys_attribute"), "{sys_sql}");
+    }
+
+    #[test]
+    fn pg_index_and_er_sql_avoid_pg93_lateral_ordinality_and_regclass() {
+        for sql in [
+            pg_table_comment_sql().to_string(),
+            pg_table_comment_sql_for(PgCatalogDialect::SysCatalog),
+            pg_indexes_sql(PgCatalogDialect::PgCatalog),
+            pg_indexes_sql(PgCatalogDialect::SysCatalog),
+            pg_er_constraints_sql(PgCatalogDialect::PgCatalog),
+            pg_er_constraints_sql(PgCatalogDialect::SysCatalog),
+        ] {
+            let upper = sql.to_ascii_uppercase();
+            assert!(!upper.contains("LATERAL"), "must avoid PG 9.3+ LATERAL: {sql}");
+            assert!(!upper.contains("WITH ORDINALITY"), "must avoid PG 9.4+ WITH ORDINALITY: {sql}");
+            assert!(!upper.contains("TO_REGCLASS"), "must avoid to_regclass: {sql}");
+            assert!(!upper.contains("::REGCLASS"), "must avoid ::regclass: {sql}");
+            assert!(!upper.contains("CARDINALITY("), "must avoid PG 9.4+ cardinality(): {sql}");
+        }
+    }
+
+    #[test]
+    fn resolve_pg_index_columns_and_er_relations_assemble_without_lateral() {
+        let mut attmap = HashMap::new();
+        attmap.insert(1i16, "id".to_string());
+        attmap.insert(2i16, "email".to_string());
+        attmap.insert(3i16, "org_id".to_string());
+
+        // Space-separated int2vector text
+        assert_eq!(
+            resolve_pg_index_columns("3 1", &attmap, None),
+            vec!["org_id", "id"]
+        );
+        // Brace-formatted array text
+        assert_eq!(
+            resolve_pg_index_columns("{2,1}", &attmap, None),
+            vec!["email", "id"]
+        );
+        // Expression index column (attnum = 0) resolved from index_def
+        assert_eq!(
+            resolve_pg_index_columns(
+                "3 0",
+                &attmap,
+                Some("CREATE UNIQUE INDEX idx_org_lower ON public.users USING btree (org_id, lower(email)) WHERE (org_id > 0)")
+            ),
+            vec!["org_id", "lower(email)"]
+        );
+
+        let mut er_attrs = HashMap::new();
+        er_attrs.insert(("100".to_string(), 1i16), "tenant_id".to_string());
+        er_attrs.insert(("100".to_string(), 2i16), "user_id".to_string());
+        er_attrs.insert(("200".to_string(), 1i16), "id".to_string());
+        er_attrs.insert(("200".to_string(), 4i16), "tenant_id".to_string());
+        let rels = build_pg_er_relations(
+            vec![RawPgErConstraint {
+                from_oid: "100".into(),
+                from_table: "orders".into(),
+                to_oid: "200".into(),
+                to_table: "users".into(),
+                from_schema: "app".into(),
+                to_schema: "core".into(),
+                constraint_id: "999".into(),
+                conkey_raw: "{1,2}".into(),
+                confkey_raw: "{4,1}".into(),
+            }],
+            &er_attrs,
+        );
+        assert_eq!(rels.len(), 2);
+        assert_eq!(rels[0].from, "orders");
+        assert_eq!(rels[0].from_col, "tenant_id");
+        assert_eq!(rels[0].to, "users");
+        assert_eq!(rels[0].to_col, "tenant_id");
+        assert_eq!(rels[0].ordinal, Some(1));
+        assert_eq!(rels[0].column_count, Some(2));
+        assert_eq!(rels[1].from_col, "user_id");
+        assert_eq!(rels[1].to_col, "id");
+        assert_eq!(rels[1].ordinal, Some(2));
+        assert_eq!(rels[1].column_count, Some(2));
+    }
+
+    #[test]
+    fn list_functions_sql_supports_prokind_and_legacy_proisagg_fallback() {
+        let primary = pg_list_functions_sql(PgCatalogDialect::PgCatalog);
+        assert!(primary.contains("p.prokind"), "{primary}");
+        let fallback = pg_list_functions_fallback_sql(PgCatalogDialect::PgCatalog);
+        assert!(fallback.contains("NOT p.proisagg"), "{fallback}");
+        assert!(!fallback.contains("prokind"), "{fallback}");
+
+        let sys_fallback = pg_list_functions_fallback_sql(PgCatalogDialect::SysCatalog);
+        assert!(sys_fallback.contains("sys_catalog.sys_proc"), "{sys_fallback}");
+        assert!(sys_fallback.contains("NOT p.proisagg"), "{sys_fallback}");
+
+        assert!(is_missing_prokind_error("column p.prokind does not exist"));
+        assert!(is_missing_prokind_error("column \"prokind\" does not exist"));
+        assert!(!is_missing_prokind_error("permission denied for schema public"));
+    }
+
+    #[test]
+    fn sys_catalog_dialect_generates_sys_tables_across_all_metadata_queries() {
+        let d = PgCatalogDialect::SysCatalog;
+        let checks = [
+            ("list_schemas", pg_list_schemas_sql(d), "sys_catalog.sys_namespace"),
+            ("list_tables", pg_list_tables_sql(d), "sys_catalog.sys_class"),
+            ("columns", pg_columns_sql_for(d), "sys_catalog.sys_attribute"),
+            ("table_comment", pg_table_comment_sql_for(d), "sys_catalog.sys_class"),
+            ("triggers", pg_triggers_sql_for(d), "sys_catalog.sys_trigger"),
+            ("indexes", pg_indexes_sql(d), "sys_catalog.sys_index"),
+            ("er_constraints", pg_er_constraints_sql(d), "sys_catalog.sys_constraint"),
+            ("er_attributes", pg_er_attributes_sql(d), "sys_catalog.sys_attribute"),
+            ("list_functions", pg_list_functions_sql(d), "sys_catalog.sys_proc"),
+            ("ddl_constraints", pg_ddl_constraints_sql(d), "sys_catalog.sys_constraint"),
+            ("ddl_indexes", pg_ddl_indexes_sql(d), "sys_catalog.sys_index"),
+        ];
+        for (name, sql, expected) in checks {
+            assert!(sql.contains(expected), "{name} must query {expected}: {sql}");
+            assert!(!sql.contains("pg_catalog."), "{name} must not query pg_catalog: {sql}");
+        }
+        assert!(pg_columns_sql_for(d).contains("sys_catalog.sys_attrdef"));
+    }
+
+    #[test]
+    fn format_pg_db_error_surfaces_sqlstate_message_detail_and_hint() {
+        let msg = format_pg_db_error(
+            "3D000",
+            r#"database "missing_db" does not exist"#,
+            Some("Check catalog name"),
+            Some("Use defaultdb on CockroachDB"),
+        );
+        assert!(msg.contains("3D000"), "{msg}");
+        assert!(msg.contains(r#"database "missing_db" does not exist"#), "{msg}");
+        assert!(msg.contains("Check catalog name"), "{msg}");
+        assert!(msg.contains("Use defaultdb on CockroachDB"), "{msg}");
     }
 }
 
@@ -1097,8 +1981,12 @@ mod copy_text_tests {
 impl Driver for PostgresDriver {
     fn db_type(&self) -> DatabaseType { DatabaseType::Postgres }
 
+    fn driver_profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
     async fn test(&self) -> Result<String, DbError> {
-        let client = self.pool.get().await.map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
         let row = client.query_one("SELECT version()", &[]).await
             .map_err(|e| pg_query_err(&e))?;
         Ok(row.get::<_, String>(0))
@@ -1106,8 +1994,7 @@ impl Driver for PostgresDriver {
 
     async fn query(&self, sql: &str, max_rows: u32) -> Result<QueryResult, DbError> {
         if self.is_query_session { return self.query_cancellable(sql,max_rows,None,tokio_util::sync::CancellationToken::new()).await; }
-        let client = self.pool.get().await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
         pg_query_on_client(&client, sql, max_rows).await
     }
 
@@ -1124,7 +2011,8 @@ impl Driver for PostgresDriver {
             pg_config:self.pg_config.clone(),
             tls_server_name:self.tls_server_name.clone(),
             is_query_session:true,
-            backend_pid:std::sync::atomic::AtomicI32::new(0),
+            backend_pid:std::sync::atomic::AtomicI64::new(0),
+            catalog:self.catalog,
             profile:self.profile.clone(),
             cancel_tls:self.cancel_tls.clone(),
             console:tokio::sync::Mutex::new(None),
@@ -1136,16 +2024,54 @@ impl Driver for PostgresDriver {
     async fn transaction_state(&self) -> Result<crate::db::query_session::TransactionState,DbError> {
         use crate::db::query_session::TransactionState as T;
         if self.console_poisoned.load(std::sync::atomic::Ordering::SeqCst) {return Err(DbError::NotFound("closed SQL session".into()));}
-        let pid=self.backend_pid.load(std::sync::atomic::Ordering::SeqCst);
-        if pid==0 {return Ok(T::Idle);}
-        // Observe our own backend from another physical connection: a query on an
-        // aborted transaction would itself fail and could not report the state.
-        let client=self.pool.get().await.map_err(map_pool_error)?;
-        let row=client.query_opt("SELECT state FROM pg_catalog.pg_stat_activity WHERE pid=$1",&[&pid]).await.map_err(|e|pg_query_err(&e))?;
-        Ok(match row.and_then(|r|r.get::<_,Option<String>>(0)).as_deref() {
-            Some("idle in transaction (aborted)")=>T::Failed, Some("idle in transaction")=>T::Active,
-            Some("idle")=>T::Idle,_=>T::Unknown,
-        })
+        let pid = self.backend_pid.load(std::sync::atomic::Ordering::SeqCst);
+        if pid > 0 {
+            // Observe our own backend from another physical connection: a query on an
+            // aborted transaction would itself fail and could not report the state.
+            let client = self.pool.get().await.map_err(map_pool_error)?;
+            let sql = pg_transaction_state_sql(self.catalog);
+            let row = match client.query_opt(&sql, &[&pid]).await {
+                Ok(r) => r,
+                Err(_) if self.catalog == PgCatalogDialect::SysCatalog => {
+                    let alt = format!(
+                        "SELECT state FROM {} WHERE procpid::bigint = $1",
+                        self.catalog.table("stat_activity")
+                    );
+                    client.query_opt(&alt, &[&pid]).await.ok().flatten()
+                }
+                Err(_) => None,
+            };
+            if let Some(state) = row.and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten()) {
+                return Ok(match state.as_str() {
+                    "idle in transaction (aborted)" => T::Failed,
+                    "idle in transaction" => T::Active,
+                    "idle" => T::Idle,
+                    _ => T::Unknown,
+                });
+            }
+        }
+        // Fallback when pg_stat_activity lacks our pid (e.g. CockroachDB, KWDB where pid=-1,
+        // or engines without pg_backend_pid): check if console is open and probe
+        // CockroachDB/KWDB `SHOW TRANSACTION STATUS` (works even inside aborted tx).
+        let console = self.console.lock().await;
+        let Some(conn) = console.as_ref() else {
+            return Ok(T::Idle);
+        };
+        if let Ok(msgs) = conn.client.simple_query("SHOW TRANSACTION STATUS").await {
+            for msg in msgs {
+                if let tokio_postgres::SimpleQueryMessage::Row(row) = msg {
+                    if let Some(status) = row.get(0) {
+                        return Ok(match status.trim().to_ascii_lowercase().as_str() {
+                            "notxn" => T::Idle,
+                            "open" | "autoretry" | "commitwait" => T::Active,
+                            "aborted" => T::Failed,
+                            _ => T::Unknown,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(if pid == 0 { T::Idle } else { T::Unknown })
     }
     async fn close_query_session(&self) -> Result<(),DbError> {
         self.console_poisoned.store(true,std::sync::atomic::Ordering::SeqCst);
@@ -1169,8 +2095,8 @@ impl Driver for PostgresDriver {
                 _ = cancel.cancelled() => return Err(DbError::Cancelled),
                 c = self.connect_console() => c?,
             };
-            let row=conn.client.query_one("SELECT pg_catalog.pg_backend_pid()",&[]).await.map_err(|e|pg_query_err(&e))?;
-            self.backend_pid.store(row.get(0),std::sync::atomic::Ordering::SeqCst);
+            let pid = fetch_backend_pid(&conn.client, self.catalog).await;
+            self.backend_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
             *console = Some(conn);
         }
         let connect_ms = started_conn.elapsed().as_millis() as u64;
@@ -1226,7 +2152,7 @@ impl Driver for PostgresDriver {
             .pool
             .get()
             .await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+            .map_err(map_pool_error)?;
         let sink = client
             .copy_in::<_, bytes::Bytes>(copy_sql)
             .await
@@ -1279,7 +2205,7 @@ impl Driver for PostgresDriver {
             .pool
             .get()
             .await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+            .map_err(map_pool_error)?;
         let tx = client.transaction().await.map_err(|e| pg_query_err(&e))?;
         if let Some(ref ddl) = req.create_table_ddl {
             tx.batch_execute(ddl).await.map_err(|e| pg_query_err(&e))?;
@@ -1323,8 +2249,7 @@ impl Driver for PostgresDriver {
     }
 
     async fn exec_statement_batch(&self, statements: crate::db::driver::StatementBatch) -> Result<u64, DbError> {
-        let mut client = self.pool.get().await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let mut client = self.pool.get().await.map_err(map_pool_error)?;
         // Dropping `tx` without commit() rolls back (tokio_postgres Transaction Drop).
         let tx = client.transaction().await.map_err(|e| pg_query_err(&e))?;
         let mut affected = 0u64;
@@ -1343,8 +2268,7 @@ impl Driver for PostgresDriver {
         if validated.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = self.pool.get().await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let mut client = self.pool.get().await.map_err(map_pool_error)?;
         let tx = client.transaction().await.map_err(|e| pg_query_err(&e))?;
         let mut counts = Vec::with_capacity(validated.len());
         for (idx, (sql, expected)) in validated.iter().enumerate() {
@@ -1365,8 +2289,7 @@ impl Driver for PostgresDriver {
         let Some(schema) = default_namespace.map(str::trim).filter(|s| !s.is_empty()) else {
             return self.query(sql, max_rows).await;
         };
-        let client = self.pool.get().await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
         let set_sql = format!("SET search_path TO {}", quote_ident(DatabaseType::Postgres, schema));
         client.batch_execute(&set_sql).await.map_err(|e| pg_query_err(&e))?;
         let result = pg_query_on_client(&client, sql, max_rows).await;
@@ -1374,15 +2297,23 @@ impl Driver for PostgresDriver {
         result
     }
     async fn table_has_row_identity(&self, schema: Option<&str>, table: &str) -> Result<bool, DbError> {
-        let client = self.pool.get().await.map_err(|e| DbError::ConnectFailed(e.to_string()))?;
-        let qualified = crate::db::dialect::qualified_table(DatabaseType::Postgres, true, schema, table);
-        // ctid is absent on views and not globally unique across partition children.
-        // A real user column named __ctid must never be hidden as an internal locator.
-        let row = client.query_opt(
-            "SELECT c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = '__ctid' AND NOT a.attisdropped) FROM pg_class c WHERE c.oid = to_regclass($1)",
-            &[&qualified],
-        ).await.map_err(|e| pg_query_err(&e))?;
-        Ok(row.map(|r| r.get::<_, bool>(0)).unwrap_or(false))
+        let Ok(client) = self.pool.get().await else {
+            return Ok(false);
+        };
+        let eff_schema = schema.map(str::trim).filter(|s| !s.is_empty());
+        let sql = pg_table_has_row_identity_sql(self.catalog, eff_schema.is_some());
+        // ctid is absent on views, CockroachDB/KWDB tables, and not globally unique across
+        // partition children. A real user column named __ctid must never be hidden as a locator.
+        // Never fail table preview if the catalog probe errors on an exotic PG-wire engine.
+        let row = match eff_schema {
+            Some(s) => client.query_opt(&sql, &[&s, &table]).await,
+            None => client.query_opt(&sql, &[&table]).await,
+        };
+        Ok(row
+            .ok()
+            .flatten()
+            .and_then(|r| r.try_get::<_, bool>(0).ok())
+            .unwrap_or(false))
     }
 
     // ---- A7: schema / structure / ER introspection ----
@@ -1393,38 +2324,18 @@ impl Driver for PostgresDriver {
         Ok(result.rows.first().and_then(|r|r.first()).and_then(|v|v.as_str()).filter(|s|!s.is_empty()).map(str::to_string))
     }
     async fn list_schemas(&self) -> Result<Vec<String>, DbError> {
-        let client = self.pool.get().await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
         // adapted from dbx list_schemas L1248
-        let rows = client.query(
-            "SELECT n.nspname AS schema_name \
-             FROM pg_catalog.pg_namespace n \
-             WHERE n.nspname NOT IN ('information_schema', 'pg_catalog', 'pg_toast') \
-             AND n.nspname NOT LIKE 'pg_toast_temp_%' \
-             AND n.nspname NOT LIKE 'pg_temp_%' \
-             ORDER BY n.nspname",
-            &[],
-        ).await.map_err(|e| pg_query_err(&e))?;
+        let sql = pg_list_schemas_sql(self.catalog);
+        let rows = client.query(&sql, &[]).await.map_err(|e| pg_query_err(&e))?;
         Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
     }
 
     async fn list_tables(&self, schema: &str) -> Result<Vec<TableInfo>, DbError> {
-        let client = self.pool.get().await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
         // adapted from dbx list_tables / postgres_tables_sql L1112
-        let rows = client.query(
-            "SELECT c.relname AS table_name, \
-             CASE c.relkind \
-               WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'VIEW' \
-               ELSE 'BASE TABLE' \
-             END AS table_type, \
-             c.reltuples::bigint AS rows_estimate \
-             FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relkind IN ('r','v','m','f','p') \
-             ORDER BY c.relname",
-            &[&schema],
-        ).await.map_err(|e| pg_query_err(&e))?;
+        let sql = pg_list_tables_sql(self.catalog);
+        let rows = client.query(&sql, &[&schema]).await.map_err(|e| pg_query_err(&e))?;
         Ok(rows.iter().map(|r| {
             let kind = if r.get::<_, String>(1) == "VIEW" { "view" } else { "table" };
             let est: Option<i64> = r.try_get::<_, Option<i64>>(2).ok().flatten()
@@ -1435,14 +2346,15 @@ impl Driver for PostgresDriver {
 
     async fn table_structure(&self, schema: &str, table: &str) -> Result<TableStructure, DbError> {
         use crate::db::driver::{ColumnDef, IndexDef, ForeignKeyDef, TriggerDef};
-        let client = self.pool.get().await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        use std::collections::HashMap;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
 
         // ---- columns ----
-        // adapted from dbx POSTGRES_COLUMNS_INFORMATION_SCHEMA_SQL L1321 (broadest compat)
-        // Also collects FK column names so we can set key="FK" where appropriate.
+        // adapted from dbx POSTGRES_COLUMNS_INFORMATION_SCHEMA_SQL L1321 (broadest compat),
+        // with sys_catalog.sys_attribute query for KingbaseES V8R3 Oracle mode.
+        let col_sql = pg_columns_sql_for(self.catalog);
         let col_rows = client.query(
-            pg_columns_sql(),
+            &col_sql,
             &[&schema, &table],
         ).await.map_err(|e| pg_query_err(&e))?;
 
@@ -1461,30 +2373,30 @@ impl Driver for PostgresDriver {
             }
         }).collect();
 
-        // ---- indexes ----
-        // adapted from dbx POSTGRES_INDEXES_SQL L1526; columns array_agg → join with ", "
-        let idx_rows = client.query(
-            "SELECT i.relname AS index_name, \
-             array_agg(COALESCE(a.attname, pg_get_indexdef(ix.indexrelid, k.n::int, true)) \
-               ORDER BY k.n) AS columns, \
-             ix.indisunique AS is_unique, \
-             am.amname AS index_type, \
-             pg_get_expr(ix.indpred, ix.indrelid) AS predicate \
-             FROM pg_index ix \
-             JOIN pg_class t ON t.oid = ix.indrelid \
-             JOIN pg_class i ON i.oid = ix.indexrelid \
-             JOIN pg_namespace n ON n.oid = t.relnamespace \
-             JOIN pg_am am ON am.oid = i.relam \
-             JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n) ON true \
-             LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum AND k.attnum > 0 \
-             WHERE n.nspname = $1 AND t.relname = $2 \
-             GROUP BY i.relname, i.oid, ix.indisunique, ix.indpred, ix.indrelid, am.amname \
-             ORDER BY i.relname",
-            &[&schema, &table],
-        ).await.map_err(|e| pg_query_err(&e))?;
+        // ---- indexes (PG 9.2+ / openGauss / Vastbase / CockroachDB / KWDB / Kingbase compat) ----
+        let att_sql = pg_table_attnums_sql(self.catalog);
+        let attnum_to_name: HashMap<i16, String> = client
+            .query(&att_sql, &[&schema, &table])
+            .await
+            .map_err(|e| pg_query_err(&e))?
+            .into_iter()
+            .filter_map(|r| {
+                let num: i32 = r.try_get(0).ok()?;
+                let name: String = r.try_get(1).ok()?;
+                i16::try_from(num).ok().map(|n| (n, name))
+            })
+            .collect();
+
+        let idx_sql = pg_indexes_sql(self.catalog);
+        let idx_rows = client
+            .query(&idx_sql, &[&schema, &table])
+            .await
+            .map_err(|e| pg_query_err(&e))?;
 
         let indexes: Vec<IndexDef> = idx_rows.iter().map(|r| {
-            let cols: Vec<String> = r.try_get::<_, Vec<String>>(1).unwrap_or_default();
+            let indkey_raw = r.try_get::<_, Option<String>>(1).ok().flatten().unwrap_or_default();
+            let index_def = r.try_get::<_, Option<String>>(5).ok().flatten();
+            let cols = resolve_pg_index_columns(&indkey_raw, &attnum_to_name, index_def.as_deref());
             let cols_csv = cols.join(", ");
             let column_defs = crate::db::native_ddl::build_index_column_defs(&cols_csv, &columns);
             let predicate = r.try_get::<_, Option<String>>(4).ok().flatten().filter(|s| !s.trim().is_empty());
@@ -1499,24 +2411,75 @@ impl Driver for PostgresDriver {
         }).collect();
 
         // ---- foreign keys ----
-        let fk_rows = client.query(pg_fk_sql(), &[&schema, &table])
-            .await.map_err(|e| pg_query_err(&e))?;
-
-        let fks: Vec<ForeignKeyDef> = fk_rows.iter().map(|r| {
-            let ref_schema: String = r.get::<_, String>(1);
-            let ref_table: String = r.get::<_, String>(2);
-            let ref_col: String = r.get::<_, String>(3);
-            ForeignKeyDef {
-                column: r.get::<_, String>(0),
-                references: format!("{}.{}.{}", ref_schema, ref_table, ref_col),
-                on_delete: r.try_get::<_, String>(4).unwrap_or_else(|_| "NO ACTION".into()),
-                on_update: r.try_get::<_, String>(5).unwrap_or_else(|_| "NO ACTION".into()),
-                constraint_name: r.try_get::<_, Option<String>>(6).ok().flatten(),
+        let fks: Vec<ForeignKeyDef> = if self.catalog == PgCatalogDialect::SysCatalog {
+            let fk_con_sql = pg_table_fk_constraints_sql(self.catalog);
+            match client.query(&fk_con_sql, &[&schema, &table]).await {
+                Ok(con_rows) if !con_rows.is_empty() => {
+                    let er_att_sql = pg_er_attributes_sql(self.catalog);
+                    let attr_map: HashMap<(String, i16), String> = client
+                        .query(&er_att_sql, &[&schema])
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|r| {
+                            let oid: String = r.try_get(0).ok()?;
+                            let num: i32 = r.try_get(1).ok()?;
+                            let name: String = r.try_get(2).ok()?;
+                            i16::try_from(num).ok().map(|n| ((oid, n), name))
+                        })
+                        .collect();
+                    let mut out = Vec::new();
+                    for r in con_rows {
+                        let con_name: Option<String> = r.try_get::<_, Option<String>>(0).ok().flatten();
+                        let ft_oid: String = r.try_get(1).unwrap_or_default();
+                        let pt_oid: String = r.try_get(2).unwrap_or_default();
+                        let ref_schema: String = r.try_get(3).unwrap_or_default();
+                        let ref_table: String = r.try_get(4).unwrap_or_default();
+                        let conkey_raw: String = r.try_get(5).unwrap_or_default();
+                        let confkey_raw: String = r.try_get(6).unwrap_or_default();
+                        let del_code: String = r.try_get(7).unwrap_or_default();
+                        let upd_code: String = r.try_get(8).unwrap_or_default();
+                        let fk_keys = parse_pg_attnum_list(&conkey_raw);
+                        let pk_keys = parse_pg_attnum_list(&confkey_raw);
+                        for (fk_att, pk_att) in fk_keys.into_iter().zip(pk_keys.into_iter()) {
+                            if let (Some(col), Some(ref_col)) = (
+                                attr_map.get(&(ft_oid.clone(), fk_att)),
+                                attr_map.get(&(pt_oid.clone(), pk_att)),
+                            ) {
+                                out.push(ForeignKeyDef {
+                                    column: col.clone(),
+                                    references: format!("{ref_schema}.{ref_table}.{ref_col}"),
+                                    on_delete: pg_fk_action_code(&del_code).into(),
+                                    on_update: pg_fk_action_code(&upd_code).into(),
+                                    constraint_name: con_name.clone(),
+                                });
+                            }
+                        }
+                    }
+                    out
+                }
+                _ => Vec::new(),
             }
-        }).collect();
+        } else {
+            let fk_rows = client.query(pg_fk_sql(), &[&schema, &table])
+                .await.map_err(|e| pg_query_err(&e))?;
+            fk_rows.iter().map(|r| {
+                let ref_schema: String = r.get::<_, String>(1);
+                let ref_table: String = r.get::<_, String>(2);
+                let ref_col: String = r.get::<_, String>(3);
+                ForeignKeyDef {
+                    column: r.get::<_, String>(0),
+                    references: format!("{}.{}.{}", ref_schema, ref_table, ref_col),
+                    on_delete: r.try_get::<_, String>(4).unwrap_or_else(|_| "NO ACTION".into()),
+                    on_update: r.try_get::<_, String>(5).unwrap_or_else(|_| "NO ACTION".into()),
+                    constraint_name: r.try_get::<_, Option<String>>(6).ok().flatten(),
+                }
+            }).collect()
+        };
 
         // ---- triggers ----
-        let trg_rows = client.query(pg_triggers_sql(), &[&schema, &table])
+        let trg_sql = pg_triggers_sql_for(self.catalog);
+        let trg_rows = client.query(&trg_sql, &[&schema, &table])
             .await.map_err(|e| pg_query_err(&e))?;
         let triggers: Vec<TriggerDef> = trg_rows.iter().map(|r| TriggerDef {
             name: r.get::<_, String>(0),
@@ -1525,7 +2488,8 @@ impl Driver for PostgresDriver {
         }).collect();
 
         // ---- table comment ----
-        let comment = client.query_opt(pg_table_comment_sql(), &[&schema, &table])
+        let comment_sql = pg_table_comment_sql_for(self.catalog);
+        let comment = client.query_opt(&comment_sql, &[&schema, &table])
             .await
             .ok()
             .flatten()
@@ -1533,16 +2497,20 @@ impl Driver for PostgresDriver {
             .unwrap_or_default();
 
         // ---- constraints (CHECK / UNIQUE / PRIMARY KEY / EXCLUDE) ----
+        let con_tbl = self.catalog.table("constraint");
+        let cls_tbl = self.catalog.table("class");
+        let ns_tbl = self.catalog.table("namespace");
+        let get_condef = self.catalog.fn_call("get_constraintdef");
+        let con_sql = format!(
+            "SELECT con.conname, con.contype::text, {get_condef}(con.oid, true), con.convalidated \
+             FROM {con_tbl} con \
+             JOIN {cls_tbl} c ON c.oid = con.conrelid \
+             JOIN {ns_tbl} n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 AND con.contype IN ('c', 'u', 'p', 'x') \
+             ORDER BY con.conname"
+        );
         let constraints: Vec<crate::db::driver::ConstraintDef> = match client
-            .query(
-                "SELECT con.conname, con.contype::text, pg_get_constraintdef(con.oid, true), con.convalidated \
-                 FROM pg_catalog.pg_constraint con \
-                 JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1 AND c.relname = $2 AND con.contype IN ('c', 'u', 'p', 'x') \
-                 ORDER BY con.conname",
-                &[&schema, &table],
-            )
+            .query(&con_sql, &[&schema, &table])
             .await
         {
             Ok(rows) => rows
@@ -1568,22 +2536,26 @@ impl Driver for PostgresDriver {
             Err(_) => Vec::new(),
         };
 
-        // ---- partitions (declarative PG 10+ partitioning) ----
+        // ---- partitions (declarative PG 10+ partitioning, gracefully empty on PG 9.2/openGauss/CRDB) ----
+        let inh_tbl = self.catalog.table("inherits");
+        let get_expr = self.catalog.fn_call("get_expr");
+        let total_rel_size = self.catalog.fn_call("total_relation_size");
+        let get_partkeydef = self.catalog.fn_call("get_partkeydef");
+        let part_sql = format!(
+            "SELECT child.relname, \
+             {get_expr}(child.relpartbound, child.oid), \
+             child.reltuples::bigint, \
+             {total_rel_size}(child.oid)::bigint, \
+             {get_partkeydef}(parent.oid) \
+             FROM {inh_tbl} inh \
+             JOIN {cls_tbl} parent ON parent.oid = inh.inhparent \
+             JOIN {ns_tbl} pn ON pn.oid = parent.relnamespace \
+             JOIN {cls_tbl} child ON child.oid = inh.inhrelid \
+             WHERE pn.nspname = $1 AND parent.relname = $2 AND child.relispartition \
+             ORDER BY child.relname"
+        );
         let partitions: Vec<crate::db::driver::PartitionDef> = match client
-            .query(
-                "SELECT child.relname, \
-                 pg_get_expr(child.relpartbound, child.oid), \
-                 child.reltuples::bigint, \
-                 pg_total_relation_size(child.oid)::bigint, \
-                 pg_get_partkeydef(parent.oid) \
-                 FROM pg_catalog.pg_inherits inh \
-                 JOIN pg_catalog.pg_class parent ON parent.oid = inh.inhparent \
-                 JOIN pg_catalog.pg_namespace pn ON pn.oid = parent.relnamespace \
-                 JOIN pg_catalog.pg_class child ON child.oid = inh.inhrelid \
-                 WHERE pn.nspname = $1 AND parent.relname = $2 AND child.relispartition \
-                 ORDER BY child.relname",
-                &[&schema, &table],
-            )
+            .query(&part_sql, &[&schema, &table])
             .await
         {
             Ok(rows) => rows
@@ -1607,35 +2579,43 @@ impl Driver for PostgresDriver {
             Err(_) => Vec::new(),
         };
 
-        // ---- table options (partition key, reloptions, tablespace) ----
-        let options: Option<crate::db::driver::TableOptions> = match client
-            .query_opt(
-                "SELECT pg_get_partkeydef(c.oid), c.reloptions, ts.spcname \
-                 FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 LEFT JOIN pg_catalog.pg_tablespace ts ON ts.oid = c.reltablespace \
-                 WHERE n.nspname = $1 AND c.relname = $2",
-                &[&schema, &table],
-            )
-            .await
-        {
-            Ok(Some(r)) => {
-                let partition_by = r.try_get::<_, Option<String>>(0).ok().flatten().filter(|s| !s.is_empty());
-                let storage_parameters = r.try_get::<_, Option<Vec<String>>>(1).ok().flatten().unwrap_or_default();
-                let tablespace = r.try_get::<_, Option<String>>(2).ok().flatten().filter(|s| !s.is_empty());
-                if partition_by.is_some() || !storage_parameters.is_empty() || tablespace.is_some() {
-                    Some(crate::db::driver::TableOptions {
-                        partition_by,
-                        storage_parameters,
-                        tablespace,
-                        ..Default::default()
-                    })
-                } else {
-                    None
-                }
+        // ---- table options (partition key, reloptions, tablespace; falls back without pg_get_partkeydef on PG 9.2) ----
+        let ts_tbl = self.catalog.table("tablespace");
+        let opts_sql = format!(
+            "SELECT {get_partkeydef}(c.oid), c.reloptions, ts.spcname \
+             FROM {cls_tbl} c \
+             JOIN {ns_tbl} n ON n.oid = c.relnamespace \
+             LEFT JOIN {ts_tbl} ts ON ts.oid = c.reltablespace \
+             WHERE n.nspname = $1 AND c.relname = $2"
+        );
+        let opts_row = match client.query_opt(&opts_sql, &[&schema, &table]).await {
+            Ok(r) => r,
+            Err(_) => {
+                let fallback_opts_sql = format!(
+                    "SELECT NULL::text, c.reloptions, ts.spcname \
+                     FROM {cls_tbl} c \
+                     JOIN {ns_tbl} n ON n.oid = c.relnamespace \
+                     LEFT JOIN {ts_tbl} ts ON ts.oid = c.reltablespace \
+                     WHERE n.nspname = $1 AND c.relname = $2"
+                );
+                client.query_opt(&fallback_opts_sql, &[&schema, &table]).await.ok().flatten()
             }
-            _ => None,
         };
+        let options: Option<crate::db::driver::TableOptions> = opts_row.and_then(|r| {
+            let partition_by = r.try_get::<_, Option<String>>(0).ok().flatten().filter(|s| !s.is_empty());
+            let storage_parameters = r.try_get::<_, Option<Vec<String>>>(1).ok().flatten().unwrap_or_default();
+            let tablespace = r.try_get::<_, Option<String>>(2).ok().flatten().filter(|s| !s.is_empty());
+            if partition_by.is_some() || !storage_parameters.is_empty() || tablespace.is_some() {
+                Some(crate::db::driver::TableOptions {
+                    partition_by,
+                    storage_parameters,
+                    tablespace,
+                    ..Default::default()
+                })
+            } else {
+                None
+            }
+        });
 
         Ok(TableStructure {
             comment,
@@ -1656,7 +2636,7 @@ impl Driver for PostgresDriver {
         include_storage: bool,
     ) -> Result<crate::db::driver::NativeDdlResult, DbError> {
         let st = self.table_structure(schema, table).await?;
-        let client = self.pool.get().await.map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
         let qtable = crate::db::dialect::qualified_table(DatabaseType::Postgres, true, Some(schema), table);
 
         let mut body: Vec<String> = Vec::new();
@@ -1670,19 +2650,9 @@ impl Driver for PostgresDriver {
             }
             body.push(line);
         }
-        // Native pg_get_constraintdef rows for PK/UNIQUE/CHECK/EXCLUDE + FK
-        if let Ok(con_rows) = client
-            .query(
-                "SELECT con.conname, pg_get_constraintdef(con.oid, true) \
-                 FROM pg_catalog.pg_constraint con \
-                 JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1 AND c.relname = $2 \
-                 ORDER BY CASE con.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'f' THEN 2 ELSE 3 END, con.conname",
-                &[&schema, &table],
-            )
-            .await
-        {
+        // Native pg_get_constraintdef / sys_get_constraintdef rows for PK/UNIQUE/CHECK/EXCLUDE + FK
+        let ddl_con_sql = pg_ddl_constraints_sql(self.catalog);
+        if let Ok(con_rows) = client.query(&ddl_con_sql, &[&schema, &table]).await {
             for r in con_rows {
                 let cname: String = r.try_get(0).unwrap_or_default();
                 let cdef: String = r.try_get(1).unwrap_or_default();
@@ -1715,19 +2685,8 @@ impl Driver for PostgresDriver {
         ddl.push(';');
 
         // Native index definitions (excluding constraint-backed indexes already emitted above)
-        if let Ok(idx_rows) = client
-            .query(
-                "SELECT pg_get_indexdef(ix.indexrelid) \
-                 FROM pg_catalog.pg_index ix \
-                 JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
-                 LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = ix.indexrelid \
-                 WHERE n.nspname = $1 AND t.relname = $2 AND con.oid IS NULL \
-                 ORDER BY ix.indexrelid",
-                &[&schema, &table],
-            )
-            .await
-        {
+        let ddl_idx_sql = pg_ddl_indexes_sql(self.catalog);
+        if let Ok(idx_rows) = client.query(&ddl_idx_sql, &[&schema, &table]).await {
             for r in idx_rows {
                 if let Ok(def) = r.try_get::<_, String>(0) {
                     ddl.push_str(&format!("\n{def};"));
@@ -1764,7 +2723,7 @@ impl Driver for PostgresDriver {
             source: "native".into(),
             ddl,
             warnings: Vec::new(),
-            engine_detail: Some("pg_catalog".into()),
+            engine_detail: Some(self.catalog.schema().into()),
         })
     }
 
@@ -1772,16 +2731,12 @@ impl Driver for PostgresDriver {
         &self,
         schema: &str,
     ) -> Result<crate::db::driver::ExtendedObjects, DbError> {
-        let client = self.pool.get().await.map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
         let mut ext = crate::db::driver::ExtendedObjects::default();
 
-        if let Ok(rows) = client
-            .query(
-                "SELECT matviewname, ispopulated FROM pg_catalog.pg_matviews WHERE schemaname = $1 ORDER BY matviewname",
-                &[&schema],
-            )
-            .await
-        {
+        let matviews_tbl = self.catalog.table("matviews");
+        let mv_sql = format!("SELECT matviewname, ispopulated FROM {matviews_tbl} WHERE schemaname = $1 ORDER BY matviewname");
+        if let Ok(rows) = client.query(&mv_sql, &[&schema]).await {
             for r in rows {
                 let name: String = r.try_get(0).unwrap_or_default();
                 let populated: bool = r.try_get(1).unwrap_or(false);
@@ -1794,13 +2749,9 @@ impl Driver for PostgresDriver {
             }
         }
 
-        if let Ok(rows) = client
-            .query(
-                "SELECT sequencename, data_type::text FROM pg_catalog.pg_sequences WHERE schemaname = $1 ORDER BY sequencename",
-                &[&schema],
-            )
-            .await
-        {
+        let seq_tbl = self.catalog.table("sequences");
+        let seq_sql = format!("SELECT sequencename, data_type::text FROM {seq_tbl} WHERE schemaname = $1 ORDER BY sequencename");
+        if let Ok(rows) = client.query(&seq_sql, &[&schema]).await {
             for r in rows {
                 ext.sequences.push(crate::db::driver::ExtendedObjectItem {
                     name: r.try_get(0).unwrap_or_default(),
@@ -1811,19 +2762,19 @@ impl Driver for PostgresDriver {
             }
         }
 
-        if let Ok(rows) = client
-            .query(
-                "SELECT t.typname, CASE t.typtype WHEN 'e' THEN 'ENUM' WHEN 'c' THEN 'COMPOSITE' WHEN 'd' THEN 'DOMAIN' WHEN 'r' THEN 'RANGE' ELSE t.typtype::text END \
-                 FROM pg_catalog.pg_type t \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
-                 LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
-                 WHERE n.nspname = $1 AND t.typtype IN ('e', 'c', 'd', 'r') \
-                   AND (c.relkind IS NULL OR c.relkind = 'c') \
-                 ORDER BY t.typname",
-                &[&schema],
-            )
-            .await
-        {
+        let typ_tbl = self.catalog.table("type");
+        let ns_tbl = self.catalog.table("namespace");
+        let cls_tbl = self.catalog.table("class");
+        let typ_sql = format!(
+            "SELECT t.typname, CASE t.typtype WHEN 'e' THEN 'ENUM' WHEN 'c' THEN 'COMPOSITE' WHEN 'd' THEN 'DOMAIN' WHEN 'r' THEN 'RANGE' ELSE t.typtype::text END \
+             FROM {typ_tbl} t \
+             JOIN {ns_tbl} n ON n.oid = t.typnamespace \
+             LEFT JOIN {cls_tbl} c ON c.oid = t.typrelid \
+             WHERE n.nspname = $1 AND t.typtype IN ('e', 'c', 'd', 'r') \
+               AND (c.relkind IS NULL OR c.relkind = 'c') \
+             ORDER BY t.typname"
+        );
+        if let Ok(rows) = client.query(&typ_sql, &[&schema]).await {
             for r in rows {
                 ext.custom_types.push(crate::db::driver::ExtendedObjectItem {
                     name: r.try_get(0).unwrap_or_default(),
@@ -1834,16 +2785,14 @@ impl Driver for PostgresDriver {
             }
         }
 
-        if let Ok(rows) = client
-            .query(
-                "SELECT e.extname, e.extversion \
-                 FROM pg_catalog.pg_extension e \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
-                 WHERE n.nspname = $1 ORDER BY e.extname",
-                &[&schema],
-            )
-            .await
-        {
+        let ext_tbl = self.catalog.table("extension");
+        let ext_sql = format!(
+            "SELECT e.extname, e.extversion \
+             FROM {ext_tbl} e \
+             JOIN {ns_tbl} n ON n.oid = e.extnamespace \
+             WHERE n.nspname = $1 ORDER BY e.extname"
+        );
+        if let Ok(rows) = client.query(&ext_sql, &[&schema]).await {
             for r in rows {
                 ext.extensions.push(crate::db::driver::ExtendedObjectItem {
                     name: r.try_get(0).unwrap_or_default(),
@@ -1854,13 +2803,9 @@ impl Driver for PostgresDriver {
             }
         }
 
-        if let Ok(rows) = client
-            .query(
-                "SELECT rulename, tablename FROM pg_catalog.pg_rules WHERE schemaname = $1 ORDER BY tablename, rulename",
-                &[&schema],
-            )
-            .await
-        {
+        let rules_tbl = self.catalog.table("rules");
+        let rules_sql = format!("SELECT rulename, tablename FROM {rules_tbl} WHERE schemaname = $1 ORDER BY tablename, rulename");
+        if let Ok(rows) = client.query(&rules_sql, &[&schema]).await {
             for r in rows {
                 ext.rules.push(crate::db::driver::ExtendedObjectItem {
                     name: r.try_get(0).unwrap_or_default(),
@@ -1875,57 +2820,85 @@ impl Driver for PostgresDriver {
     }
 
     async fn er_relations(&self, schema: &str) -> Result<Vec<ErRelation>, DbError> {
-        let client = self.pool.get().await.map_err(|e| DbError::ConnectFailed(e.to_string()))?;
-        // Catalog attribute numbers pair conkey/confkey directly, including cross-schema
-        // references and unique indexes that information_schema constraint joins can miss.
-        let rows = client.query(
-            "SELECT ft.relname, fa.attname, pt.relname, pa.attname, fn.nspname, pn.nspname, \
-             c.oid::text, pairs.n::int, cardinality(c.conkey) \
-             FROM pg_catalog.pg_constraint c \
-             JOIN pg_catalog.pg_class ft ON ft.oid=c.conrelid \
-             JOIN pg_catalog.pg_namespace fn ON fn.oid=ft.relnamespace \
-             JOIN pg_catalog.pg_class pt ON pt.oid=c.confrelid \
-             JOIN pg_catalog.pg_namespace pn ON pn.oid=pt.relnamespace \
-             CROSS JOIN LATERAL unnest(c.conkey,c.confkey) WITH ORDINALITY pairs(f,p,n) \
-             JOIN pg_catalog.pg_attribute fa ON fa.attrelid=ft.oid AND fa.attnum=pairs.f \
-             JOIN pg_catalog.pg_attribute pa ON pa.attrelid=pt.oid AND pa.attnum=pairs.p \
-             WHERE c.contype='f' AND fn.nspname=$1 ORDER BY ft.relname,c.oid,pairs.n", &[&schema]
-        ).await.map_err(|e| pg_query_err(&e))?;
-        Ok(ErRelation::complete_groups(rows.iter().map(|r| ErRelation {
-            from: r.get(0), from_col: r.get(1), to: r.get(2), to_col: r.get(3),
-            from_schema: Some(r.get(4)), to_schema: Some(r.get(5)), constraint_id: Some(r.get(6)),
-            ordinal: Some(r.get::<_,i32>(7) as u32), column_count: Some(r.get::<_,i32>(8) as u32),
-        }).collect()))
+        use std::collections::HashMap;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
+        // PG 9.2+ compatible FK catalog pairing (no LATERAL / WITH ORDINALITY / cardinality).
+        let con_sql = pg_er_constraints_sql(self.catalog);
+        let con_rows = client
+            .query(&con_sql, &[&schema])
+            .await
+            .map_err(|e| pg_query_err(&e))?;
+        if con_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let att_sql = pg_er_attributes_sql(self.catalog);
+        let att_rows = client
+            .query(&att_sql, &[&schema])
+            .await
+            .map_err(|e| pg_query_err(&e))?;
+        let attr_map: HashMap<(String, i16), String> = att_rows
+            .into_iter()
+            .filter_map(|r| {
+                let oid: String = r.try_get(0).ok()?;
+                let num: i32 = r.try_get(1).ok()?;
+                let name: String = r.try_get(2).ok()?;
+                i16::try_from(num).ok().map(|n| ((oid, n), name))
+            })
+            .collect();
+
+        let constraints = con_rows
+            .into_iter()
+            .map(|r| RawPgErConstraint {
+                from_oid: r.try_get(0).unwrap_or_default(),
+                from_table: r.try_get(1).unwrap_or_default(),
+                to_oid: r.try_get(2).unwrap_or_default(),
+                to_table: r.try_get(3).unwrap_or_default(),
+                from_schema: r.try_get(4).unwrap_or_default(),
+                to_schema: r.try_get(5).unwrap_or_default(),
+                constraint_id: r.try_get(6).unwrap_or_default(),
+                conkey_raw: r.try_get(7).unwrap_or_default(),
+                confkey_raw: r.try_get(8).unwrap_or_default(),
+            })
+            .collect();
+        Ok(build_pg_er_relations(constraints, &attr_map))
     }
 
     async fn list_functions(&self, schema: &str) -> Result<Vec<String>, DbError> {
-        let client = self.pool.get().await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
-        // p.prokind 'f' = function, 'p' = procedure
-        let rows = client.query(
-            "SELECT p.proname \
-             FROM pg_catalog.pg_proc p \
-             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-             WHERE n.nspname = $1 AND p.prokind IN ('f','p') \
-             ORDER BY p.proname",
-            &[&schema],
-        ).await.map_err(|e| pg_query_err(&e))?;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
+        // p.prokind 'f' = function, 'p' = procedure (PG 11+); fall back to NOT p.proisagg on PG < 11 / KWDB.
+        let primary_sql = pg_list_functions_sql(self.catalog);
+        let rows = match client.query(&primary_sql, &[&schema]).await {
+            Ok(rows) => rows,
+            Err(e)
+                if e.code() == Some(&SqlState::UNDEFINED_COLUMN)
+                    || is_missing_prokind_error(&format_pg_error(&e)) =>
+            {
+                let fallback_sql = pg_list_functions_fallback_sql(self.catalog);
+                client
+                    .query(&fallback_sql, &[&schema])
+                    .await
+                    .map_err(|err| pg_query_err(&err))?
+            }
+            Err(e) => return Err(pg_query_err(&e)),
+        };
         Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
     }
 
     async fn object_source(&self, schema: &str, name: &str, kind: &str) -> Result<String, DbError> {
-        let client = self.pool.get().await
-            .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        let client = self.pool.get().await.map_err(map_pool_error)?;
+        let ns_tbl = self.catalog.table("namespace");
         if kind == "view" {
-            // pg_get_viewdef returns just the SELECT body; prefix a CREATE header for readability.
-            let rows = client.query(
-                "SELECT pg_get_viewdef(c.oid, 0) \
-                 FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+            // pg_get_viewdef / sys_get_viewdef returns just the SELECT body; prefix a CREATE header.
+            let cls_tbl = self.catalog.table("class");
+            let get_viewdef = self.catalog.fn_call("get_viewdef");
+            let sql = format!(
+                "SELECT {get_viewdef}(c.oid, 0) \
+                 FROM {cls_tbl} c \
+                 JOIN {ns_tbl} n ON n.oid = c.relnamespace \
                  WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('v','m') \
-                 ORDER BY c.oid LIMIT 1",
-                &[&schema, &name],
-            ).await.map_err(|e| pg_query_err(&e))?;
+                 ORDER BY c.oid LIMIT 1"
+            );
+            let rows = client.query(&sql, &[&schema, &name]).await.map_err(|e| pg_query_err(&e))?;
             match rows.first() {
                 Some(r) => {
                     let body: String = r.try_get::<_, Option<String>>(0).ok().flatten().unwrap_or_default();
@@ -1938,15 +2911,17 @@ impl Driver for PostgresDriver {
                 None => Ok(String::new()),
             }
         } else {
-            // function/procedure: pg_get_functiondef returns the full CREATE text.
-            let rows = client.query(
-                "SELECT pg_get_functiondef(p.oid) \
-                 FROM pg_catalog.pg_proc p \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+            // function/procedure: pg_get_functiondef / sys_get_functiondef returns the full CREATE text.
+            let proc_tbl = self.catalog.table("proc");
+            let get_funcdef = self.catalog.fn_call("get_functiondef");
+            let sql = format!(
+                "SELECT {get_funcdef}(p.oid) \
+                 FROM {proc_tbl} p \
+                 JOIN {ns_tbl} n ON n.oid = p.pronamespace \
                  WHERE n.nspname = $1 AND p.proname = $2 \
-                 ORDER BY p.oid LIMIT 1",
-                &[&schema, &name],
-            ).await.map_err(|e| pg_query_err(&e))?;
+                 ORDER BY p.oid LIMIT 1"
+            );
+            let rows = client.query(&sql, &[&schema, &name]).await.map_err(|e| pg_query_err(&e))?;
             match rows.first() {
                 Some(r) => Ok(r.try_get::<_, Option<String>>(0).ok().flatten().unwrap_or_default()),
                 None => Ok(String::new()),

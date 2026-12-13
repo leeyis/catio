@@ -108,6 +108,48 @@ fn build_mysql_query(options: Option<&str>, ssl: bool, insecure: bool) -> String
     }
 }
 
+/// Check whether `args.options` explicitly enables `prefer_socket=true` or `prefer_socket=1`.
+/// Defaults to `false` so Unix handshakes do not issue `SELECT @@socket` (which fails on
+/// TDSQL, StarRocks, Apache Doris, and SelectDB with ERROR 1193).
+fn options_prefer_socket(options: Option<&str>) -> bool {
+    let Some(raw) = options.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut enabled = false;
+    for part in raw.trim_start_matches(['?', '&']).split('&') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("prefer_socket") {
+                enabled = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1");
+            }
+        }
+    }
+    enabled
+}
+
+/// Normalize `prefer_socket=1`/`0` to `true`/`false` before handing the query string to
+/// `mysql_async::Opts::from_url`, which only parses `true`/`false` for boolean URL params.
+fn normalize_mysql_url_query(query: &str) -> String {
+    let Some(body) = query.strip_prefix('?') else {
+        return query.to_string();
+    };
+    let normalized: Vec<String> = body
+        .split('&')
+        .map(|part| {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("prefer_socket") {
+                    match v.trim() {
+                        "1" => return format!("{}=true", k.trim()),
+                        "0" => return format!("{}=false", k.trim()),
+                        _ => {}
+                    }
+                }
+            }
+            part.to_string()
+        })
+        .collect();
+    format!("?{}", normalized.join("&"))
+}
+
 /// 构建 mysql_async 的 `Opts`:先用 URL 携带 require_ssl/verify_ca 等开关解析出
 /// 基础 Opts;若开启 SSL 且提供了自定义 CA 证书路径,则在解析出的 `SslOpts` 上注入
 /// 该根证书(URL 查询串无法表达自定义 CA,只能经 `SslOpts::with_root_certs`)。
@@ -126,7 +168,8 @@ fn build_mysql_opts(args: &ConnectArgs) -> Result<Opts, DbError> {
             args.ssl_mode.as_deref().map(|m| m.trim().to_ascii_lowercase()).as_deref(),
             Some("verify-ca" | "verify_ca" | "verify-full" | "verify_full" | "verify-identity")
         );
-    let query = build_mysql_query(args.options.as_deref(), ssl_enabled, insecure);
+    let query = normalize_mysql_url_query(&build_mysql_query(args.options.as_deref(), ssl_enabled, insecure));
+    let prefer_socket = options_prefer_socket(args.options.as_deref());
     // Parse ONLY non-secret driver options as a URL. Credentials and database names
     // are typed fields, never URL-interpolated (@, /, #, %, Unicode stay literal).
     let opts = Opts::from_url(&format!("mysql://localhost{query}"))
@@ -136,7 +179,8 @@ fn build_mysql_opts(args: &ConnectArgs) -> Result<Opts, DbError> {
         .tcp_port(args.port)
         .user(Some(args.user.clone()))
         .pass(args.secret.clone())
-        .db_name(args.database.clone());
+        .db_name(args.database.clone())
+        .prefer_socket(prefer_socket);
     let opts: Opts = builder.into();
 
     // 自定义 CA 与 mTLS 客户端证书仅在 TLS 开启时注入到 SslOpts。
@@ -179,16 +223,56 @@ fn get_str(row: &mysql_async::Row, idx: usize) -> String {
         .unwrap_or_default()
 }
 
-/// Extract an optional String from a row column by name.
-fn get_opt_str_by_name(row: &mysql_async::Row, name: &str) -> Option<String> {
-    row_get::<String, _>(row, name)
-        .or_else(|| {
-            row_get::<Vec<u8>, _>(row, name)
-                .map(|b| String::from_utf8_lossy(&b).to_string())
-        })
+/// Locate a column index by name using ASCII case-insensitive matching
+/// (Databend returns lowercase `information_schema` column names like `table_name`,
+/// while MySQL/MariaDB return uppercase `TABLE_NAME`).
+fn find_col_index_ci(col_names: &[&str], target: &str) -> Option<usize> {
+    col_names.iter().position(|c| c.eq_ignore_ascii_case(target))
 }
 
-/// Extract a String from a row column by name.
+fn row_col_index_ci(row: &mysql_async::Row, name: &str) -> Option<usize> {
+    let cols = row.columns_ref();
+    let names: Vec<std::borrow::Cow<'_, str>> = cols.iter().map(|c| c.name_str()).collect();
+    let refs: Vec<&str> = names.iter().map(|c| c.as_ref()).collect();
+    find_col_index_ci(&refs, name)
+}
+
+fn row_get_by_name<T>(row: &mysql_async::Row, name: &str) -> Option<T>
+where
+    T: mysql_async::prelude::FromValue,
+{
+    let idx = row_col_index_ci(row, name)?;
+    row_get::<T, _>(row, idx)
+}
+
+fn get_bool_flag_by_name(row: &mysql_async::Row, name: &str) -> bool {
+    let Some(idx) = row_col_index_ci(row, name) else {
+        return false;
+    };
+    if let Some(v) = row_get::<i64, _>(row, idx) {
+        return v != 0;
+    }
+    if let Some(v) = row_get::<u64, _>(row, idx) {
+        return v != 0;
+    }
+    if let Some(v) = row_get::<bool, _>(row, idx) {
+        return v;
+    }
+    get_opt_str_by_name(row, name)
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Extract an optional String from a row column by name (case-insensitive).
+fn get_opt_str_by_name(row: &mysql_async::Row, name: &str) -> Option<String> {
+    let idx = row_col_index_ci(row, name)?;
+    row_get::<String, _>(row, idx).or_else(|| {
+        row_get::<Vec<u8>, _>(row, idx)
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+    })
+}
+
+/// Extract a String from a row column by name (case-insensitive).
 fn get_str_by_name(row: &mysql_async::Row, name: &str) -> String {
     get_opt_str_by_name(row, name).unwrap_or_default()
 }
@@ -549,6 +633,10 @@ impl Driver for MySqlDriver {
         DatabaseType::Mysql
     }
 
+    fn driver_profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
     async fn test(&self) -> Result<String, DbError> {
         let mut conn = self.pool.get_conn().await
             .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
@@ -573,11 +661,15 @@ impl Driver for MySqlDriver {
         if self.profile.as_deref() == Some("oceanbase-oracle") { return Ok(()); }
         let database = schema.filter(|s| !s.trim().is_empty()).unwrap_or(&self.database);
         let mut conn = self.pool.get_conn().await.map_err(|e| DbError::ConnectFailed(e.to_string()))?;
-        let row: Option<mysql_async::Row> = conn.exec_first(
-            "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?", (database, table))
-            .await.map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        // Use text protocol (`query_first`) rather than binary `exec_first` (`COM_STMT_PREPARE`),
+        // which triggers Doris/SelectDB FE wire parse errors and Databend unsupported-prepare errors.
+        let sql = mysql_table_engine_sql(database, table);
+        let row: Option<mysql_async::Row> = conn
+            .query_first(&sql)
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         let engine = row.as_ref().map(|r| get_str(r, 0)).unwrap_or_default();
-        if matches!(engine.to_ascii_uppercase().as_str(), "INNODB" | "NDB" | "NDBCLUSTER" | "ROCKSDB") { Ok(()) }
+        if is_transactional_mysql_engine(&engine, self.profile.as_deref()) { Ok(()) }
         else { Err(DbError::Unsupported(format!("Atomic writes require transactional target storage; detected '{}' (views and unknown tables are not eligible)", engine))) }
     }
 
@@ -651,6 +743,52 @@ impl Driver for MySqlDriver {
     async fn exec_statement_batch(&self, statements: crate::db::driver::StatementBatch) -> Result<u64, DbError> {
         let mut conn = self.pool.get_conn().await
             .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        if uses_text_protocol_transactions(self.profile.as_deref()) {
+            // Avoid `start_transaction` (which may issue COM_STMT_PREPARE on Databend/Doris/SelectDB/StarRocks).
+            let tx_started = match conn.query_drop("BEGIN").await {
+                Ok(()) => true,
+                Err(begin_err) => {
+                    let collected: Vec<String> = statements.collect::<Result<Vec<_>, _>>()?;
+                    if collected.len() == 1 {
+                        if let Err(e) = conn.query_drop(collected[0].as_str()).await {
+                            let _ = conn.disconnect().await;
+                            return Err(DbError::QueryFailed(e.to_string()));
+                        }
+                        return Ok(conn.affected_rows());
+                    }
+                    let _ = conn.disconnect().await;
+                    return Err(DbError::QueryFailed(begin_err.to_string()));
+                }
+            };
+            let mut affected = 0u64;
+            for s in statements {
+                let sql = match s {
+                    Ok(sql) => sql,
+                    Err(err) => {
+                        if tx_started && conn.query_drop("ROLLBACK").await.is_err() {
+                            let _ = conn.disconnect().await;
+                        }
+                        return Err(err);
+                    }
+                };
+                if let Err(e) = conn.query_drop(sql.as_str()).await {
+                    if tx_started && conn.query_drop("ROLLBACK").await.is_err() {
+                        let _ = conn.disconnect().await;
+                    }
+                    return Err(DbError::QueryFailed(e.to_string()));
+                }
+                affected += conn.affected_rows();
+            }
+            if tx_started {
+                if let Err(e) = conn.query_drop("COMMIT").await {
+                    if conn.query_drop("ROLLBACK").await.is_err() {
+                        let _ = conn.disconnect().await;
+                    }
+                    return Err(DbError::QueryFailed(e.to_string()));
+                }
+            }
+            return Ok(affected);
+        }
         // Dropping `tx` without commit() rolls back (mysql_async Transaction Drop).
         let mut tx = conn.start_transaction(mysql_async::TxOpts::default()).await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
@@ -673,6 +811,53 @@ impl Driver for MySqlDriver {
         }
         let mut conn = self.pool.get_conn().await
             .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
+        if uses_text_protocol_transactions(self.profile.as_deref()) {
+            // Databend rejects `COM_STMT_PREPARE` issued by `mysql_async::Conn::start_transaction`,
+            // while text-protocol `BEGIN` / `COMMIT` / `ROLLBACK` + `query_drop` works cleanly.
+            let tx_started = match conn.query_drop("BEGIN").await {
+                Ok(()) => true,
+                Err(begin_err) => {
+                    if validated.len() == 1 {
+                        false
+                    } else {
+                        let _ = conn.disconnect().await;
+                        return Err(DbError::QueryFailed(begin_err.to_string()));
+                    }
+                }
+            };
+            let mut counts = Vec::with_capacity(validated.len());
+            for (idx, (sql, expected)) in validated.iter().enumerate() {
+                if let Err(e) = conn.query_drop(sql.as_str()).await {
+                    if tx_started {
+                        if conn.query_drop("ROLLBACK").await.is_err() {
+                            let _ = conn.disconnect().await;
+                        }
+                    } else {
+                        let _ = conn.disconnect().await;
+                    }
+                    return Err(DbError::QueryFailed(e.to_string()));
+                }
+                let affected = conn.affected_rows();
+                if let Err(err) = crate::db::driver::check_expected_rows(idx, affected, *expected) {
+                    if tx_started {
+                        if conn.query_drop("ROLLBACK").await.is_err() {
+                            let _ = conn.disconnect().await;
+                        }
+                    }
+                    return Err(err);
+                }
+                counts.push(affected);
+            }
+            if tx_started {
+                if let Err(e) = conn.query_drop("COMMIT").await {
+                    if conn.query_drop("ROLLBACK").await.is_err() {
+                        let _ = conn.disconnect().await;
+                    }
+                    return Err(DbError::QueryFailed(e.to_string()));
+                }
+            }
+            return Ok(counts);
+        }
         let mut tx = conn.start_transaction(mysql_async::TxOpts::default()).await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         let mut counts = Vec::with_capacity(validated.len());
@@ -827,6 +1012,7 @@ impl Driver for MySqlDriver {
 
     async fn list_functions(&self, schema: &str) -> Result<Vec<String>, DbError> {
         // information_schema.routines includes both FUNCTION and PROCEDURE routines.
+        // Analytical engines such as Databend lack this view -> degrade gracefully to empty Vec.
         let sql = format!(
             "SELECT routine_name FROM information_schema.routines \
              WHERE routine_schema = {} ORDER BY routine_name",
@@ -834,12 +1020,26 @@ impl Driver for MySqlDriver {
         );
         let mut conn = self.pool.get_conn().await
             .map_err(|e| DbError::ConnectFailed(e.to_string()))?;
-        let result = conn.query_iter(&sql).await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        let rows: Vec<mysql_async::Row> = result
-            .collect_and_drop()
-            .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let result = match conn.query_iter(&sql).await {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                if is_missing_info_schema_view_error(&msg) {
+                    return Ok(Vec::new());
+                }
+                return Err(DbError::QueryFailed(msg));
+            }
+        };
+        let rows: Vec<mysql_async::Row> = match result.collect_and_drop().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                let msg = e.to_string();
+                if is_missing_info_schema_view_error(&msg) {
+                    return Ok(Vec::new());
+                }
+                return Err(DbError::QueryFailed(msg));
+            }
+        };
         Ok(rows.iter().map(|r| get_str(r, 0)).collect())
     }
 
@@ -999,6 +1199,20 @@ fn mysql_columns_sql(schema: &str, table: &str) -> String {
     )
 }
 
+/// Fallback column introspection SQL querying only `information_schema.COLUMNS`
+/// (used when an analytical MySQL-wire engine lacks `KEY_COLUMN_USAGE`).
+fn mysql_columns_fallback_sql(schema: &str, table: &str) -> String {
+    format!(
+        "SELECT c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_DEFAULT, c.EXTRA, \
+         c.COLUMN_KEY, c.COLUMN_COMMENT, 0 AS is_pk, 0 AS is_fk \
+         FROM information_schema.COLUMNS c \
+         WHERE c.TABLE_SCHEMA = {s} AND c.TABLE_NAME = {t} \
+         ORDER BY c.ORDINAL_POSITION",
+        s = quote_value(schema),
+        t = quote_value(table),
+    )
+}
+
 /// Build the table-comment SQL for standard MySQL (information_schema.TABLES.TABLE_COMMENT).
 fn mysql_table_comment_sql(schema: &str, table: &str) -> String {
     format!(
@@ -1038,18 +1252,37 @@ impl MySqlDriver {
         // ---- columns ----
         // adapted from dbx columns_sql (information_schema.COLUMNS + KEY_COLUMN_USAGE for PK)
         let col_sql = mysql_columns_sql(schema, table);
-        let result = conn.query_iter(&col_sql).await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        let col_rows: Vec<mysql_async::Row> = result
-            .collect_and_drop()
-            .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let col_rows: Vec<mysql_async::Row> = match conn.query_iter(&col_sql).await {
+            Ok(result) => match result.collect_and_drop().await {
+                Ok(rows) => rows,
+                Err(e) if is_missing_info_schema_view_error(&e.to_string()) => {
+                    let fb_sql = mysql_columns_fallback_sql(schema, table);
+                    conn.query_iter(&fb_sql)
+                        .await
+                        .map_err(|err| DbError::QueryFailed(err.to_string()))?
+                        .collect_and_drop()
+                        .await
+                        .map_err(|err| DbError::QueryFailed(err.to_string()))?
+                }
+                Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+            },
+            Err(e) if is_missing_info_schema_view_error(&e.to_string()) => {
+                let fb_sql = mysql_columns_fallback_sql(schema, table);
+                conn.query_iter(&fb_sql)
+                    .await
+                    .map_err(|err| DbError::QueryFailed(err.to_string()))?
+                    .collect_and_drop()
+                    .await
+                    .map_err(|err| DbError::QueryFailed(err.to_string()))?
+            }
+            Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+        };
 
         let columns: Vec<ColumnDef> = col_rows.iter().map(|r| {
             let column_key = get_str_by_name(r, "COLUMN_KEY");
-            let is_pk = row_get::<i32, _>(r, "is_pk").unwrap_or(0) == 1
+            let is_pk = get_bool_flag_by_name(r, "is_pk")
                 || column_key.eq_ignore_ascii_case("PRI");
-            let is_fk = row_get::<i32, _>(r, "is_fk").unwrap_or(0) == 1;
+            let is_fk = get_bool_flag_by_name(r, "is_fk");
             let is_uni = column_key.eq_ignore_ascii_case("UNI");
             let key = if is_pk { "PK" } else if is_fk { "FK" } else if is_uni { "UNI" } else { "" };
             let nullable = get_str_by_name(r, "IS_NULLABLE").eq_ignore_ascii_case("YES");
@@ -1064,43 +1297,39 @@ impl MySqlDriver {
         }).collect();
 
         // ---- indexes ----
-        // adapted from dbx list_indexes: GROUP_CONCAT columns by SEQ_IN_INDEX
-        let idx_sql = format!(
-            "SELECT INDEX_NAME, \
-             GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ', ') AS columns, \
-             MIN(NON_UNIQUE) = 0 AS is_unique, \
-             INDEX_TYPE \
-             FROM information_schema.STATISTICS \
-             WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t} \
-             GROUP BY INDEX_NAME, INDEX_TYPE \
-             ORDER BY INDEX_NAME",
-            s = quote_value(schema),
-            t = quote_value(table),
-        );
-        let result = conn.query_iter(&idx_sql).await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        let idx_rows: Vec<mysql_async::Row> = result
-            .collect_and_drop()
-            .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        // Query raw rows from information_schema.STATISTICS and group in Rust to avoid
+        // `GROUP_CONCAT(... ORDER BY ... SEPARATOR ...)` syntax incompatibilities on
+        // Apache Doris, SelectDB, and Databend. Degrade gracefully when STATISTICS is missing.
+        let idx_sql = mysql_indexes_sql(schema, table);
+        let idx_rows: Vec<mysql_async::Row> = match conn.query_iter(&idx_sql).await {
+            Ok(res) => match res.collect_and_drop().await {
+                Ok(rows) => rows,
+                Err(e) if is_missing_info_schema_view_error(&e.to_string()) => Vec::new(),
+                Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+            },
+            Err(e) if is_missing_info_schema_view_error(&e.to_string()) => Vec::new(),
+            Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+        };
 
-        let indexes: Vec<IndexDef> = idx_rows.iter().map(|r| {
-            let unique: bool = row_get::<i32, _>(r, "is_unique").unwrap_or(0) == 1
-                || row_get::<u8, _>(r, "is_unique").unwrap_or(0) == 1;
-            let cols_csv = get_str_by_name(r, "columns");
-            let column_defs = crate::db::native_ddl::build_index_column_defs(&cols_csv, &columns);
-            IndexDef {
-                name: get_str_by_name(r, "INDEX_NAME"),
-                columns: cols_csv,
-                unique,
-                method: get_str_by_name(r, "INDEX_TYPE"),
-                column_defs,
-                predicate: None,
-            }
-        }).collect();
+        let raw_idx_rows: Vec<RawMysqlIndexRow> = idx_rows
+            .iter()
+            .map(|r| RawMysqlIndexRow {
+                index_name: get_str_by_name(r, "INDEX_NAME"),
+                column_name: get_str_by_name(r, "COLUMN_NAME"),
+                seq_in_index: row_get_by_name::<i64>(r, "SEQ_IN_INDEX")
+                    .or_else(|| row_get_by_name::<u64>(r, "SEQ_IN_INDEX").and_then(|v| i64::try_from(v).ok()))
+                    .unwrap_or(0),
+                non_unique: row_get_by_name::<i64>(r, "NON_UNIQUE")
+                    .or_else(|| row_get_by_name::<u64>(r, "NON_UNIQUE").and_then(|v| i64::try_from(v).ok()))
+                    .unwrap_or(1),
+                index_type: get_str_by_name(r, "INDEX_TYPE"),
+            })
+            .collect();
+        let indexes: Vec<IndexDef> = group_mysql_index_rows(raw_idx_rows, &columns);
 
         // ---- foreign keys ----
-        // adapted from dbx list_foreign_keys (KEY_COLUMN_USAGE)
+        // adapted from dbx list_foreign_keys (KEY_COLUMN_USAGE + REFERENTIAL_CONSTRAINTS).
+        // Degrade gracefully when an analytical engine lacks these views.
         let fk_sql = format!(
             "SELECT kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, \
              kcu.REFERENCED_TABLE_SCHEMA, kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, \
@@ -1115,12 +1344,15 @@ impl MySqlDriver {
             s = quote_value(schema),
             t = quote_value(table),
         );
-        let result = conn.query_iter(&fk_sql).await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        let fk_rows: Vec<mysql_async::Row> = result
-            .collect_and_drop()
-            .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let fk_rows: Vec<mysql_async::Row> = match conn.query_iter(&fk_sql).await {
+            Ok(res) => match res.collect_and_drop().await {
+                Ok(rows) => rows,
+                Err(e) if is_missing_info_schema_view_error(&e.to_string()) => Vec::new(),
+                Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+            },
+            Err(e) if is_missing_info_schema_view_error(&e.to_string()) => Vec::new(),
+            Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+        };
 
         let fks: Vec<ForeignKeyDef> = fk_rows.iter().map(|r| {
             let ref_schema = get_str_by_name(r, "REFERENCED_TABLE_SCHEMA");
@@ -1140,10 +1372,15 @@ impl MySqlDriver {
         // ---- triggers ----
         // information_schema.TRIGGERS：按表过滤,带触发时机/事件用于展示。
         let trg_sql = mysql_triggers_sql(schema, table);
-        let trg_rows: Vec<mysql_async::Row> = conn.query_iter(&trg_sql).await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?
-            .collect_and_drop().await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let trg_rows: Vec<mysql_async::Row> = match conn.query_iter(&trg_sql).await {
+            Ok(res) => match res.collect_and_drop().await {
+                Ok(rows) => rows,
+                Err(e) if is_missing_info_schema_view_error(&e.to_string()) => Vec::new(),
+                Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+            },
+            Err(e) if is_missing_info_schema_view_error(&e.to_string()) => Vec::new(),
+            Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+        };
         let triggers: Vec<TriggerDef> = trg_rows.iter().map(|r| TriggerDef {
             name: get_str_by_name(r, "TRIGGER_NAME"),
             timing: get_opt_str_by_name(r, "ACTION_TIMING"),
@@ -1222,8 +1459,8 @@ impl MySqlDriver {
                                     name: get_str(r, 0),
                                     strategy: method,
                                     expression,
-                                    rows_estimate: row_get::<i64, _>(r, "TABLE_ROWS"),
-                                    size_bytes: row_get::<i64, _>(r, "DATA_LENGTH"),
+                                    rows_estimate: row_get_by_name::<i64>(r, "TABLE_ROWS"),
+                                    size_bytes: row_get_by_name::<i64>(r, "DATA_LENGTH"),
                                 }
                             })
                             .collect()
@@ -1286,12 +1523,19 @@ impl MySqlDriver {
               WHERE x.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND x.TABLE_NAME=k.TABLE_NAME AND x.CONSTRAINT_NAME=k.CONSTRAINT_NAME) \
              FROM information_schema.KEY_COLUMN_USAGE k WHERE k.TABLE_SCHEMA={s} AND k.REFERENCED_TABLE_NAME IS NOT NULL \
              ORDER BY k.TABLE_NAME,k.CONSTRAINT_NAME,k.ORDINAL_POSITION", s=quote_value(schema));
-        let result = conn.query_iter(&sql).await.map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        let rows: Vec<mysql_async::Row> = result.collect_and_drop().await.map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let rows: Vec<mysql_async::Row> = match conn.query_iter(&sql).await {
+            Ok(res) => match res.collect_and_drop().await {
+                Ok(rows) => rows,
+                Err(e) if is_missing_info_schema_view_error(&e.to_string()) => return Ok(Vec::new()),
+                Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+            },
+            Err(e) if is_missing_info_schema_view_error(&e.to_string()) => return Ok(Vec::new()),
+            Err(e) => return Err(DbError::QueryFailed(e.to_string())),
+        };
         Ok(ErRelation::complete_groups(rows.iter().map(|r| ErRelation {
             from:get_str(r,0),from_col:get_str(r,1),to:get_str(r,2),to_col:get_str(r,3),
             from_schema:Some(get_str(r,4)),to_schema:Some(get_str(r,5)),constraint_id:Some(get_str(r,6)),
-            ordinal:r.get::<u32,_>(7),column_count:r.get::<u32,_>(8),
+            ordinal:row_get::<u32,_>(r, 7),column_count:row_get::<u32,_>(r, 8),
         }).collect()))
     }
 }
@@ -1648,5 +1892,264 @@ mod comment_sql_tests {
     fn ob_table_comment_sql_selects_tab_comments() {
         let sql = ob_table_comment_sql("SCOTT", "EMP");
         assert!(sql.contains("ALL_TAB_COMMENTS"), "OB-Oracle 表注释 SQL 必须查 ALL_TAB_COMMENTS");
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawMysqlIndexRow {
+    index_name: String,
+    column_name: String,
+    seq_in_index: i64,
+    non_unique: i64,
+    index_type: String,
+}
+
+/// Raw per-column index query against `information_schema.STATISTICS` (no `GROUP_CONCAT`).
+fn mysql_indexes_sql(schema: &str, table: &str) -> String {
+    format!(
+        "SELECT INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX, NON_UNIQUE, INDEX_TYPE \
+         FROM information_schema.STATISTICS \
+         WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t} \
+         ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+        s = quote_value(schema),
+        t = quote_value(table),
+    )
+}
+
+/// Group raw `information_schema.STATISTICS` rows into `IndexDef`s in Rust,
+/// ordering columns by `SEQ_IN_INDEX` without relying on `GROUP_CONCAT(... SEPARATOR ...)`.
+fn group_mysql_index_rows(
+    mut rows: Vec<RawMysqlIndexRow>,
+    columns: &[crate::db::driver::ColumnDef],
+) -> Vec<crate::db::driver::IndexDef> {
+    use std::collections::BTreeMap;
+
+    rows.sort_by(|a, b| {
+        a.index_name
+            .cmp(&b.index_name)
+            .then_with(|| a.seq_in_index.cmp(&b.seq_in_index))
+    });
+
+    let mut grouped: BTreeMap<String, Vec<RawMysqlIndexRow>> = BTreeMap::new();
+    for row in rows {
+        if row.index_name.trim().is_empty() {
+            continue;
+        }
+        grouped.entry(row.index_name.clone()).or_default().push(row);
+    }
+
+    grouped
+        .into_iter()
+        .map(|(name, items)| {
+            let cols: Vec<String> = items
+                .iter()
+                .map(|r| r.column_name.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            let cols_csv = cols.join(", ");
+            let unique = items.iter().map(|r| r.non_unique).min().unwrap_or(1) == 0;
+            let method = items
+                .iter()
+                .map(|r| r.index_type.trim())
+                .find(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_string();
+            let column_defs = crate::db::native_ddl::build_index_column_defs(&cols_csv, columns);
+            crate::db::driver::IndexDef {
+                name,
+                columns: cols_csv,
+                unique,
+                method,
+                column_defs,
+                predicate: None,
+            }
+        })
+        .collect()
+}
+
+/// True when a MySQL-wire error indicates a missing/unsupported `information_schema` view
+/// (e.g. Databend `UnknownTable`), while preserving real permission/auth/transport errors.
+fn is_missing_info_schema_view_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("access denied")
+        || lower.contains("permission denied")
+        || lower.contains("command denied")
+        || lower.contains("privilege")
+        || lower.contains("lost connection")
+        || lower.contains("gone away")
+        || lower.contains("timed out")
+        || lower.contains("broken pipe")
+        || lower.contains("connection refused")
+    {
+        return false;
+    }
+    lower.contains("unknowntable")
+        || lower.contains("unknown table")
+        || lower.contains("doesn't exist")
+        || lower.contains("does not exist")
+        || lower.contains("not found")
+        || lower.contains("not supported")
+        || lower.contains("unsupported")
+        || lower.contains("not implemented")
+        || lower.contains("error 1109")
+        || lower.contains("error 1146")
+}
+
+/// Text-protocol engine lookup SQL for `ensure_atomic_table` (avoids `COM_STMT_PREPARE`).
+fn mysql_table_engine_sql(database: &str, table: &str) -> String {
+    format!(
+        "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t}",
+        s = quote_value(database),
+        t = quote_value(table),
+    )
+}
+
+/// Analytical MySQL-wire variants that reject or mishandle `COM_STMT_PREPARE` transactions.
+fn uses_text_protocol_transactions(profile: Option<&str>) -> bool {
+    profile.map(str::trim).is_some_and(|p| {
+        matches!(
+            p.to_ascii_lowercase().as_str(),
+            "databend" | "doris" | "selectdb" | "starrocks"
+        )
+    })
+}
+
+fn is_transactional_mysql_engine(engine: &str, profile: Option<&str>) -> bool {
+    match engine.trim().to_ascii_uppercase().as_str() {
+        "INNODB" | "NDB" | "NDBCLUSTER" | "ROCKSDB" => true,
+        // Databend's native MVCC transactional storage engine is FUSE.
+        "FUSE" => profile
+            .map(str::trim)
+            .is_some_and(|p| p.eq_ignore_ascii_case("databend")),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+    use crate::db::driver::{ColumnDef, ConnectArgs};
+    use crate::db::DatabaseType;
+
+    fn base_args() -> ConnectArgs {
+        ConnectArgs {
+            db_type: DatabaseType::Mysql,
+            host: "127.0.0.1".into(),
+            port: 3306,
+            user: "root".into(),
+            database: Some("testdb".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_mysql_opts_disables_prefer_socket_unless_explicitly_enabled() {
+        let default_opts = build_mysql_opts(&base_args()).expect("default opts");
+        assert!(
+            !default_opts.prefer_socket(),
+            "默认必须关闭 prefer_socket 以避免 TDSQL/StarRocks/Doris/SelectDB 握手 SELECT @@socket 报错"
+        );
+
+        let mut opt_true = base_args();
+        opt_true.options = Some("prefer_socket=true".into());
+        assert!(build_mysql_opts(&opt_true).unwrap().prefer_socket());
+
+        let mut opt_one = base_args();
+        opt_one.options = Some("tcp_nodelay=true&prefer_socket=1".into());
+        assert!(build_mysql_opts(&opt_one).unwrap().prefer_socket());
+
+        let mut opt_zero = base_args();
+        opt_zero.options = Some("prefer_socket=0".into());
+        assert!(!build_mysql_opts(&opt_zero).unwrap().prefer_socket());
+
+        let mut opt_false = base_args();
+        opt_false.options = Some("prefer_socket=false".into());
+        assert!(!build_mysql_opts(&opt_false).unwrap().prefer_socket());
+    }
+
+    #[test]
+    fn find_col_index_ci_matches_lowercase_databend_and_uppercase_mysql_columns() {
+        let databend_cols = ["table_name", "table_type", "column_name", "IS_PK"];
+        assert_eq!(find_col_index_ci(&databend_cols, "TABLE_NAME"), Some(0));
+        assert_eq!(find_col_index_ci(&databend_cols, "TABLE_TYPE"), Some(1));
+        assert_eq!(find_col_index_ci(&databend_cols, "COLUMN_NAME"), Some(2));
+        assert_eq!(find_col_index_ci(&databend_cols, "is_pk"), Some(3));
+        assert_eq!(find_col_index_ci(&databend_cols, "missing"), None);
+    }
+
+    #[test]
+    fn mysql_indexes_sql_avoids_group_concat_and_groups_rows_in_rust() {
+        let sql = mysql_indexes_sql("app", "orders");
+        assert!(
+            !sql.to_ascii_uppercase().contains("GROUP_CONCAT"),
+            "索引 SQL 不得含 GROUP_CONCAT: {sql}"
+        );
+        assert!(
+            !sql.to_ascii_uppercase().contains("SEPARATOR"),
+            "索引 SQL 不得含 SEPARATOR: {sql}"
+        );
+        assert!(sql.contains("information_schema.STATISTICS"), "{sql}");
+
+        let cols = vec![
+            ColumnDef { name: "id".into(), type_name: "bigint".into(), nullable: false, default: None, key: "PK".into(), comment: String::new() },
+            ColumnDef { name: "org_id".into(), type_name: "bigint".into(), nullable: false, default: None, key: String::new(), comment: String::new() },
+            ColumnDef { name: "created_at".into(), type_name: "datetime".into(), nullable: true, default: None, key: String::new(), comment: String::new() },
+        ];
+        let grouped = group_mysql_index_rows(
+            vec![
+                RawMysqlIndexRow { index_name: "idx_org_ts".into(), column_name: "created_at".into(), seq_in_index: 2, non_unique: 1, index_type: "BTREE".into() },
+                RawMysqlIndexRow { index_name: "PRIMARY".into(), column_name: "id".into(), seq_in_index: 1, non_unique: 0, index_type: "BTREE".into() },
+                RawMysqlIndexRow { index_name: "idx_org_ts".into(), column_name: "org_id".into(), seq_in_index: 1, non_unique: 1, index_type: "BTREE".into() },
+            ],
+            &cols,
+        );
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].name, "PRIMARY");
+        assert!(grouped[0].unique);
+        assert_eq!(grouped[0].columns, "id");
+        assert_eq!(grouped[1].name, "idx_org_ts");
+        assert!(!grouped[1].unique);
+        assert_eq!(grouped[1].columns, "org_id, created_at");
+        assert_eq!(grouped[1].method, "BTREE");
+    }
+
+    #[test]
+    fn missing_info_schema_view_error_degrades_only_unknown_or_unsupported() {
+        for err in [
+            r#"ERROR 1105 (HY000): UnknownTable: Unknown table "default"."information_schema".routines"#,
+            "ERROR 1109 (42S02): Unknown table 'REFERENTIAL_CONSTRAINTS' in information_schema",
+            "ERROR 1146 (42S02): Table 'information_schema.TRIGGERS' doesn't exist",
+            "Feature not supported in Databend",
+        ] {
+            assert!(is_missing_info_schema_view_error(err), "should degrade for: {err}");
+        }
+        for err in [
+            "ERROR 1045 (28000): Access denied for user 'u'@'%'",
+            "ERROR 1142 (42000): SELECT command denied to user 'u'@'%' for table 'ROUTINES'",
+            "Lost connection to MySQL server during query",
+            "Connection timed out",
+        ] {
+            assert!(!is_missing_info_schema_view_error(err), "must NOT swallow real error: {err}");
+        }
+    }
+
+    #[test]
+    fn mysql_table_engine_sql_uses_text_protocol_and_olap_tx_profile_detection() {
+        let sql = mysql_table_engine_sql("app", "o'connor");
+        assert!(!sql.contains('?'), "不得使用二进制预处理占位符 ?: {sql}");
+        assert!(sql.contains("information_schema.TABLES"), "{sql}");
+        assert!(sql.contains("o''connor") || sql.contains(r"o\'connor"), "{sql}");
+
+        for p in ["databend", "doris", "selectdb", "starrocks", "Databend"] {
+            assert!(uses_text_protocol_transactions(Some(p)), "{p} must use text protocol tx");
+        }
+        for p in [None, Some("mysql"), Some("mariadb"), Some("tidb"), Some("tdsql")] {
+            assert!(!uses_text_protocol_transactions(p), "{p:?} keeps standard MySQL tx");
+        }
+        assert!(is_transactional_mysql_engine("InnoDB", None));
+        assert!(is_transactional_mysql_engine("FUSE", Some("databend")));
+        assert!(!is_transactional_mysql_engine("Doris", Some("doris")));
+        assert!(!is_transactional_mysql_engine("StarRocks", Some("starrocks")));
+        assert!(!is_transactional_mysql_engine("MyISAM", None));
     }
 }

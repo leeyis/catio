@@ -973,7 +973,7 @@ pub async fn db_query_page(conn_id: String, sql: String, limit: u32, offset: u32
 pub async fn db_explain(conn_id: String, sql: String, default_namespace: Option<String>, query_session_id: Option<String>,
     mgr: tauri::State<'_, ConnManager>) -> Result<QueryResult, DbError> {
     let drv = mgr.get(&conn_id).await.ok_or_else(|| DbError::NotFound(conn_id.clone()))?;
-    let built = query_explain_sql::build_explain_sql(drv.db_type(), &sql);
+    let built = query_explain_sql::build_explain_sql_for_profile(drv.db_type(), drv.driver_profile(), &sql);
     match built.sql {
         // 真机缺陷修复:必须沿用选中的 schema/库(default_namespace)执行 EXPLAIN,否则落
         // 连接默认库,对未限定库名的查询报「默认库.表 不存在」(与普通 db_query 一致)。

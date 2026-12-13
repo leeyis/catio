@@ -820,7 +820,404 @@ pub fn validate_read_only_init_statement(dialect: SqlDialect, stmt: &str) -> Res
     }
 }
 
+const CYPHER_HIGH_RISK_KEYWORDS: &[&str] = &[
+    "DELETE",
+    "DETACH",
+    "NODETACH",
+    "DROP",
+    "CALL",
+    "LOAD",
+    "GRANT",
+    "DENY",
+    "REVOKE",
+    "TERMINATE",
+    "STOP",
+    "DEALLOCATE",
+    "TRUNCATE",
+    "EXEC",
+    "EXECUTE",
+];
+
+const CYPHER_DDL_KEYWORDS: &[&str] = &["CREATE", "ALTER", "RENAME"];
+
+const CYPHER_WRITE_KEYWORDS: &[&str] = &[
+    "MERGE",
+    "SET",
+    "REMOVE",
+    "FOREACH",
+    "INSERT",
+    "UPDATE",
+    "IMPORT",
+    "COPY",
+    "START",
+    "ENABLE",
+    "DISABLE",
+    "REALLOCATE",
+    "PROFILE",
+];
+
+/// Detect if a statement begins (after whitespace / Cypher `//` / `/* */` comments) with a
+/// Cypher read-query starter (`MATCH`, `OPTIONAL`, `RETURN`, `UNWIND`) or a Cypher `//` comment.
+fn is_cypher_candidate(stmt: &str) -> bool {
+    let chars: Vec<char> = stmt.chars().collect();
+    let mut i = 0usize;
+    let mut saw_slash_comment = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '/' && next == Some('/') {
+            saw_slash_comment = true;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            let third = chars.get(i + 2).copied();
+            let fourth = chars.get(i + 3).copied();
+            if third == Some('!') || (third == Some('M') && fourth == Some('!')) {
+                return false;
+            }
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            if i + 1 >= chars.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            return matches!(
+                word.to_ascii_uppercase().as_str(),
+                "MATCH" | "OPTIONAL" | "RETURN" | "UNWIND"
+            ) || saw_slash_comment;
+        }
+        return saw_slash_comment;
+    }
+    saw_slash_comment
+}
+
+/// Dedicated Cypher lexer: recognizes `//` line comments and `/* ... */` block comments,
+/// treats `--` as graph pattern punctuation (NEVER a comment, preventing `--` bypasses),
+/// skips single/double-quoted string literals with backslash escapes, emits backtick
+/// identifiers as `QuotedIdent`, and enforces balanced `()`, `[]`, `{}` delimiters fail-closed.
+fn tokenize_cypher_keywords(stmt: &str) -> Result<Vec<LexToken>, &'static str> {
+    let chars: Vec<char> = stmt.chars().collect();
+    let mut i = 0usize;
+    let mut delim_stack: Vec<char> = Vec::new();
+    let mut tokens = Vec::new();
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // Cypher `//` line comment
+        if ch == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment (reject MySQL executable comments fail-closed)
+        if ch == '/' && next == Some('*') {
+            let third = chars.get(i + 2).copied();
+            let fourth = chars.get(i + 3).copied();
+            if third == Some('!') || (third == Some('M') && fourth == Some('!')) {
+                return Err("executable comment in Cypher is blocked (fail-closed)");
+            }
+            i += 2;
+            let mut closed = false;
+            while i + 1 < chars.len() {
+                if chars[i] == '*' && chars[i + 1] == '/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unclosed Cypher block comment (fail-closed)");
+            }
+            continue;
+        }
+
+        // Cypher string literals ('...' or "...") with backslash escape support
+        if matches!(ch, '\'' | '"') {
+            let quote = ch;
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    if i + 1 >= chars.len() {
+                        return Err("unclosed Cypher string literal (fail-closed)");
+                    }
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unclosed Cypher string literal (fail-closed)");
+            }
+            continue;
+        }
+
+        // Backtick-quoted Cypher identifier (`...`, doubled backtick escapes literal backtick)
+        if ch == '`' {
+            i += 1;
+            let mut content = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '`' {
+                    i += 1;
+                    if i < chars.len() && chars[i] == '`' {
+                        content.push('`');
+                        i += 1;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                content.push(chars[i]);
+                i += 1;
+            }
+            if !closed {
+                return Err("unclosed Cypher backtick identifier (fail-closed)");
+            }
+            tokens.push(LexToken {
+                upper: content.to_ascii_uppercase(),
+                depth: delim_stack.len(),
+                kind: TokenKind::QuotedIdent,
+            });
+            continue;
+        }
+
+        let depth = delim_stack.len();
+        match ch {
+            '(' | '[' | '{' => {
+                let kind = if ch == '(' { TokenKind::LParen } else { TokenKind::OtherPunct };
+                tokens.push(LexToken { upper: ch.to_string(), depth, kind });
+                delim_stack.push(ch);
+                i += 1;
+                continue;
+            }
+            ')' | ']' | '}' => {
+                let expected = match ch {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                if delim_stack.pop() != Some(expected) {
+                    return Err("unbalanced Cypher delimiter (fail-closed)");
+                }
+                let kind = if ch == ')' { TokenKind::RParen } else { TokenKind::OtherPunct };
+                tokens.push(LexToken {
+                    upper: ch.to_string(),
+                    depth: delim_stack.len(),
+                    kind,
+                });
+                i += 1;
+                continue;
+            }
+            '=' => {
+                tokens.push(LexToken { upper: "=".into(), depth, kind: TokenKind::Assign });
+                i += 1;
+                continue;
+            }
+            '.' => {
+                tokens.push(LexToken { upper: ".".into(), depth, kind: TokenKind::Dot });
+                i += 1;
+                continue;
+            }
+            ',' => {
+                tokens.push(LexToken { upper: ",".into(), depth, kind: TokenKind::Comma });
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            tokens.push(LexToken {
+                upper: word.to_ascii_uppercase(),
+                depth,
+                kind: TokenKind::Word,
+            });
+            continue;
+        }
+
+        tokens.push(LexToken {
+            upper: ch.to_string(),
+            depth,
+            kind: TokenKind::OtherPunct,
+        });
+        i += 1;
+    }
+
+    if !delim_stack.is_empty() {
+        return Err("unbalanced Cypher delimiter (fail-closed)");
+    }
+    Ok(tokens)
+}
+
+/// Fail-closed classifier for Cypher statements (Neo4j JDBC).
+/// Permits ONLY statements starting with `MATCH`, `OPTIONAL MATCH`, `RETURN`, or `UNWIND`
+/// that contain a top-level `RETURN` clause and ZERO mutating/DDL/side-effect keywords.
+fn classify_cypher_statement(stmt: &str) -> SqlRiskAssessment {
+    let mut tokens = match tokenize_cypher_keywords(stmt) {
+        Ok(t) => t,
+        Err(reason) => return SqlRiskAssessment::high_risk(1, false, reason),
+    };
+
+    while tokens
+        .last()
+        .is_some_and(|t| t.kind == TokenKind::OtherPunct && t.upper == ";")
+    {
+        tokens.pop();
+    }
+    if tokens
+        .iter()
+        .any(|t| t.kind == TokenKind::OtherPunct && t.upper == ";")
+    {
+        return SqlRiskAssessment::high_risk(
+            1,
+            false,
+            "multi-statement Cypher input is blocked (fail-closed)",
+        );
+    }
+
+    if tokens.is_empty() {
+        return SqlRiskAssessment::read_only(0, "empty or comment-only Cypher");
+    }
+
+    // Check every token for write / DDL / side-effect keywords first (skipping property
+    // accesses after `.` and aliases after `AS`; whole-word token match prevents false
+    // positives on identifiers like `created_at` or `offset`).
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind != TokenKind::Word {
+            continue;
+        }
+        let prev = idx.checked_sub(1).and_then(|p| tokens.get(p));
+        if matches!(prev.map(|t| t.kind), Some(TokenKind::Dot)) {
+            continue;
+        }
+        if prev.is_some_and(|t| t.kind == TokenKind::Word && t.upper == "AS") {
+            continue;
+        }
+        let w = tok.upper.as_str();
+        if CYPHER_HIGH_RISK_KEYWORDS.contains(&w) {
+            return SqlRiskAssessment::high_risk(
+                1,
+                matches!(w, "DROP" | "TRUNCATE"),
+                format!("Cypher statement contains high-risk or side-effect keyword {w}"),
+            );
+        }
+        if CYPHER_DDL_KEYWORDS.contains(&w) {
+            return SqlRiskAssessment::ddl(
+                1,
+                false,
+                format!("Cypher statement contains write/DDL keyword {w}"),
+            );
+        }
+        if CYPHER_WRITE_KEYWORDS.contains(&w) {
+            return SqlRiskAssessment::safe_write(
+                1,
+                format!("Cypher statement contains mutating keyword {w}"),
+            );
+        }
+    }
+
+    // Require an explicit read-only Cypher starting clause.
+    let first = &tokens[0];
+    if first.kind != TokenKind::Word {
+        return SqlRiskAssessment::high_risk(
+            1,
+            false,
+            "unrecognized leading token in Cypher statement (fail-closed)",
+        );
+    }
+    let starter = match first.upper.as_str() {
+        "MATCH" => "MATCH",
+        "RETURN" => "RETURN",
+        "UNWIND" => "UNWIND",
+        "OPTIONAL" => {
+            if tokens
+                .get(1)
+                .is_some_and(|t| t.kind == TokenKind::Word && t.upper == "MATCH")
+            {
+                "OPTIONAL MATCH"
+            } else {
+                return SqlRiskAssessment::high_risk(
+                    1,
+                    false,
+                    "OPTIONAL must be followed by MATCH in read-only Cypher (fail-closed)",
+                );
+            }
+        }
+        other => {
+            return SqlRiskAssessment::high_risk(
+                1,
+                false,
+                format!("unrecognized Cypher verb '{other}' (fail-closed)"),
+            );
+        }
+    };
+
+    // Must contain a genuine top-level RETURN clause (not `.return` or `AS return`).
+    let has_return = tokens.iter().enumerate().any(|(idx, tok)| {
+        if tok.kind != TokenKind::Word || tok.depth != 0 || tok.upper != "RETURN" {
+            return false;
+        }
+        let prev = idx.checked_sub(1).and_then(|p| tokens.get(p));
+        !matches!(prev.map(|t| t.kind), Some(TokenKind::Dot))
+            && !prev.is_some_and(|t| t.kind == TokenKind::Word && t.upper == "AS")
+    });
+    if !has_return {
+        return SqlRiskAssessment::high_risk(
+            1,
+            false,
+            "Cypher read-only query must contain a RETURN clause (fail-closed)",
+        );
+    }
+
+    SqlRiskAssessment::read_only(1, format!("read-only Cypher {starter} query"))
+}
+
 fn classify_single_statement(stmt: &str, options: SqlParsingOptions) -> SqlRiskAssessment {
+    if is_cypher_candidate(stmt) {
+        return classify_cypher_statement(stmt);
+    }
     let tokens = match tokenize_sql_keywords(stmt, options) {
         Ok(t) => t,
         Err(reason) => return SqlRiskAssessment::high_risk(1, false, reason),
@@ -1252,6 +1649,56 @@ mod tests {
         ] {
             let r = classify_sql_risk(db, sql);
             assert!(!r.is_read_only, "expected non-ReadOnly for {db:?} `{sql}`, got {r:?}");
+        }
+    }
+
+    #[test]
+    fn classifies_read_only_cypher_and_blocks_cypher_writes() {
+        for cypher in [
+            "MATCH (n) RETURN n LIMIT 10",
+            "OPTIONAL MATCH (n:User {note: 'CREATE DELETE SET REMOVE'}) RETURN n.created_at, n.offset LIMIT 5",
+            "RETURN 1 AS one",
+            "UNWIND [1, 2, 3] AS x RETURN x",
+            "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.created_at > '2024-01-01' RETURN a.name, b.name ORDER BY a.offset LIMIT 10",
+            "MATCH (a)--(b) RETURN a, b",
+            "// read-only graph lookup\nMATCH (n:Movie) WHERE n.title = \"DROP TABLE\" RETURN n.title, n.set, n.delete LIMIT 5",
+            "MATCH (a) RETURN a UNION MATCH (b) RETURN b",
+        ] {
+            let r = classify_sql_risk(DatabaseType::Jdbc, cypher);
+            assert!(r.is_read_only, "expected ReadOnly Cypher for `{cypher}`, got {r:?}");
+            assert_eq!(r.level, SqlRiskLevel::ReadOnly, "for `{cypher}`");
+        }
+
+        for cypher in [
+            "CREATE (n:Test {name: 'x'})",
+            "CREATE (n:Test) RETURN n",
+            "MERGE (n:Test {id: 1}) RETURN n",
+            "MATCH (n) DETACH DELETE n",
+            "MATCH (n) DETACH DELETE n RETURN count(n)",
+            "MATCH (n) DELETE n RETURN n",
+            "MATCH (n) SET n.a = 1",
+            "MATCH (n) SET n.a = 1 RETURN n",
+            "MATCH (n) SET n:Admin RETURN n",
+            "MATCH (n) REMOVE n.a RETURN n",
+            "MATCH (n) CREATE (m:X) RETURN m",
+            "MATCH (n) MERGE (m:X) RETURN m",
+            "MATCH (n) DROP INDEX idx_n RETURN n",
+            "CALL dbms.components() YIELD name RETURN name",
+            "MATCH (n) CALL { WITH n DELETE n } RETURN n",
+            "LOAD CSV FROM 'file:///etc/passwd' AS row RETURN row",
+            "MATCH (n) LOAD CSV FROM 'http://evil' AS row RETURN row",
+            "UNWIND [1, 2] AS x FOREACH (i IN [x] | SET x.v = i) RETURN x",
+            "MATCH (a)-->(b) DELETE a RETURN a",
+            "MATCH (a) RETURN a\nUNION\nMATCH (b)-->(c) DELETE b RETURN b",
+            "MATCH (n) // RETURN n\nDELETE n",
+            "MATCH (n)",
+            "MATCH (n) WHERE n.return = 1",
+            "OPTIONAL SELECT 1",
+            "MATCH (n) RETURN n; CREATE (m:Evil)",
+            "MATCH (n) RETURN 'unterminated",
+        ] {
+            let r = classify_sql_risk(DatabaseType::Jdbc, cypher);
+            assert!(!r.is_read_only, "expected Cypher write/unsafe to be blocked for `{cypher}`, got {r:?}");
         }
     }
 }

@@ -298,6 +298,49 @@ async fn guarded_driver_blocks_non_sql_writes_for_redis_mongo_and_elasticsearch(
 }
 
 #[tokio::test]
+async fn guarded_driver_allows_read_only_cypher_and_blocks_cypher_writes() {
+    let safety = ConnectionSafetyState::new(
+        "ro-neo4j".into(),
+        ConnectionSafetyConfig {
+            read_only: true,
+            is_production: true,
+            ..Default::default()
+        },
+    );
+    let guarded = GuardedDriver::new(Arc::new(StubNonSqlDriver { db: DatabaseType::Jdbc }), safety);
+
+    for read in [
+        "MATCH (n) RETURN n LIMIT 10",
+        "OPTIONAL MATCH (n:User) WHERE n.created_at > '2024-01-01' RETURN n.offset LIMIT 5",
+        "RETURN 1 AS ok",
+        "UNWIND [1, 2, 3] AS x RETURN x",
+    ] {
+        guarded
+            .query(read, 10)
+            .await
+            .unwrap_or_else(|e| panic!("read-only Cypher `{read}` must be allowed, got {e:?}"));
+    }
+
+    for write in [
+        "CREATE (n:Test {name: 'x'})",
+        "MATCH (n) DETACH DELETE n",
+        "MATCH (n) SET n.a = 1",
+        "MATCH (n) REMOVE n.a RETURN n",
+        "CALL dbms.components() YIELD name RETURN name",
+        "LOAD CSV FROM 'file:///etc/passwd' AS row RETURN row",
+    ] {
+        let err = guarded
+            .query(write, 10)
+            .await
+            .expect_err(&format!("mutating Cypher `{write}` must be blocked"));
+        assert!(
+            matches!(err, DbError::ReadOnlyBlocked { .. }),
+            "mutating Cypher `{write}` expected ReadOnlyBlocked, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn web_server_all_write_routes_enforce_read_only_gate() {
     let base = start_web().await;
     let admin = jar();
