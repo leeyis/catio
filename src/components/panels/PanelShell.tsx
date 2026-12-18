@@ -23,7 +23,7 @@ export function PanelShell({ icon, title, sub, onClose, children, actions }: Pan
             {sub && <span className="ell" style={{ fontSize: 11, color: 'var(--text-faint)' }}>{sub}</span>}
           </div>
         </div>
-        <div className="row gap4">{actions}<IconBtn name="x" size={15} variant="bare" onClick={onClose} /></div>
+        <div className="row gap4" style={{ flex: 'none' }}>{actions}<IconBtn name="x" size={15} variant="bare" onClick={onClose} /></div>
       </div>
       {children}
     </div>

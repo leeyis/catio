@@ -126,8 +126,8 @@ function UserMessage({ text, busy, onAskAgain }: UserMessageProps) {
   const canAskAgain = !!onAskAgain && !busy
 
   return (
-    <div className="col" style={{ alignSelf: 'flex-end', alignItems: 'flex-end', maxWidth: '88%', gap: 3 }}>
-      <div style={{ background: 'var(--accent-primary)', color: 'var(--on-accent)', padding: '9px 12px', borderRadius: '14px 14px 4px 14px', fontSize: 13, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
+    <div className="col" style={{ alignSelf: 'flex-end', alignItems: 'flex-end', maxWidth: '88%', minWidth: 0, gap: 3 }}>
+      <div style={{ maxWidth: '100%', minWidth: 0, background: 'var(--accent-primary)', color: 'var(--on-accent)', padding: '9px 12px', borderRadius: '14px 14px 4px 14px', fontSize: 13, lineHeight: 1.5, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
         {text}
       </div>
       <div className="row gap4" style={{ paddingRight: 2 }}>
@@ -196,7 +196,7 @@ function BlockCode({ lang, code, mode, conn, onInsert }: BlockCodeProps) {
   }
 
   return (
-    <div className="col" style={{ border: '1px solid var(--border-hairline)', borderRadius: 12, overflow: 'hidden', background: 'var(--surface-card)' }}>
+    <div className="col" style={{ minWidth: 0, maxWidth: '100%', border: '1px solid var(--border-hairline)', borderRadius: 12, overflow: 'hidden', background: 'var(--surface-card)' }}>
       <div className="row gap6" style={{ padding: '6px 8px 6px 10px', background: 'var(--surface-subtle)', borderBottom: '1px solid var(--border-hairline)' }}>
         <span className="dot" style={{ background: tone }} />
         <Icon name={isSqlBlock ? 'database' : 'terminal'} size={12} style={{ color: tone }} />
@@ -213,7 +213,7 @@ function BlockCode({ lang, code, mode, conn, onInsert }: BlockCodeProps) {
           <Icon name="play" size={13} />
         </button>
       </div>
-      <pre className="mono" style={{ margin: 0, padding: '9px 10px', fontSize: 11.5, lineHeight: 1.55, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', background: 'var(--surface-subtle)', overflowX: 'auto' }}
+      <pre className="mono" style={{ margin: 0, padding: '9px 10px', fontSize: 11.5, lineHeight: 1.55, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', background: 'var(--surface-subtle)', overflowX: 'auto' }}
         dangerouslySetInnerHTML={{ __html: isSqlBlock ? highlightSQL(code) : shellHL(code) }} />
       {gate && (
         <ConfirmModal
@@ -265,7 +265,7 @@ function makeComponents(mode: 'sql' | 'shell', conn?: Connection, onInsert?: (co
       }
       const code = String(children).replace(/\n$/, '')
       if (['md', 'markdown', 'text', 'plaintext'].includes(lang.toLowerCase())) {
-        return <pre className="mono" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', padding: 10, background: 'var(--surface-subtle)', color: 'var(--text-secondary)', fontSize: 12 }}>{code}</pre>
+        return <pre className="mono" style={{ minWidth: 0, maxWidth: '100%', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', padding: 10, background: 'var(--surface-subtle)', color: 'var(--text-secondary)', fontSize: 12 }}>{code}</pre>
       }
       return <BlockCode lang={lang} code={code} mode={mode} conn={conn} onInsert={onInsert} canInsert={canInsert} />
     },
@@ -323,8 +323,8 @@ function makeComponents(mode: 'sql' | 'shell', conn?: Connection, onInsert?: (co
     // ---- Tables (GFM) ----
     table({ children }) {
       return (
-        <div style={{ overflowX: 'auto', margin: '6px 0' }}>
-          <table style={{ borderCollapse: 'collapse', fontSize: 12, width: '100%', color: 'var(--text-secondary)' }}>{children}</table>
+        <div className="scrollon" style={{ overflowX: 'auto', maxWidth: '100%', minWidth: 0, margin: '6px 0' }}>
+          <table style={{ borderCollapse: 'collapse', fontSize: 12, width: '100%', color: 'var(--text-secondary)', overflowWrap: 'normal' }}>{children}</table>
         </div>
       )
     },
@@ -345,6 +345,10 @@ function makeComponents(mode: 'sql' | 'shell', conn?: Connection, onInsert?: (co
           {children}
         </blockquote>
       )
+    },
+    // ---- Images ----
+    img({ src, alt }) {
+      return <img src={src} alt={alt ?? ''} style={{ maxWidth: '100%', height: 'auto', display: 'block', borderRadius: 6 }} />
     },
     // ---- HR ----
     hr() {
@@ -411,7 +415,7 @@ function ThinkingBlock({ content, isThinking, components }: ThinkingBlockProps) 
   const label = t(isThinking ? 'panels.agentThinking' : 'panels.agentThought')
   return (
     <details open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}
-      style={{ width: '100%', border: '1px solid var(--border-hairline-alt)', borderRadius: 12, background: 'var(--surface-subtle)', overflow: 'hidden' }}>
+      style={{ width: '100%', minWidth: 0, border: '1px solid var(--border-hairline-alt)', borderRadius: 12, background: 'var(--surface-subtle)', overflow: 'hidden' }}>
       <summary title={label}
         style={{ width: '100%', minHeight: 38, display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', border: 'none', background: 'transparent', color: 'var(--text-tertiary)', cursor: 'pointer', textAlign: 'left' }}>
         <Icon name={isThinking ? 'loader' : 'sparkles'} size={13}
@@ -421,7 +425,7 @@ function ThinkingBlock({ content, isThinking, components }: ThinkingBlockProps) 
           style={{ flex: 'none', color: 'var(--text-faint)', transition: 'transform .15s', transform: expanded ? 'rotate(180deg)' : 'none' }} />
       </summary>
       <div ref={contentRef} onWheel={() => { if (isThinking) autoScrollRef.current = false }}
-        style={{ maxHeight: 180, overflowY: 'auto', padding: '2px 10px 9px', borderTop: '1px solid var(--border-hairline)', background: 'var(--surface-card)' }}>
+        style={{ maxHeight: 180, overflowY: 'auto', minWidth: 0, overflowWrap: 'anywhere', padding: '2px 10px 9px', borderTop: '1px solid var(--border-hairline)', background: 'var(--surface-card)' }}>
         {content && <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>{content}</ReactMarkdown>}
       </div>
     </details>
@@ -438,7 +442,7 @@ function AssistantMessage({ text, mode, conn, onInsert, canInsert, isStreaming =
   )
   const parts = splitReasoning(text, isStreaming)
   return (
-    <div className="col gap4" style={{ maxWidth: '94%' }}>
+    <div className="col gap4" style={{ maxWidth: '94%', minWidth: 0, overflowWrap: 'anywhere' }}>
       {parts.hasReasoning && (parts.reasoning || parts.isThinking) && (
         <ThinkingBlock content={parts.reasoning} isThinking={parts.isThinking} components={components} />
       )}
@@ -936,13 +940,13 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
       ) : (
         <>
       {/* scope banner — strictly follows the active workbench tab */}
-      <div className="row gap8" style={{ padding: '8px 12px', borderBottom: '1px solid var(--border-hairline)' }}>
+      <div className="row gap8" style={{ padding: '8px 12px', borderBottom: '1px solid var(--border-hairline)', minWidth: 0 }}>
         <span className="chip" style={{ background: `color-mix(in srgb, ${accent} 15%, transparent)`, color: accent, fontWeight: 600 }}>
           <Icon name={isSql ? 'database' : 'terminal'} size={11} /> {isSql ? t('panels.sqlMode') : t('panels.shellMode')}
         </span>
-        <span className="row gap5" style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
-          <Icon name="link" size={11} style={{ color: 'var(--text-faint)' }} />
-          <span>{t('panels.followActiveTab', { target })}</span>
+        <span className="row gap5" style={{ fontSize: 11.5, color: 'var(--text-tertiary)', minWidth: 0 }}>
+          <Icon name="link" size={11} style={{ color: 'var(--text-faint)', flex: 'none' }} />
+          <span className="ell" title={t('panels.followActiveTab', { target })}>{t('panels.followActiveTab', { target })}</span>
         </span>
       </div>
       {/* message area */}
@@ -986,7 +990,7 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
           <button className="btn btn-primary sm" onClick={() => onOpenSettings?.()}><Icon name="settings" size={14} /> {t('panels.agentConfigure')}</button>
         </div>
       ) : (
-        <div ref={scrollRef} className="grow" style={{ overflowY: 'auto', padding: '14px 12px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div ref={scrollRef} className="grow" style={{ overflowY: 'auto', overflowX: 'hidden', padding: '14px 12px', display: 'flex', flexDirection: 'column', gap: 14 }}>
           {msgs.length === 0 && recentBatch.items.length > 0 && (
             <div className="col gap8">
               <div className="row" style={{ justifyContent: 'space-between', padding: '0 2px' }}>
@@ -1051,7 +1055,7 @@ export function AIPanel({ visible = true, contextKey, onClose, mode = 'sql', con
               const tools = isAsst ? (toolCalls ?? []).filter(c => c.afterMsg === ai) : []
               if (isAsst) ai += 1
               return (
-                <div key={i} className="col" style={{ gap: 10 }}>
+                <div key={i} className="col" style={{ gap: 10, minWidth: 0 }}>
                   {m.role === 'user'
                     ? <UserMessage text={m.content} busy={busy || preparing}
                         onAskAgain={onSend ? text => onSend(text, { hasSelection: false }) : undefined} />

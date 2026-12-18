@@ -496,4 +496,99 @@ describe('AIPanel controlled conversation view', () => {
     )
     expect(screen.queryByText(/本机工作目录/)).toBeNull()
   })
+
+  it('constrains and wraps long unbroken paths in user bubbles, assistant markdown, and code blocks', () => {
+    const longPath = '/home/lululemon/Desktop/xagent_3.0.11_amd64.deb'
+    const userPrompt = `帮我安装 ${longPath}`
+    const assistantReply = [
+      `<think>Inspect ${longPath}</think>`,
+      '',
+      `先确认安装包 \`${longPath}\` 是否存在：`,
+      '',
+      '```sh',
+      `ls -lh ${longPath}`,
+      '```',
+      '',
+      '```text',
+      `report:${longPath}`,
+      '```',
+      '',
+      '| Command | File | Status |',
+      '| --- | --- | --- |',
+      `| \`dpkg\` | \`${longPath}\` | ready |`,
+    ].join('\n')
+
+    const { container } = wrap(
+      <AIPanel onClose={() => {}} mode="shell" conn={hostConn} attachment={null} onClearAttachment={() => {}}
+        conversation={conv([
+          { role: 'user', content: userPrompt },
+          { role: 'assistant', content: assistantReply },
+        ])} />,
+    )
+
+    const userBubble = screen.getByText(userPrompt)
+    expect(userBubble.style.maxWidth).toBe('100%')
+    expect(userBubble.style.minWidth).toBe('0')
+    expect(userBubble.style.whiteSpace).toBe('pre-wrap')
+    expect(userBubble.style.overflowWrap).toBe('anywhere')
+
+    const userWrap = userBubble.parentElement as HTMLElement
+    expect(userWrap.style.maxWidth).toBe('88%')
+    expect(userWrap.style.minWidth).toBe('0')
+
+    const msgRow = userWrap.parentElement as HTMLElement
+    expect(msgRow.style.minWidth).toBe('0')
+
+    const scrollArea = msgRow.parentElement as HTMLElement
+    expect(scrollArea.style.overflowY).toBe('auto')
+    expect(scrollArea.style.overflowX).toBe('hidden')
+
+    const scopeTarget = screen.getByText(`跟随激活标签 · ${hostConn.name}`)
+    expect(scopeTarget).toHaveClass('ell')
+    expect((scopeTarget.parentElement as HTMLElement).style.minWidth).toBe('0')
+    expect((scopeTarget.parentElement?.parentElement as HTMLElement).style.minWidth).toBe('0')
+
+    // Inline code inherits overflow-wrap from its container (anywhere in prose, normal inside GFM tables).
+    const proseInlineCode = container.querySelector('p code') as HTMLElement
+    expect(proseInlineCode).not.toBeNull()
+    expect(proseInlineCode.style.overflowWrap).toBe('')
+
+    const preNodes = Array.from(container.querySelectorAll('pre'))
+    expect(preNodes).toHaveLength(2)
+    const [shellPre, plainPre] = preNodes
+    expect(shellPre.style.whiteSpace).toBe('pre-wrap')
+    expect(shellPre.style.overflowWrap).toBe('anywhere')
+    const codeCard = shellPre.parentElement as HTMLElement
+    expect(codeCard.style.minWidth).toBe('0')
+    expect(codeCard.style.maxWidth).toBe('100%')
+
+    expect(plainPre.style.minWidth).toBe('0')
+    expect(plainPre.style.maxWidth).toBe('100%')
+    expect(plainPre.style.whiteSpace).toBe('pre-wrap')
+    expect(plainPre.style.overflowWrap).toBe('anywhere')
+
+    const table = container.querySelector('table') as HTMLElement
+    expect(table).not.toBeNull()
+    expect(table.style.overflowWrap).toBe('normal')
+    const tableInlineCode = table.querySelector('code') as HTMLElement
+    expect(tableInlineCode).not.toBeNull()
+    expect(tableInlineCode.style.overflowWrap).toBe('')
+    const tableWrap = table.parentElement as HTMLElement
+    expect(tableWrap).toHaveClass('scrollon')
+    expect(tableWrap.style.overflowX).toBe('auto')
+    expect(tableWrap.style.maxWidth).toBe('100%')
+    expect(tableWrap.style.minWidth).toBe('0')
+
+    const thinkingDetails = container.querySelector('details') as HTMLElement
+    expect(thinkingDetails).not.toBeNull()
+    expect(thinkingDetails.style.minWidth).toBe('0')
+    const thinkingBody = thinkingDetails.lastElementChild as HTMLElement
+    expect(thinkingBody.style.minWidth).toBe('0')
+    expect(thinkingBody.style.overflowWrap).toBe('anywhere')
+
+    const assistantWrap = tableWrap.parentElement as HTMLElement
+    expect(assistantWrap.style.maxWidth).toBe('94%')
+    expect(assistantWrap.style.minWidth).toBe('0')
+    expect(assistantWrap.style.overflowWrap).toBe('anywhere')
+  })
 })
